@@ -240,3 +240,58 @@ python3 scripts/upgrade_check.py <目标Tag或分支>
 
 本次升级**不涉及** `data/` 布局（仍是纯 `date=YYYY-MM-DD/`，未引入 `partition_layout.py`），
 也不改变数据源路由（日K/实时/除权/财务 ← fuyao，分钟 ← LGDB）。迁移到 `.3` 后的运行环境不变。
+
+## 10. WorkBuddy 定时任务下线与迁移（2026-10-20）
+
+### 10.1 决策依据
+
+| 事实 | 证据 |
+| --- | --- |
+| `wechatmp` 通道是空壳 | `settings.json` 仅有 `{"enabled":true,"connectionMode":"webhook"}`，无 webhookUrl/appId/appSecret → accountId 兜底 `wechatmp-passive`（显示名 WeChat MP Bot） |
+| 推送 `succeeded` ≠ 送达 | 走云端 `POST https://www.workbuddy.cn/v2/backgroundagent/wechatmpProxy/push`，本地判定仅「HTTP 200 且 success!==false」，返回 notificationId 即记成功，无送达回执查询 |
+| 消息落在小程序 | 绑定二维码为**小程序码**，消息进小程序会话页，不进微信聊天列表 → 用户「收不到」属实 |
+| 微信机器人通道不可用于自动化 | `weixinClawBot`（`@im.bot`，6 次 `delivered`）历史可达，但 app.asar 内自动化推送只有 `pushAutomationResultToWechatmp` 与 `pushAutomationResultViaAiBot/ViaAssistantBot`（后者走 wecomaibot），**无 weixinClawBot 实现** |
+| 不能承担时点任务 | 依赖桌面 App 在线 + 登录态，自动化日志 `jitterMs` 实测 23500~28612（20~30s 抖动） |
+
+**结论**：WorkBuddy 定时任务全部下线，业务迁入 TSP APScheduler。
+
+### 10.2 迁移对照
+
+| 原任务 | 原调度 | 去向 |
+| --- | --- | --- |
+| A股周末交易复盘 | `FREQ=WEEKLY;BYDAY=SA;BYHOUR=10` | **TSP** `app/services/week_review.py` → job `tb_week_review`（周六 10:00） |
+| TradingAgents每日更新检查 | `FREQ=DAILY;BYHOUR=2` | **TSP** `app/services/tradingagents_check.py` → job `tb_ta_check`（每日 02:00） |
+| TSP 任务报告每日推送（21:30） | `FREQ=DAILY;BYHOUR=21;BYMINUTE=30` | **不迁移**：内容源 `tick-stock-panel` 与 WorkBuddy memory 均已不存在，任务自 10-11 起从未运行 |
+| 其余 27 条 PAUSED 镜像 | — | **不迁移**：2026-09-15 批量镜像 Hermes，职责已由 TSP 承接 |
+
+### 10.3 新增代码
+
+| 文件 | 说明 |
+| --- | --- |
+| `backend/app/services/week_review.py` | 读 `scripts/trading/news/{YYYY-MM-DD}.md` 及 `_evening/_board_review/_midday/_briefing/_morning` 变体 → `ai_provider` 生成行为复盘 → 落 `{周五}_week_review.md` + 推 `wb_tasks`。按天限长 6000 字符（避免整体截断丢掉后几天），单日多版本按信息量优先排序。支持 `python -m app.services.week_review YYYY-MM-DD` 手工回补 |
+| `backend/app/services/tradingagents_check.py` | 对 `/Users/admin/projects/trading-agents` 做 `git fetch` + `rev-list HEAD..origin/<branch>`，有上游提交才推 `wb_tasks`（含新提交列表与 `git pull --ff-only` 指引），无更新只写日志 |
+| `backend/app/jobs/trading_scripts.py` | 注册 `tb_week_review`(sat 10:00) 与 `tb_ta_check`(mon-sun 02:00)，job 数 21 → **23** |
+
+两处替代了原外部脚本依赖：`/Users/admin/projects/trading/scripts/check_update.sh` 与 `~/projects/trading/news/` 均已于 2026-10 删除，新实现不再引用任何仓外脚本。
+
+### 10.4 验证结果
+
+| 项 | 结果 |
+| --- | --- |
+| `week_review` 试跑（回补 10-12~10-16） | `ok`，1382 字，**素材 5/5 天**，落 `news/2026-10-16_week_review.md` |
+| 报告质量 | 含一周轨迹表、量能/两融/连板晋级率等指标，缺失项如实标注「素材不足」，未编造 |
+| `tradingagents_check` 试跑 | `{'ok': True, 'updated': False, 'behind': 0}` |
+| scheduler 注册 | 日志 `trading scripts jobs registered: 23`，`Scheduler started` |
+| 下次触发 | `tb_week_review` → 2026-10-24 10:00 Sat；`tb_ta_check` → 2026-10-21 02:00 Wed |
+| 服务健康 | `http://127.0.0.1:8888/` → HTTP 200 |
+| WorkBuddy 侧 | ACTIVE 3 → **0**；30 条全部 `PAUSED` 且 `next_run_at` 清空；最近 run 停在 22:18（人工触发那次） |
+
+### 10.5 归档与回滚
+
+| 项 | 位置 |
+| --- | --- |
+| 30 条自动化完整快照（含 prompt 全文） | `docs/workbuddy-automations-archive-2026-10-20.md`（36 KB） |
+| WorkBuddy 数据库备份 | `~/workbuddy.db.bak-20261020-2233-offline`（22 MB） |
+| 调度注册文件备份 | `backend/app/jobs/trading_scripts.py.bak-20261020-2235` |
+
+回滚方式：恢复数据库备份 + 把 `tb_week_review` / `tb_ta_check` 两条 job 从 `jobs` 列表移除并重启服务。

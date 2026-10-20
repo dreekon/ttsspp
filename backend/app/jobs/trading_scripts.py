@@ -90,6 +90,18 @@ def _news_analyze(slot: str):
     return _fn
 
 
+def _week_review():
+    """周末交易复盘 (原 WorkBuddy 自动化, 周六 10:00)。"""
+    from app.services.week_review import run_week_review
+    run_week_review()
+
+
+def _ta_check():
+    """TradingAgents 上游更新检查 (原 WorkBuddy/Hermes 每日 02:00)。"""
+    from app.services.tradingagents_check import run_tradingagents_check
+    run_tradingagents_check()
+
+
 def register_trading_jobs(scheduler) -> None:
     """注册全部交易脚本时点 job (工作日)。cron 触发对齐原 automation。"""
     from apscheduler.triggers.cron import CronTrigger
@@ -119,6 +131,10 @@ def register_trading_jobs(scheduler) -> None:
         ("tb_akshare_2206", "mon-fri", 22, 6, _venv_py("akshare_collect.py")),
         ("tb_remote_aux_2220", "mon-fri", 22, 20, _venv_py("collect_remote_aux.py")),
         ("tb_news_seg_2221", "mon-fri", 22, 21, _bash("hermes_scripts/news_collect_seg.sh")),
+        # 周末复盘 LLM (原 WorkBuddy「A股周末交易复盘」SAT 10:00)
+        ("tb_week_review", "sat", 10, 0, _week_review),
+        # TradingAgents 上游更新检查 (原 WorkBuddy/Hermes 每日 02:00)
+        ("tb_ta_check", "mon-sun", 2, 0, _ta_check),
     ]
     for jid, day, h, m, fn in jobs:
         scheduler.add_job(
