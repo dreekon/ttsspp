@@ -19,9 +19,17 @@ from app.services import s10_events
 logger = logging.getLogger(__name__)
 
 _WB_PUSH_URL = "http://127.0.0.1:8888/api/wb/tasks"
-_TOKEN_FILE = Path("/vol1/1000/appdata/tsp/data/user_data/.wb_push_token")
+# 数据根目录以 config.settings.data_dir 为准（支持 DATA_DIR 环境变量）。
+# 禁止写死 /vol1/... —— 迁机后该卷不存在，token 读不到会让推送静默失效（2026-10-20 修）。
+try:
+    from app.config import settings as _settings
+
+    _DATA_DIR = Path(_settings.data_dir)
+except Exception:  # noqa: BLE001
+    _DATA_DIR = Path(__file__).resolve().parents[3] / "data"
+_TOKEN_FILE = _DATA_DIR / "user_data" / ".wb_push_token"
 # token 备选: 沿用 wb_tasks 已配置的 (api_tokens.json 里 workbuddy-local)
-_DEDUP_FILE = Path("/vol1/1000/appdata/tsp/data/s10_push_sent.json")
+_DEDUP_FILE = _DATA_DIR / "s10_push_sent.json"
 
 PUSH_INTERVAL_MINUTES = 30
 

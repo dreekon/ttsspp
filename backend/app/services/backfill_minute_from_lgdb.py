@@ -20,7 +20,12 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 LGDB_URL = "http://10.10.10.15:7899"
-DATA_DIR = Path("/vol1/1000/appdata/tsp/data")
+try:
+    from app.config import settings as _settings
+
+    DATA_DIR = Path(_settings.data_dir)
+except Exception:  # noqa: BLE001
+    DATA_DIR = Path(__file__).resolve().parents[3] / "data"
 SOURCE_TAG = "lgdb"
 WORKERS = 12
 
@@ -64,7 +69,25 @@ def main() -> None:
 
     if symbols is None:
         import json
-        cache = json.load(open("/vol1/1000/appdata/lgdb-tsp-bridge/allcodes_cache.json"))
+        import os
+
+        from pathlib import Path as _P
+
+        # 禁止写死 NAS 卷路径：优先 ALLCODES_CACHE 环境变量，其次仓库 data/ 下，最后明确报错
+        _cands = []
+        if os.environ.get("ALLCODES_CACHE"):
+            _cands.append(_P(os.environ["ALLCODES_CACHE"]))
+        _cands.append(_P(__file__).resolve().parents[3] / "data" / "allcodes_cache.json")
+        cache = None
+        for _c in _cands:
+            if _c.is_file():
+                cache = json.loads(_c.read_text(encoding="utf-8"))
+                break
+        if cache is None:
+            raise SystemExit(
+                "未找到 allcodes_cache.json —— 请显式传入 symbols，"
+                "或把全量代码缓存放到 data/allcodes_cache.json / 设置 ALLCODES_CACHE"
+            )
         bare = [c for c in cache["codes"] if len(c) == 6 and c.isdigit()]
         symbols = bare
     print(f"回补 {start} ~ {end}, {len(symbols)} 只")

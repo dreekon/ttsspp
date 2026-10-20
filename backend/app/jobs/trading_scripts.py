@@ -102,6 +102,51 @@ def _ta_check():
     run_tradingagents_check()
 
 
+def _memory_audit():
+    """Agent 记忆/技能体检 (每周一 07:30)。
+
+    只读检查：事实注册表探活、各 agent 记忆的陈旧引用、技能失效路径、跨 agent 一致性。
+    规则源 docs/agent-facts.yaml，报告落 scripts/trading/logs/memory_audit_<date>.log，
+    有 FAIL 时推 wb_tasks 看板。
+    """
+    repo = os.path.dirname(os.path.dirname(BASE))
+    script = os.path.join(repo, "scripts", "ops", "memory_audit.py")
+    py = os.path.join(repo, "backend", ".venv", "bin", "python")
+    if not (os.path.isfile(script) and os.path.isfile(py)):
+        logger.warning("memory_audit 跳过: 脚本或解释器不存在 (%s)", script)
+        return
+    os.makedirs(LOGS, exist_ok=True)
+    day = datetime.now().strftime("%Y-%m-%d")
+    log_file = os.path.join(LOGS, "memory_audit_" + day + ".log")
+    env = dict(os.environ)
+    # launchd 托管的进程 HOME/PATH 不完整，expanduser 与 sqlite3 都会失效
+    env.setdefault("HOME", os.path.dirname(os.path.dirname(repo)))
+    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:" + env.get("PATH", "")
+    try:
+        proc = subprocess.run(
+            [py, script], cwd=repo, capture_output=True, text=True, timeout=900, env=env
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+        with open(log_file, "w", encoding="utf-8") as f:
+            f.write(out)
+        if proc.returncode == 0:
+            logger.info("memory_audit ok")
+            return
+        tail = "\n".join(out.strip().splitlines()[-30:])
+        logger.warning("memory_audit FAIL:\n%s", tail)
+        try:
+            from app.services.news_analysis import _push_wb
+
+            _push_wb(
+                "Agent 记忆/技能体检 " + day,
+                "体检发现问题，详见 scripts/trading/logs/memory_audit_%s.log\n\n```\n%s\n```" % (day, tail),
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("memory_audit 推送失败: %s", e)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("memory_audit failed: %s", e)
+
+
 def register_trading_jobs(scheduler) -> None:
     """注册全部交易脚本时点 job (工作日)。cron 触发对齐原 automation。"""
     from apscheduler.triggers.cron import CronTrigger
@@ -135,6 +180,8 @@ def register_trading_jobs(scheduler) -> None:
         ("tb_week_review", "sat", 10, 0, _week_review),
         # TradingAgents 上游更新检查 (原 WorkBuddy/Hermes 每日 02:00)
         ("tb_ta_check", "mon-sun", 2, 0, _ta_check),
+        # Agent 记忆/技能体检 (每周一 07:30，只读)
+        ("tb_memory_audit", "mon", 7, 30, _memory_audit),
     ]
     for jid, day, h, m, fn in jobs:
         scheduler.add_job(

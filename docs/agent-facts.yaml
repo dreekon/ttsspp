@@ -1,0 +1,115 @@
+# Agent 事实注册表（Single Source of Truth）
+# 规则：任何 agent 的记忆/技能里需要「端口、地址、数量、路径、运行状态」这类易变事实时，
+#       只允许引用这里的 key，不允许复制值。值变了只改这一个文件。
+# 校验：backend/.venv/bin/python scripts/ops/memory_audit.py
+meta:
+  updated_at: "2026-10-20"
+  owner: tsp
+  note: probe 字段用于自动探活；probe=none 的条目只能靠 stale_markers 兜底。
+
+facts:
+  tsp.service.url:
+    value: "http://10.10.10.3:8888"
+    probe: http
+    verified_at: "2026-10-20"
+  tsp.service.launchd_label:
+    value: "com.tickflow.tsp"
+    probe: launchctl
+    verified_at: "2026-10-20"
+  tsp.repo.path:
+    value: "/Users/admin/projects/tsp"
+    probe: path
+    verified_at: "2026-10-20"
+  tsp.repo.branch:
+    value: "port/nas-a-tier"
+    probe: none
+  tsp.git.upstream:
+    value: "https://github.com/shy3130/tick-stock-panel.git"
+    probe: none
+  tsp.scheduler.job_count:
+    value: 24
+    probe: command
+    command: "grep -aoE 'trading scripts jobs registered: [0-9]+' /Users/admin/projects/tsp/data/backend.log | tail -1 | grep -oE '[0-9]+$'"
+    verified_at: "2026-10-20"
+  tsp.data.dir:
+    value: "/Users/admin/projects/tsp/data"
+    probe: path
+  lgdb.endpoint:
+    value: "10.10.10.15:7899"
+    probe: tcp
+    verified_at: "2026-10-20"
+  nas.host:
+    value: "10.10.10.10"
+    probe: tcp_port
+    port: 22
+  workbuddy.automations.active:
+    value: 0
+    probe: command
+    command: "sqlite3 /Users/admin/.workbuddy/workbuddy.db \"select count(*) from automations where status='ACTIVE'\" 2>/dev/null || echo -1"
+    verified_at: "2026-10-20"
+  crontab.entries:
+    value: 0
+    probe: command
+    command: "crontab -l 2>/dev/null | grep -vc '^#' || echo 0"
+    verified_at: "2026-10-20"
+
+# 命中以下词的行属于「警示语境」（在讲历史坑/明确禁止），不算陈旧
+exempt_line_rx: "已删|已废弃|已作废|已失效|不要|禁止|曾经|曾用|曾把|旧记忆|历史参考|不成立|已下线|已清空|不再是|硬编码|回滚|残留"
+
+# 已失效的历史取值 —— 出现在记忆/技能里即判定为陈旧
+stale_markers:
+  - pattern: "/vol1/\\d+/"
+    why: "NAS 卷路径，TSP 已迁出；脚本里残留会导致 mkdir Read-only"
+  - pattern: "10\\.10\\.10\\.10:8888"
+    why: "旧 TSP 地址，现为 10.10.10.3:8888"
+  - pattern: "10\\.10\\.10\\.10:30(18|28)"
+    why: "旧 TSP 端口（NAS 3028 / 本机 3018），现统一 8888"
+  - pattern: "127\\.0\\.0\\.1:3018"
+    why: "旧本机 TSP 端口"
+  - pattern: "com\\.tsp\\.local"
+    why: "旧 launchd label，现为 com.tickflow.tsp"
+  - pattern: "projects/trading(/|\\b)(?!-)"
+    why: "旧项目目录已删除，已并入 tsp/scripts/trading"
+  - pattern: "ext_read"
+    why: "v0.3.9 起该模块已删除，读取原语回归 api/ext_data.py"
+  - pattern: "接管 ?21 ?个定时任务|21 个定时任务"
+    why: "job 数已从 21 变为 23"
+  - pattern: "WorkBuddy 的 ?9 ?个交易分析自动化"
+    why: "WorkBuddy 自动化已全部下线并迁入 TSP"
+
+# 审计目标：每个 agent 自己的记忆与技能边界
+audit:
+  limits:
+    memory_md_max_bytes: 8000
+    log_max_bytes: 400000
+    log_retention_days: 30
+    stale_hits_fail: 1
+  targets:
+    - agent: tsp
+      desc: "TSP 业务/代码/数据事实，owner=本仓库"
+      memory_dirs:
+        - "/Users/admin/projects/tsp/.workbuddy/memory"
+      skill_dirs: []
+    - agent: hermes
+      desc: "跨进程运维与调度治理"
+      memory_dirs:
+        - "/Users/admin/.hermes/memories"
+      skill_dirs:
+        - "/Users/admin/.hermes/skills"
+      skip_skill_dirs:
+        - ".archive"
+        - ".curator_backups"
+        - ".hub"
+        - ".locks"
+        - "_shared"
+    - agent: workbuddy
+      desc: "个人办公与会话上下文（定时任务已下线）"
+      memory_dirs:
+        - "/Users/admin/.workbuddy/memory"
+      skill_dirs:
+        - "/Users/admin/data/projects/_shared/skills"
+    - agent: dsh
+      desc: "用户偏好与跨项目习惯"
+      memory_dirs:
+        - "/Users/admin/.deepseek-harness"
+      skill_dirs: []
