@@ -41,6 +41,7 @@ import {
 } from '@/lib/miningTask'
 import { QK } from '@/lib/queryKeys'
 import { usePreferences } from '@/lib/useSharedQueries'
+import { cnDate, cnToday } from '@/lib/date'
 import { useToggleRealtimeQuotes } from '@/lib/useSharedMutations'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { FactorCorrelationHeatmap } from './charts/FactorCorrelationHeatmap'
@@ -48,7 +49,7 @@ import { MiningOosChart } from './charts/MiningOosChart'
 import { RegimeComparisonChart } from './charts/RegimeComparisonChart'
 
 const DRAFT_KEY = 'mining_workbench_draft_v1'
-const TODAY = new Date().toISOString().slice(0, 10)
+const TODAY = cnToday()
 const INPUT = 'h-8 w-full rounded-input border border-border bg-surface px-2 text-xs text-foreground outline-none transition-colors focus:border-accent'
 const LABEL = 'mb-1 block text-[10px] font-medium text-secondary'
 const SUCCESS = new Set(['succeeded', 'succeeded_with_budget_exhausted'])
@@ -96,7 +97,7 @@ interface MiningDraft {
 function yearsAgo(years: number) {
   const value = new Date()
   value.setFullYear(value.getFullYear() - years)
-  return value.toISOString().slice(0, 10)
+  return cnDate(value)
 }
 
 const DEFAULT_DRAFT: MiningDraft = {
@@ -778,7 +779,7 @@ export function MiningWorkbench() {
 
       <section className="min-w-0 bg-surface xl:max-h-[calc(100vh-9rem)] xl:overflow-y-auto">
         <RunStatus run={task.run} progress={task.progress} error={task.error} reconnecting={task.reconnecting} />
-        {task.run?.request?.auto_screening && <AutoScreeningCard screening={task.run.request.auto_screening} />}
+        {task.run?.request?.auto_screening?.gate && <AutoScreeningCard screening={task.run.request.auto_screening} />}
         {showingPrevious && <div className="border-b border-warning/30 bg-warning/5 px-3 py-1.5 text-[10px] text-warning">历史结果 · run {result?.run_id}。当前 run {task.runId} {task.isPending ? '仍在执行' : '未成功完成'}，以下内容仅供参考，候选操作已禁用。</div>}
 
         {!result ? (

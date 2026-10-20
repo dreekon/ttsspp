@@ -47,7 +47,7 @@ def test_minute_range_returns_latest_sessions_with_previous_closes():
         "volume": [100.0, 110.0, 120.0],
         "amount": [101_000.0, 122_100.0, 145_200.0],
     })
-    repo.get_daily_asset.return_value = pl.DataFrame({
+    repo.get_daily_closes.return_value = pl.DataFrame({
         "date": [
             date(2026, 8, 4),
             date(2026, 8, 5),

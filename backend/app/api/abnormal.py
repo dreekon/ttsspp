@@ -2,14 +2,55 @@
 
 - /intraday: 盘中量价信号聚合 (enriched 当日信号列, 零新增采集)
 - /overview: 偏移异动边缘总览 (交易所异动规则口径的接近度)
+
+两类异动行都按 symbol 附带同花顺行业/概念归属 (扩展数据 ext_hy_ths / ext_gn_ths),
+仅作展示与筛选标签, 不参与异动规则计算; 扩展数据未配置或为空时字段返回 null。
 """
 from __future__ import annotations
+
+from typing import Any
 
 from fastapi import APIRouter, Query, Request
 
 from app.services.abnormal_moves import build_intraday, build_overview
 
 router = APIRouter(prefix="/api/abnormal", tags=["abnormal"])
+
+# 归属标签的扩展列 (configId.fieldName): 与选股/告警走同一套加载与 mtime 缓存
+_EXT_INDUSTRY_KEY = "ext_hy_ths__所属同花顺行业"
+_EXT_CONCEPT_KEY = "ext_gn_ths__所属概念"
+_EXT_COLUMNS = "ext_hy_ths.所属同花顺行业,ext_gn_ths.所属概念"
+
+
+def _ext_label_maps(repo: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """返回 (行业映射, 概念映射), 各自为 {symbol: 标签值}。
+
+    复用选股侧的扩展列加载 (按 parquet 文件 mtime 签名 memoize), 不重复实现一套
+    读盘/映射逻辑。扩展数据缺失或加载失败时返回空映射 — 归属只是展示增强,
+    不能让异动列表本身不可用。
+    """
+    try:
+        from app.services.ext_read import _load_ext_value_maps
+
+        maps = _load_ext_value_maps(repo, _EXT_COLUMNS)
+    except Exception:  # noqa: BLE001 — 扩展列加载是展示增强, 任何失败都不得让异动列表不可用
+        return {}, {}
+    return maps.get(_EXT_INDUSTRY_KEY) or {}, maps.get(_EXT_CONCEPT_KEY) or {}
+
+
+def _with_ext_labels(rows: list[dict[str, Any]], repo: Any) -> list[dict[str, Any]]:
+    """为异动行附加 industry / concepts 归属字段 (缺归属时为 null)。"""
+    industry_map, concept_map = _ext_label_maps(repo)
+    if not rows:
+        return rows
+    return [
+        {
+            **row,
+            "industry": industry_map.get(str(row.get("symbol") or "")),
+            "concepts": concept_map.get(str(row.get("symbol") or "")),
+        }
+        for row in rows
+    ]
 
 
 @router.get("/intraday")
@@ -19,7 +60,8 @@ def abnormal_intraday(
 ):
     """盘中异动: 涨停/炸板/跌停翘板/跌停/新高/新低/放量 信号命中行。"""
     repo = request.app.state.repo
-    return build_intraday(repo, limit=limit)
+    payload = build_intraday(repo, limit=limit)
+    return {**payload, "rows": _with_ext_labels(payload["rows"], repo)}
 
 
 @router.get("/overview")
@@ -34,4 +76,5 @@ def abnormal_overview(
     """
     repo = request.app.state.repo
     quote_service = getattr(request.app.state, "quote_service", None)
-    return build_overview(repo, quote_service, min_closeness=min_closeness, limit=limit)
+    payload = build_overview(repo, quote_service, min_closeness=min_closeness, limit=limit)
+    return {**payload, "rows": _with_ext_labels(payload["rows"], repo)}

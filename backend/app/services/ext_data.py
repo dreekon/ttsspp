@@ -729,7 +729,8 @@ def write_ext_parquet(
 
     df = cast_df_to_schema(df, config.fields)
     if config.mode != "snapshot":
-        # 日内序列表: 分区内按 [symbol, 时间列] 升序落盘。读侧 (screener._load_ext_value_maps、
+        # 日内序列表: 分区内按 [symbol, 时间列] 升序落盘。读侧 (ext 读取原语
+        # app.services.ext_read._load_ext_value_maps、
         # ext_factors 因子帧、板块资金流) 按 symbol unique(keep="last") 收敛到一行, 只认行序;
         # 上面的合并去重不保序, 上游返回顺序也不保证时间序, 不排序时取到的是随机一盘
         tf = config.pull.time_field if config.pull else None

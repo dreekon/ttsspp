@@ -1486,6 +1486,28 @@ def fetch_minute_single(
     start_time = datetime(trade_date.year, trade_date.month, trade_date.day, 9, 25, 0, tzinfo=CN_TZ)
     end_time = datetime(trade_date.year, trade_date.month, trade_date.day, 15, 5, 0, tzinfo=CN_TZ)
 
+    # gtimg 前置源 (2026-10-16): 官方 OHLC 分钟K (原始价+手口径+额差分), 当日全序列。
+    # 个股详情分时轮询的主路径 — lgdb 当日盘后才入库 / TickFlow 免费档无单股分时,
+    # 两者盘中都拿不到当日; gtimg 实时且口径准。失败或空 → 落回原 custom/TickFlow 链路。
+    # 仅股票且交易日=今天或昨日 (mkline 320 根窗口 ≈1.3 天, 更早历史走 lgdb/分区)。
+    from app.market_time import cn_today as _cn_today
+    if asset_type == "stock" and (trade_date == _cn_today() or trade_date == _cn_today() - timedelta(days=1)):
+        try:
+            from app.services.gtimg_minute import fetch_minute_bars_with_amount
+            gt_rows = fetch_minute_bars_with_amount(symbol)
+            if gt_rows:
+                import polars as _pl
+                gt_df = _pl.DataFrame(gt_rows).with_columns(
+                    _pl.col("datetime").str.to_datetime("%Y-%m-%d %H:%M:%S", time_unit="us")
+                ).filter(
+                    _pl.col("datetime") >= _pl.datetime(trade_date.year, trade_date.month, trade_date.day, 0, 0)
+                ).sort("datetime")
+                if not gt_df.is_empty():
+                    logger.info("gtimg live minute hit: %s %s rows=%d", symbol, trade_date, gt_df.height)
+                    return gt_df
+        except Exception as e:  # noqa: BLE001 — gtimg 任何异常都不阻断原链路
+            logger.debug("gtimg live minute fallback for %s: %s", symbol, e)
+
     # 自定义数据源分流: 与 sync_minute_batch 一致, 配了自定义分钟源时走 custom provider,
     # 避免无 TickFlow Pro+ 权限的用户分时图首次打开(本地无数据)时补拉失败返回空。
     df, fallback = _try_custom_minute(
@@ -1540,10 +1562,16 @@ def _as_beijing(d: datetime) -> datetime:
     return d if d.tzinfo is not None else d.replace(tzinfo=CN_TZ)
 
 
-def _latest_minute_datetime(repo: KlineRepository) -> datetime | None:
+def _minute_table(asset_type: str) -> str:
+    """分钟 K 存储表名 (股票 / ETF)。asset_type→表名 的唯一落点。"""
+    return "kline_etf_minute" if asset_type == "etf" else "kline_minute"
+
+
+def _latest_minute_datetime(repo: KlineRepository, asset_type: str = "stock") -> datetime | None:
     """本地分钟 K 数据的最新时间 (北京时区)。"""
+    view = _minute_table(asset_type)
     try:
-        res = repo.execute_one("SELECT max(datetime) FROM kline_minute")
+        res = repo.execute_one(f"SELECT max(datetime) FROM {view}")
         if res and res[0]:
             d = res[0]
             if isinstance(d, datetime):
@@ -1554,10 +1582,11 @@ def _latest_minute_datetime(repo: KlineRepository) -> datetime | None:
     return None
 
 
-def _earliest_minute_datetime(repo: KlineRepository) -> datetime | None:
+def _earliest_minute_datetime(repo: KlineRepository, asset_type: str = "stock") -> datetime | None:
     """本地分钟 K 数据的最早时间 (北京时区, 用于向前扩展的起点)。"""
+    view = _minute_table(asset_type)
     try:
-        res = repo.execute_one("SELECT min(datetime) FROM kline_minute")
+        res = repo.execute_one(f"SELECT min(datetime) FROM {view}")
         if res and res[0]:
             d = res[0]
             if isinstance(d, datetime):
@@ -1568,14 +1597,15 @@ def _earliest_minute_datetime(repo: KlineRepository) -> datetime | None:
     return None
 
 
-def _cleanup_null_datetime_minute(repo: KlineRepository) -> None:
+def _cleanup_null_datetime_minute(repo: KlineRepository, asset_type: str = "stock") -> None:
     """检测并清除 datetime 全为 null 的旧版分钟 K 数据(迁移用)。"""
-    minute_dir = repo.store.data_dir / "kline_minute"
+    minute_dir = repo.store.data_dir / _minute_table(asset_type)
     if not minute_dir.exists():
         return
     try:
+        # 视图按 asset_type 选择, 否则 ETF 清理会依据股票视图状态误删 ETF 文件。
         row = repo.execute_one(
-            "SELECT count(*) AS total, count(datetime) AS non_null FROM kline_minute"
+            f"SELECT count(*) AS total, count(datetime) AS non_null FROM {_minute_table(asset_type)}"
         )
         if row and row[0] > 0 and (row[1] is None or row[1] == 0):
             # 全部 datetime 为 null — 清除所有分钟 K parquet
@@ -1588,9 +1618,12 @@ def _cleanup_null_datetime_minute(repo: KlineRepository) -> None:
         logger.debug("minute cleanup check failed: %s", e)
 
 
-def _migrate_symbol_to_date_partition(repo: KlineRepository) -> None:
-    """将旧版 symbol= 分区迁移为 date= 分区。迁移完成后删除旧目录。"""
-    minute_dir = repo.store.data_dir / "kline_minute"
+def _migrate_symbol_to_date_partition(repo: KlineRepository, asset_type: str = "stock") -> None:
+    """将旧版 symbol= 分区迁移为 date= 分区。迁移完成后删除旧目录。
+
+    asset_type 贯通目录与表名: ETF 同步迁移 ETF 自己的 symbol= 分区, 不再误迁股票。
+    """
+    minute_dir = repo.store.data_dir / _minute_table(asset_type)
     if not minute_dir.exists():
         return
 
@@ -1656,6 +1689,7 @@ def sync_and_persist_minute(
     on_chunk_done: Callable[[int, int, str], None] | None = None,
     extend_backward: bool = False,
     force_full_days: bool = False,
+    asset_type: str = "stock",
 ) -> int:
     """同步分钟 K 并存到 Parquet。返回写入行数。
 
@@ -1681,10 +1715,10 @@ def sync_and_persist_minute(
 
     # 迁移:旧版 _normalize_minute 未转换 timestamp→datetime,导致全部 datetime 为 null
     # 检测到后直接清除(这些数据无法使用)
-    _cleanup_null_datetime_minute(repo)
+    _cleanup_null_datetime_minute(repo, asset_type=asset_type)
 
     # 迁移:旧版按 symbol= 分区转为 date= 分区
-    _migrate_symbol_to_date_partition(repo)
+    _migrate_symbol_to_date_partition(repo, asset_type=asset_type)
 
     # 窗口两端统一为北京时区: 起止点会与本地分钟 K 的北京墙钟混用, 用服务器
     # 本地时间会让窗口整体错位 (UTC 容器上起点晚于终点, 增量补拉一个请求都发不出)。
@@ -1692,7 +1726,7 @@ def sync_and_persist_minute(
 
     if extend_backward:
         # 向前扩展模式: 从本地最早数据往前补, 叠加已有数据避免缺口。
-        earliest_dt = _earliest_minute_datetime(repo)
+        earliest_dt = _earliest_minute_datetime(repo, asset_type=asset_type)
         # 按交易日换算自然日 (7/5 系数)。>41 交易日时 +10 天余量覆盖节假日。
         # (分段由 sync_minute_batch 的 segment_trading_days 控制, 与此处的区间天数独立。)
         calendar_days = int(days * 7 / 5) + (10 if days > 41 else 0)
@@ -1706,7 +1740,7 @@ def sync_and_persist_minute(
     else:
         # 默认增量模式: 首次拉取回溯 N 天, 已有数据则从最新时间增量补到今天
         # force_full_days=True: 强制回溯 days 自然日 (个股补齐历史, 不增量)
-        last_dt = _latest_minute_datetime(repo)
+        last_dt = _latest_minute_datetime(repo, asset_type=asset_type)
         if force_full_days:
             # 按交易日换算自然日 (7/5 系数), 确保覆盖足够交易日
             calendar_days = int(days * 7 / 5) + 5
@@ -1727,7 +1761,7 @@ def sync_and_persist_minute(
 
     # 流式落盘: 每段拉完立即写盘, 内存峰值 = 单段 (而非全量)。
     # 全量攒内存曾导致 1 年全市场分钟 K OOM 卡死 (3 亿行 / 数十 GB)。
-    minute_dir = repo.store.data_dir / "kline_minute"
+    minute_dir = repo.store.data_dir / _minute_table(asset_type)
     written_box = [0]  # list 闭包, 绕过 Python 闭包外层赋值
 
     def _persist(seg_df: pl.DataFrame) -> None:
@@ -1743,7 +1777,7 @@ def sync_and_persist_minute(
         on_chunk_done=on_chunk_done,
         segment_trading_days=segment_days,
         on_segment=_persist,
-        asset_type="stock",
+        asset_type=asset_type,
         raw_basis=minute_adjust.minute_basis_is_raw(repo.store.data_dir),
     )
 
@@ -1754,12 +1788,13 @@ def sync_and_persist_minute(
     # 刷新视图
     try:
         d = repo.store.data_dir.as_posix()
+        view_name = _minute_table(asset_type)
         repo.db.execute(
-            f"""CREATE OR REPLACE VIEW kline_minute AS
-                SELECT * FROM read_parquet('{d}/kline_minute/**/*.parquet', union_by_name=true)"""
+            f"""CREATE OR REPLACE VIEW {view_name} AS
+                SELECT * FROM read_parquet('{d}/{view_name}/**/*.parquet', union_by_name=true)"""
         )
     except Exception as e:  # noqa: BLE001
-        logger.warning("refresh kline_minute view failed: %s", e)
+        logger.warning("refresh %s view failed: %s", view_name, e)
 
     logger.info("minute K synced: %d rows (%d symbols)", written, len(symbols))
     return written

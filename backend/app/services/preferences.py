@@ -103,6 +103,11 @@ def get_minute_sync_enabled() -> bool:
     return load().get("minute_sync_enabled", False)
 
 
+def get_etf_minute_sync_enabled() -> bool:
+    """ETF 分钟 K 同步开关, 默认关闭 (量级大, 按需开启)。"""
+    return load().get("etf_minute_sync_enabled", False)
+
+
 def get_minute_intraday_refresh() -> bool:
     """自选列表分时图是否跟随实时行情刷新。
 

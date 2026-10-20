@@ -354,19 +354,18 @@ def _get_previous_closes(
     trade_dates: list[date],
     asset_type: str,
 ) -> dict[date, float | None]:
-    """Return the previous trading day's adjusted close for each session."""
+    """Return the previous trading day's adjusted close for each session.
+
+    走 repo.get_daily_closes (只读区间内的日线分区), 不用 get_daily_asset —— 后者会
+    触发 enriched 最新日缓存, 缓存冷时在请求路径上同步重算全量指标 (实测 33s);
+    而本函数只取严格早于目标交易日的收盘价, 盘中实时快照行不可能参与。
+    """
     if not trade_dates:
         return {}
     start = min(trade_dates) - timedelta(days=45)
     end = max(trade_dates)
     try:
-        daily = repo.get_daily_asset(
-            asset_type,
-            symbol,
-            start,
-            end,
-            columns=["date", "close"],
-        ).sort("date")
+        daily = repo.get_daily_closes(asset_type, symbol, start, end)
     except Exception:
         daily = None
     if daily is None or daily.is_empty():
@@ -387,6 +386,25 @@ def _get_previous_closes(
             None,
         )
     return result
+
+
+def _today_intraday_frame(request: Request, symbol: str):
+    """当日分时内存缓冲 (实时快照累积) 读取入口; 无缓冲/无数据返回空表。
+
+    生产者是 quote_service 的行情轮询线程, 缓冲单例挂在 app.state.quote_service
+    上 (见 services/intraday_buffer.py)。未装配服务 (最小化测试 app) 时安全返回
+    空表, 调用方自然回退到原有的实时拉取路径。
+    """
+    import polars as pl
+
+    buffer = getattr(getattr(request.app.state, "quote_service", None), "intraday_buffer", None)
+    if buffer is None:
+        return pl.DataFrame()
+    try:
+        return buffer.frame(symbol)
+    except Exception as e:  # noqa: BLE001 — 缓冲异常不应让分时接口不可用
+        logger.warning("当日分时缓冲读取失败 (%s): %s", symbol, e)
+        return pl.DataFrame()
 
 
 @router.get("/daily")
@@ -471,7 +489,7 @@ def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> di
     """按 ext_columns 规格为单只股票 LEFT JOIN 扩展数据，平铺到 stock_info['ext']。
 
     key 形如 "{config_id}__{field_name}"，与自选列表 enriched 接口保持一致。
-    委托 screener._load_ext_value_maps 取值: 复用其 (路径,mtime) 签名缓存,
+    委托 ext 读取原语 (_load_ext_value_maps) 取值: 复用其 (路径,mtime) 签名缓存,
     个股弹窗每秒重拉时不再重复读 ext parquet; 任何 ext 表/字段缺失都静默跳过。
     """
     if not ext_columns or not ext_columns.strip():
@@ -490,7 +508,7 @@ def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> di
         return resp
 
     try:
-        from app.api.screener import _load_ext_value_maps
+        from app.services.ext_read import _load_ext_value_maps
         value_maps = _load_ext_value_maps(repo, ext_columns)
     except Exception:  # noqa: BLE001
         value_maps = {}
@@ -1142,6 +1160,23 @@ def get_minute(
             },
             pref_key="minute_batch_compress",
         )
+
+    # 当日: 本地不完整 → 读实时快照累积的内存缓冲 (当日分钟K 无数据源可提供)。
+    # 收盘后缓冲仍保留当日全序列 (跨日/进程重启才清空), 故此处不额外判时段。
+    if trade_date == cn_today():
+        buffered = _today_intraday_frame(request, symbol)
+        if not buffered.is_empty():
+            return _gzip_payload(
+                request,
+                {
+                    "symbol": symbol, "name": stock_name, "stock_info": stock_info,
+                    "date": str(trade_date), "rows": buffered.to_dicts(),
+                    "source": "live", "asset_type": asset_type,
+                    "price_limit": price_limit,
+                    "prev_close": prev_close,
+                },
+                pref_key="minute_batch_compress",
+            )
 
     # 本地不完整或无数据 → 从当前有效分钟源实时拉取
     live_df = kline_sync.fetch_minute_single(

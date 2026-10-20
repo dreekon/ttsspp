@@ -133,7 +133,8 @@ def _hist_snapshot(repo: Any) -> dict[str, Any]:
     df, cache_date = repo.get_enriched_latest()
     rows: dict[str, dict[str, Any]] = {}
     if not df.is_empty() and "symbol" in df.columns:
-        cols = ["symbol", *[c for c in ("name", "close", "change_pct",
+        # 当日量价列 (振幅/换手) 与偏离列同源取自该快照日, 保证「今日/振幅/换手」同一交易日口径
+        cols = ["symbol", *[c for c in ("name", "close", "change_pct", "amplitude", "turnover_rate",
                                         "deviate_3d", "deviate_10d", "deviate_30d") if c in df.columns]]
         df = df.select(cols)
         for r in df.iter_rows(named=True):
@@ -141,6 +142,8 @@ def _hist_snapshot(repo: Any) -> dict[str, Any]:
                 "name": r.get("name"),
                 "close": r.get("close"),
                 "rt_pct": r.get("change_pct"),
+                "amplitude": r.get("amplitude"),
+                "turnover_rate": r.get("turnover_rate"),
                 "deviate_3d": r.get("deviate_3d"),
                 "deviate_10d": r.get("deviate_10d"),
                 "deviate_30d": r.get("deviate_30d"),
@@ -242,6 +245,9 @@ def build_overview(
             "st": rule.st,
             "close": base.get("close"),
             "rt_pct": rt_pct,
+            # 当日量价 (与 close/rt_pct 同取快照日), 供偏移表与盘中表列口径一致
+            "amplitude": base.get("amplitude"),
+            "turnover_rate": base.get("turnover_rate"),
             "windows": windows,
             "max_closeness": round(max_closeness, 4),
             "status": _status_of(max_closeness),

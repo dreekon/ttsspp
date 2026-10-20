@@ -109,3 +109,21 @@ TickFlowStockPanel.app/
 TickFlowStockPanel-macos*.dmg
 TickFlowStockPanel-macos*.zip
 reports/cursor_tickflow_pro_rate_limit_p0.bundle
+
+# LoopX local control plane
+.loopx/
+
+# 共享工作区记忆（WorkBuddy / DSH 共用，含主机隐私信息，不入库）
+.workbuddy/
+.codebuddy/
+
+# ===== 交易脚本族 (2026-10-19 从 NAS 外挂目录并入) =====
+# 代码入库；数据/运行产物留在部署机上，不入库。
+scripts/trading/.venv/
+scripts/trading/logs/
+scripts/trading/news/
+scripts/trading/*.duckdb
+scripts/trading/*.db
+scripts/trading/*.db-*
+scripts/trading/**/__pycache__/
+scripts/trading/**/.ruff_cache/

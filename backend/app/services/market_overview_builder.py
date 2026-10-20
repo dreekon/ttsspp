@@ -177,7 +177,7 @@ def _ext_files(data_dir, config: ExtConfig) -> list[str]:
 
 
 # (文件集+mtime 签名, 维度字段) → 解析结果缓存 — 总览每次重建都重读 ext parquet,
-# 与 api/screener._load_ext_value_maps 同模式; 新导入/覆盖文件因 mtime 变化自动失效
+# 与 app.services.ext_read._load_ext_value_maps 同模式; 新导入/覆盖文件因 mtime 变化自动失效
 _EXT_ROWS_CACHE: dict[tuple, list[dict]] = {}
 _EXT_ROWS_CACHE_MAX = 64
 

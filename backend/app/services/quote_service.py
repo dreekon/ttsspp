@@ -38,6 +38,7 @@ from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import scan_daily_parquet
 from app.polars_guard import guarded_collect
 from app.services.index_const import CORE_INDEX_SYMBOLS
+from app.services.intraday_buffer import IntradayBuffer
 from app.strategy.intraday_signals import IntradaySignalEvaluator
 from app.strategy.monitor import format_alert_quote
 
@@ -277,6 +278,11 @@ class QuoteService:
         # prev 不早于本时段开盘时计算
         self._volume_delta: dict[str, tuple[float, float]] = {}
         self._volume_delta_span_s: float = 0.0
+        # 当日分时内存缓冲: 快照是某一瞬间的状态而非序列, 当日分钟K无任何数据源
+        # 可提供 (LGDB 为历史库/当日盘后才入库, TickFlow 全量分钟能力未授予,
+        # fuyao 分钟未接入) —— 靠每轮快照累积出当日分时供 /api/kline/minute 读取。
+        # 不落盘: 零存量数据风险, 跨日自动清空。见 services/intraday_buffer.py。
+        self.intraday_buffer = IntradayBuffer()
 
     # ================================================================
     # 生命周期
@@ -591,6 +597,8 @@ class QuoteService:
             "final_sync_done": final_done,
             "final_sync_failed": final_failed,
             "last_fetch_ms": round(self._fetched_at, 0) if self._fetched_at else None,
+            # 当日分时缓冲 (快照累积的当日分钟K): 盘中 symbols>0 即当日分时可读
+            "intraday_buffer": self.intraday_buffer.stats(),
         }
 
     def refresh(self) -> dict:
@@ -912,6 +920,11 @@ class QuoteService:
 
         # 轮询放量状态更新 (volume_delta 规则的差值来源)
         self._update_volume_delta(stock_records, fetched_at)
+
+        # 当日分时累积: 复用上面算好的相邻轮累计量差值作为本分钟增量 (不重复计算)。
+        # 快照的 volume/amount 是当日累计值, 直接当分钟量会覆盖正确值, 故必须走差值;
+        # 非连续竞价分钟由 IntradayBuffer 内部按快照时间戳剔除, 此处无需再判时段。
+        self.intraday_buffer.update(stock_records, self._volume_delta, fetched_at)
 
         # ---- 写 kline_daily (不复权原始价格, 只有 OHLCV) ----
         daily_df = self._build_daily(stock_records)
@@ -1439,8 +1452,9 @@ class QuoteService:
     def _enrich_alerts_ext(self, alerts: list[dict]) -> None:
         """就地给告警事件按 symbol 追加行业/概念 ext 字段。
 
-        读 preferences.get_monitor_ext_fields() 取字段配置, 用 screener._load_ext_value_maps
-        (带 parquet mtime 缓存) 富化。富化失败静默降级 (告警照常推送, 只是没标签)。
+        读 preferences.get_monitor_ext_fields() 取字段配置, 用 ext 读取原语
+        (app.services.ext_read._load_ext_value_maps, 带 parquet mtime 缓存) 富化。
+        富化失败静默降级 (告警照常推送, 只是没标签)。
         每条事件新增 {configId}__{fieldName} 键 (与 watchlist/screener 输出约定一致)。
         """
         if not alerts or not self._app_state or self._repo is None:
@@ -1459,7 +1473,7 @@ class QuoteService:
             if not parts:
                 return
             ext_columns = ",".join(parts)
-            from app.api.screener import _load_ext_value_maps
+            from app.services.ext_read import _load_ext_value_maps
             value_maps = _load_ext_value_maps(self._repo, ext_columns)
             if not value_maps:
                 return

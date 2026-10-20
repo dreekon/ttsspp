@@ -8,7 +8,7 @@ import type { CSSProperties } from 'react'
 import type { ReactNode } from 'react'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowUpRight, BarChart3, BellRing, Flame, Gauge, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
+import { ArrowUpRight, BarChart3, BellRing, Flame, Gauge, LineChart, Link2, ShieldCheck, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
 import type { AlertEvent, OverviewMarket } from '@/lib/api'
 import { fmtBigNum } from '@/lib/format'
 import type { DimensionMembersTarget } from '@/components/DimensionMembersDialog'
@@ -21,6 +21,7 @@ import {
 } from './widgets'
 import type { DashboardItem, WidgetType } from './layout'
 import { ExternalLinkWidget } from './ExternalLinkWidget'
+import { S10PremiumWidget } from './S10PremiumWidget'
 
 /** 渲染上下文: 数据切片与交互回调(由 Dashboard 页提供, 组件不自取数据) */
 export interface WidgetCtx {
@@ -197,6 +198,10 @@ export const WIDGET_DEFS: WidgetDef[] = [
     render: ctx => sectionCard(<TrendWidget ctx={ctx} />),
   },
   {
+    id: 's10-premium', label: 'S10溢价', icon: ShieldCheck, minW: 3, minH: 5, defW: 6, defH: 8,
+    render: () => <S10PremiumWidget />,
+  },
+  {
     id: 'concept-rank', label: '概念热度', icon: Flame, minW: 3, minH: 6, defW: 6, defH: 8,
     render: ctx => (
       <HotRankCard title="概念热度" rank={ctx.data.concept_rank} configUrl="/concept-analysis"
@@ -281,6 +286,7 @@ export function minSizeOf(t: WidgetType): { w: number; h: number } {
 }
 
 /** 默认布局 — 用户定稿 v2(2026-09-27): 顶部通栏 → 中段四列等高(分布/雷达/趋势/梯队 各8行) → 双热度+右侧监控高栏 → 四榜单。
+ *  v3(2026-10-19): 补入 s10-premium(此前只在注册表里、不在默认布局, 首页看不到)。
  * 坐标必须是竖直压实后的稳定形态(列内不留空隙), 否则 RGL 渲染时会自动上提,
  * 导致「恢复默认」的 JSON 等值判断永不成立、每次都落 blob 而非 null。 */
 export const DEFAULT_LAYOUT: DashboardItem[] = [
@@ -290,9 +296,10 @@ export const DEFAULT_LAYOUT: DashboardItem[] = [
   { i: 'radar', t: 'radar', x: 3, y: 4, w: 3, h: 8 },
   { i: 'trend', t: 'trend', x: 6, y: 4, w: 3, h: 8 },
   { i: 'ladder', t: 'ladder', x: 9, y: 4, w: 3, h: 8 },
-  { i: 'concept-rank', t: 'concept-rank', x: 0, y: 12, w: 4, h: 9 },
-  { i: 'industry-rank', t: 'industry-rank', x: 4, y: 12, w: 4, h: 9 },
-  { i: 'monitor', t: 'monitor', x: 8, y: 12, w: 4, h: 22 },
+  { i: 's10-premium', t: 's10-premium', x: 0, y: 12, w: 4, h: 9 },
+  { i: 'concept-rank', t: 'concept-rank', x: 4, y: 12, w: 4, h: 9 },
+  { i: 'industry-rank', t: 'industry-rank', x: 8, y: 12, w: 4, h: 9 },
+  { i: 'monitor', t: 'monitor', x: 8, y: 21, w: 4, h: 22 },
   { i: 'gainers', t: 'gainers', x: 0, y: 21, w: 2, h: 13 },
   { i: 'losers', t: 'losers', x: 2, y: 21, w: 2, h: 13 },
   { i: 'turnover', t: 'turnover', x: 4, y: 21, w: 2, h: 13 },

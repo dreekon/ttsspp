@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import polars as pl
 
-from app.api import screener
 from app.api.kline import _attach_ext, _get_stock_info
+from app.services import ext_read
 from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField
 
 
@@ -98,7 +98,7 @@ def test_attach_ext_maps_values_from_loader(monkeypatch):
     original_info = resp["stock_info"]
     repo = _FakeRepo(_instruments_df(), None)
     monkeypatch.setattr(
-        screener, "_load_ext_value_maps",
+        ext_read, "_load_ext_value_maps",
         lambda r, cols: {"cfg1__score": {"600000.SH": 88.5}, "cfg1__note": {}},
     )
     out = _attach_ext(resp, repo, "600000.SH", "cfg1.score,cfg1.note")
@@ -116,7 +116,7 @@ def test_attach_ext_loader_failure_yields_none_values(monkeypatch):
     def _boom(r, cols):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(screener, "_load_ext_value_maps", _boom)
+    monkeypatch.setattr(ext_read, "_load_ext_value_maps", _boom)
     out = _attach_ext(resp, repo, "600000.SH", "cfg1.score")
     assert out["stock_info"]["ext"] == {"cfg1__score": None}
 

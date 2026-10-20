@@ -1,6 +1,7 @@
 """数据画像 API —— 让前端知道"我们本地有什么数据"。"""
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
@@ -24,7 +25,7 @@ router = APIRouter(prefix="/api/data", tags=["data"])
 
 _TABLE_TTL = 30.0  # 兜底 TTL,即使没人调 invalidate 也会过期
 _TABLE_TTL_LARGE = 120.0  # 大表(分钟K等)单独 TTL，避免多分区聚合反复重算
-_STORAGE_TTL = 60.0  # storage 文件扫描独立 TTL,stage 写完不触发重算
+_STORAGE_TTL = 900.0  # storage 文件扫描独立 TTL,stage 写完不触发重算
 
 # 聚合慢的大表（分区数多、行数多），使用更长的 TTL
 _LARGE_TABLES = {"minute"}
@@ -32,6 +33,13 @@ _LARGE_TABLES = {"minute"}
 _storage_cache: dict[str, Any] | None = None
 _storage_cache_ts: float = 0.0
 _storage_lock = threading.Lock()
+
+# instruments 标的数独立缓存：symbol 清单低频变化,但 daily/enriched 等
+# 多个 aggregate 都依赖它,加长 TTL 减少重复打表。
+_INSTRUMENTS_TTL = 300.0
+_instruments_count_cache: int | None = None
+_instruments_count_ts: float = 0.0
+_instruments_count_lock = threading.Lock()
 
 _table_cache: dict[str, dict | None] = {
     "daily": None,
@@ -72,6 +80,25 @@ def invalidate_data_cache(table: str | None = None) -> None:
         elif table in _table_cache:
             _table_cache[table] = None
             _table_cache_ts[table] = 0.0
+    # instruments 标的数缓存: 全清或显式清 instruments 时一并失效
+    # （instruments 表写入走 table="instruments"; None=pipeline 完成/clear）。
+    if table is None or table == "instruments":
+        global _instruments_count_cache, _instruments_count_ts
+        with _instruments_count_lock:
+            _instruments_count_cache = None
+            _instruments_count_ts = 0.0
+
+
+def invalidate_storage_only() -> None:
+    """仅清 storage 文件扫描缓存 (不动表级 aggregate / _last_finished / instruments 计数)。
+
+    供单 stage 写完的细粒度失效使用: 该事件点数据文件数/大小已变, 但表级 aggregate
+    与 pipeline 终态缓存无关, 不应被牵连失效。_STORAGE_TTL(900s) 仍作兜底。
+    """
+    global _storage_cache, _storage_cache_ts
+    with _storage_lock:
+        _storage_cache = None
+        _storage_cache_ts = 0.0
 
 
 def invalidate_storage_cache() -> None:
@@ -122,84 +149,157 @@ def _safe_aggregate(repo, view: str) -> dict | None:
     }
 
 
+def _real_date_range(table_dir: Path) -> tuple[str, str] | None:
+    """真实数据日期范围: 各分区文件读 date 列 min/max (单列扫描)。
+
+    `date=YYYY-MM-DD` 目录直接取目录名; 若出现按年合并的 `year=YYYY` 目录
+    (本机不使用该布局, 仅作读取兼容), 读该文件 date 列的实际 min/max ——
+    目录名口径会把它按整年计, latest 虚高到年末。
+    """
+    import polars as pl
+
+    lo: str | None = None
+    hi: str | None = None
+    for d in table_dir.iterdir():
+        if not d.is_dir():
+            continue
+        if d.name.startswith("date=") and len(d.name) == 15:
+            vlo = vhi = d.name[5:]
+        elif d.name.startswith("year=") and len(d.name) == 9 and d.name[5:].isdigit():
+            f = d / "part.parquet"
+            if not f.is_file():
+                continue
+            try:
+                s = pl.scan_parquet(f).select(
+                    pl.col("date").min().alias("mn"), pl.col("date").max().alias("mx")
+                ).collect().row(0)
+            except Exception:  # noqa: BLE001
+                continue
+            if s[0] is None or s[1] is None:
+                continue
+            vlo, vhi = str(s[0])[:10], str(s[1])[:10]
+        else:
+            continue
+        if lo is None or vlo < lo:
+            lo = vlo
+        if hi is None or vhi > hi:
+            hi = vhi
+    if lo is None or hi is None:
+        return None
+    return lo, hi
+
+
+def _trading_days_from_partitions(table_dir: Path) -> int | None:
+    """从分区目录统计交易日数: 日目录=1 天; 年目录读该年 parquet date 列 distinct。"""
+    import polars as pl
+    days = 0
+    for d in table_dir.iterdir():
+        if not d.is_dir():
+            continue
+        if d.name.startswith("date="):
+            if len(d.name) == 15:
+                days += 1
+        elif d.name.startswith("year="):
+            f = d / "part.parquet"
+            if f.exists():
+                with contextlib.suppress(Exception):
+                    days += pl.read_parquet(f, columns=["date"]).get_column("date").n_unique()
+    return days or None
+
+
 def _safe_aggregate_daily(repo, view: str = "kline_daily") -> dict | None:
     """日K轻量统计 — 零数据扫描。
 
     从分区目录名获取日期范围和交易日数，不读任何 parquet。
-    标的数从 instruments 小表获取（~5000行，毫秒级）。
+    标的数从 instruments 小表获取（走 TTL 缓存）。
     """
     daily_dir = repo.store.data_dir / "kline_daily"
     if not daily_dir.exists():
         return None
-    dates: list[str] = []
-    for d in daily_dir.iterdir():
-        if d.is_dir() and d.name.startswith("date="):
-            dates.append(d.name[5:])
-    if not dates:
+    rng = _real_date_range(daily_dir)
+    if rng is None:
         return None
-    dates.sort()
 
     symbols = _count_instruments_symbols(repo)
 
     return {
         "rows": 0,
-        "earliest_date": dates[0],
-        "latest_date": dates[-1],
+        "earliest_date": rng[0],
+        "latest_date": rng[1],
         "symbols_covered": symbols,
-        "trading_days": len(dates),
+        "trading_days": _trading_days_from_partitions(daily_dir),
     }
 
 
 def _safe_aggregate_enriched(repo) -> dict | None:
     """Enriched 轻量统计 — 零数据扫描。
 
-    字段数从 DESCRIBE 读 schema（不碰数据），毫秒级。
-    日期范围从分区目录名获取（同 minute 策略），不读任何 parquet。
-    标的数从 instruments 小表取。
+    字段数从**单个分区文件**的 schema 读（视图 DESCRIBE 需扫全部 6000+ 分区，
+    单文件 schema 毫秒级）；日期范围从分区目录名获取（同 daily 策略），
+    不读任何 parquet 数据。标的数从 instruments 小表取。
     """
-    # 字段数：读 schema，不碰数据
-    fields = 0
-    try:
-        cols = repo.execute_all("DESCRIBE kline_enriched")
-        fields = len(cols)
-    except Exception:  # noqa: BLE001
-        pass
-
-    # 日期范围：从分区目录名获取，不扫数据
     enriched_dir = repo.store.data_dir / "kline_daily_enriched"
     if not enriched_dir.exists():
         return None
-    dates: list[str] = []
-    for d in enriched_dir.iterdir():
-        if d.is_dir() and d.name.startswith("date="):
-            dates.append(d.name[5:])
-    if not dates:
+    sample_file: Path | None = None
+    for d in sorted(enriched_dir.iterdir()):
+        if not d.is_dir():
+            continue
+        if sample_file is None:
+            candidate = next(d.glob("*.parquet"), None)
+            if candidate is not None:
+                sample_file = candidate
+    rng = _real_date_range(enriched_dir)
+    if rng is None:
         return None
-    dates.sort()
+
+    # 字段数：读单个分区文件的 schema，不碰全量数据（毫秒级）
+    fields = 0
+    if sample_file is not None:
+        try:
+            cols = repo.execute_all(
+                f"DESCRIBE SELECT * FROM read_parquet('{sample_file.as_posix()}')"
+            )
+            fields = len(cols)
+        except Exception:  # noqa: BLE001
+            pass
 
     symbols = _count_instruments_symbols(repo)
 
     return {
         "rows": 0,
         "fields": fields,
-        "earliest_date": dates[0],
-        "latest_date": dates[-1],
+        "earliest_date": rng[0],
+        "latest_date": rng[1],
         "symbols_covered": symbols,
-        "trading_days": len(dates),
+        "trading_days": _trading_days_from_partitions(enriched_dir),
     }
 
 
 def _count_instruments_symbols(repo) -> int:
-    """从 instruments 小表取标的数（~5000行，毫秒级）。"""
+    """标的数（instruments 小表,毫秒级）。
+
+    TTL 缓存: symbol 清单低频变化(instruments 日更一次),没必要每次
+    status 轮询都打表。事件失效: instruments 相关写入路径在
+    daily_pipeline._invalidate("instruments") 时一并清掉。
+    """
+    global _instruments_count_cache, _instruments_count_ts
+    now = time.time()
+    with _instruments_count_lock:
+        if _instruments_count_cache is not None and (now - _instruments_count_ts) < _INSTRUMENTS_TTL:
+            return _instruments_count_cache
     try:
         sym_row = repo.execute_one(
             "SELECT count(DISTINCT symbol) FROM instruments"
         )
-        if sym_row and sym_row[0]:
-            return int(sym_row[0])
+        count = int(sym_row[0]) if sym_row and sym_row[0] else 0
     except Exception:  # noqa: BLE001
-        pass
-    return 0
+        count = 0
+    with _instruments_count_lock:
+        # 缓存空值防 miss 风暴（表短暂不可读时 0 也算一次有效结果）
+        _instruments_count_cache = count
+        _instruments_count_ts = now
+    return count
 
 
 def _safe_aggregate_instruments(repo) -> dict | None:
@@ -346,15 +446,20 @@ def _safe_aggregate_etf_daily(repo) -> dict | None:
 
 
 def _safe_aggregate_adj_factor(repo) -> dict | None:
-    """adj_factor 视图统计,日期范围对齐日 K 覆盖区间。"""
+    """adj_factor 视图统计,日期范围对齐日 K 覆盖区间。
+
+    日 K 日期范围从分区目录名解析（同 _safe_aggregate_daily,不扫 kline_daily
+    全表 —— 那次 min/max 扫描是 80-90s 级卡死源）。adj_factor 本体是单文件
+    小表,聚合毫秒级,保留原 SQL。
+    """
+    daily_dir = repo.store.data_dir / "kline_daily"
+    if not daily_dir.exists():
+        return None
+    rng = _real_date_range(daily_dir)
+    if rng is None:
+        return None
+    d_min, d_max = rng
     try:
-        # 取日 K 的日期范围作为过滤条件
-        dr = repo.execute_one(
-            "SELECT min(date), max(date) FROM kline_daily"
-        )
-        if not dr or not dr[0]:
-            return None
-        d_min, d_max = dr[0], dr[1]
         row = repo.execute_one(
             """SELECT count(*) AS rows,
                       count(DISTINCT symbol) AS symbols,

@@ -1,0 +1,44 @@
+#!/bin/bash
+# TradingAgents-astock 每日更新检查
+# 有更新时输出摘要（推送通知），无更新则静默
+set -euo pipefail
+
+REPO="/vol1/1000/appdata/trading-agents"
+cd "$REPO"
+
+# 记录更新前的版本
+OLD_HEAD=$(git rev-parse HEAD)
+
+# fetch 远程更新
+git fetch origin main 2>/dev/null || {
+    # fetch 失败，静默退出不报错
+    exit 0
+}
+
+NEW_HEAD=$(git rev-parse origin/main)
+
+# 无更新判定：origin/main 不含相对本地的任何新提交（即 origin/main 是 HEAD 的祖先）。
+# 注意：本地为 fork 且常年领先 origin/main，此时 HEAD != origin/main，
+# 但并没有新的上游提交，不能用 HEAD 与 origin/main 是否相等来判断。
+NEW_COUNT=$(git rev-list --count "$OLD_HEAD".."$NEW_HEAD")
+
+if [ "$NEW_COUNT" -eq 0 ]; then
+    # 无更新，静默
+    exit 0
+fi
+
+# 有更新，执行 pull
+git pull origin main 2>/dev/null || exit 0
+
+# 生成更新摘要
+NEW_COMMITS=$(git log --oneline "$OLD_HEAD".."$NEW_HEAD")
+LATEST_TAG=$(git log -1 --format="%s (%cr)" "$NEW_HEAD")
+
+cat <<EOF
+📦 TradingAgents-astock 更新通知
+
+新增 $NEW_COUNT 个提交，已自动拉取更新：
+$NEW_COMMITS
+
+最新: $LATEST_TAG
+EOF

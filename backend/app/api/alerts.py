@@ -37,7 +37,8 @@ def list_alerts(
     )
     if ext_columns and events:
         try:
-            from app.api.screener import _load_ext_value_maps, _rows_with_ext
+            from app.api.screener import _rows_with_ext
+            from app.services.ext_read import _load_ext_value_maps
             repo = request.app.state.repo
             value_maps = _load_ext_value_maps(repo, ext_columns)
             if value_maps:

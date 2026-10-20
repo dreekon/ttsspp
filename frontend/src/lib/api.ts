@@ -978,13 +978,23 @@ export interface AbnormalWindowInfo {
 
 export type AbnormalStatus = 'triggered' | 'edge' | 'watch'
 
-export interface AbnormalRow {
+/** 同花顺归属标签 (扩展数据 ext_hy_ths / ext_gn_ths), 未配置扩展数据时为 null */
+export interface AbnormalExtLabels {
+  industry?: string | null   // 所属同花顺行业, 三级用 "-" 连接
+  concepts?: string | null   // 所属概念, 多个用 ";" 连接
+}
+
+export interface AbnormalRow extends AbnormalExtLabels {
   symbol: string
   name: string | null
   board: string
   st: boolean
   close: number | null
   rt_pct: number | null
+  /** 日振幅 (小数制) — 与 close/rt_pct 同取快照日 */
+  amplitude?: number | null
+  /** 换手率 (百分数原值) — 与 close/rt_pct 同取快照日 */
+  turnover_rate?: number | null
   windows: Record<string, AbnormalWindowInfo>
   max_closeness: number
   status: AbnormalStatus
@@ -1010,7 +1020,7 @@ export interface AbnormalOverview {
 export type IntradaySignalKey = 'limit_up' | 'broken' | 'recovery' | 'limit_down'
   | 'new_high' | 'new_low' | 'volume_surge'
 
-export interface AbnormalIntradayRow {
+export interface AbnormalIntradayRow extends AbnormalExtLabels {
   symbol: string
   name?: string | null
   close?: number | null
@@ -2270,6 +2280,20 @@ export interface SectorRotationUniverseItem {
   excluded?: boolean
 }
 
+// ===== 二开扩展类型 (frontend/src/custom/) =====
+
+/** 定时任务报告 (WorkBuddy automation 推送, GET/POST /api/wb/tasks) */
+export type WbTask = {
+  ts: number
+  task: string
+  status: 'ok' | 'fail'
+  /** 上报方简称: workbuddy / tsp / tsp-cron / hermes / dsh ... (历史数据可能缺失) */
+  author?: string
+  content: string
+}
+
+export type WbTasksResp = { tasks: WbTask[]; total: number }
+
 /** 页面插件元数据 — data/ext_pages/{id}/page.json, 后端源 app/services/ext_pages.py */
 export interface RuntimePagePack {
   id: string
@@ -2321,6 +2345,17 @@ export interface UpgradeGuardStatus {
 // ===== API surface =====
 export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
+
+  /** 定时任务报告: 时间倒序 + 文件内总数 (二开: custom/wbtasks) */
+  wbTasks: (params?: { days?: number; limit?: number; task?: string; status?: string }) => {
+    const q = new URLSearchParams()
+    if (params?.days != null) q.set('days', String(params.days))
+    if (params?.limit != null) q.set('limit', String(params.limit))
+    if (params?.task) q.set('task', params.task)
+    if (params?.status) q.set('status', params.status)
+    const qs = q.toString()
+    return request<WbTasksResp>(`/api/wb/tasks${qs ? `?${qs}` : ''}`)
+  },
 
   // ===== Auth (访问认证) =====
   authStatus: () =>

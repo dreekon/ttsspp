@@ -37,6 +37,7 @@ import {
   Moon,
   X,
   WifiOff,
+  Gauge,
   Menu,
   PanelLeft,
   PanelLeftClose,
@@ -89,6 +90,7 @@ const nav = [
   { to: '/factors',          label: '因子',     icon: IconFactors },
   { to: '/backtest',         label: '回测',     icon: IconBacktest },
   { to: '/regime',           label: '市场环境', icon: IconRegime },
+  { to: '/s10',              label: 'S10监控',  icon: Gauge },
   { to: '/indices',          label: '指数',     icon: IconIndices },
   { to: '/data',             label: '数据',     icon: IconData },
 ] as const

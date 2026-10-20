@@ -53,7 +53,9 @@ EXPECTED_OPEN_ENDPOINTS: set[str] = {
     "DELETE /api/paper/auto_rules/{rule_id}",
     "GET /api/paper/auto_rules",
     "POST /api/paper/auto_rules/{rule_id}/enabled",
+    "DELETE /api/paper/account",
     "GET /api/paper/compare",
+    "GET /api/paper/rounds",
     "POST /api/paper/freeze",
     "GET /api/paper/nav",
     "POST /api/paper/orders",
@@ -78,6 +80,8 @@ EXPECTED_OPEN_ENDPOINTS: set[str] = {
     "POST /api/screener/run",
     "POST /api/screener/run_all",
     "POST /api/screener/run_preset",
+    # 二开扩展 (app/custom/wb_tasks.py): WorkBuddy 定时任务报告推送, scope=push:wb
+    "POST /api/wb/tasks",
     "GET /api/screener/strategies",
     "GET /api/strategies",
     "GET /api/strategies/ai/status",

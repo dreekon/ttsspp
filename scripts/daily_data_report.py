@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""每日数据更新检查 —— 同步完成后巡检全链路数据, 把说明推到 TSP 任务报告看板。
+
+背景:
+    盘后链路是「.15 stockdb 同步 (16:30) + TSP 盘后管道」两段, 谁先谁后不固定,
+    且每轮 data* 目录数量不固定。本脚本不猜进度, 只等「数据本身可验证就绪」:
+    日K 定版 (quote_ts ≥ 15:00) 且 分钟K 收满 (≥14:57) 才出报告。
+
+产出:
+    一份 Markdown 说明 POST 到 /api/wb/tasks (看板: 「定时任务报告看板」页),
+    与财经早报/新闻分析等其他任务报告并列归档。
+
+用法:
+    daily_data_report.py             # 立即巡检并推送 (数据未就绪也照实标注)
+    daily_data_report.py --wait      # 轮询等到就绪再推送 (systemd timer 用)
+    daily_data_report.py --dry-run   # 只打印报告, 不推送
+    daily_data_report.py --force     # 忽略「当日已推送」去重
+
+退出码: 0 = 已推送或已跳过; 1 = 推送失败; 2 = 非交易日跳过。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, time as dtime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+DATA_DIR = Path(os.environ.get("TSP_DATA_DIR", "/vol1/1000/appdata/tsp/data"))
+BACKEND_DIR = Path(os.environ.get("TSP_BACKEND_DIR", "/vol1/1000/appdata/tsp/backend"))
+BASE_URL = os.environ.get("TSP_BASE_URL", "http://127.0.0.1:8888")
+TASK_NAME = "每日数据更新检查"
+# 上报方简称: 看板按此区分来源 (workbuddy / tsp / hermes / dsh ...)
+REPORTER = os.environ.get("REPORT_AUTHOR", "tsp-cron")
+CN = ZoneInfo("Asia/Shanghai")
+
+# .15 stockdb (LGDB 兼容接口) —— 分钟线与分时图的上游
+STOCKDB = os.environ.get("STOCKDB_URL", "http://10.10.10.15:7899")
+
+# 就绪门槛: 低于此认为当日尚未落完 (留足停牌/新股余量, 不必取满 5567)
+MIN_DAILY_ROWS = 4000
+MIN_MINUTE_SYMBOLS = 4000
+DAILY_FINAL_AT = dtime(15, 0)   # 与 quote_service._FINAL_BOUNDARY["close_final"] 对齐
+MINUTE_FINAL_AT = dtime(14, 57)
+
+WAIT_DEADLINE = os.environ.get("REPORT_DEADLINE", "18:00")  # --wait 的最晚等待时刻
+POLL_SECONDS = int(os.environ.get("REPORT_POLL_SECONDS", "300"))
+
+WEEK = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+
+
+# ────────────────────────────── 基础工具 ──────────────────────────────
+
+def now() -> datetime:
+    return datetime.now(CN)
+
+
+def part_path(table: str, day: date | None) -> Path | None:
+    base = DATA_DIR / table
+    if day is not None:
+        p = base / f"date={day.isoformat()}" / "part.parquet"
+        return p if p.exists() else None
+    parts = sorted(base.glob("date=*/part.parquet"))
+    return parts[-1] if parts else None
+
+
+def part_days(table: str) -> list[date]:
+    base = DATA_DIR / table
+    out: list[date] = []
+    if not base.is_dir():
+        return out
+    for p in base.glob("date=*"):
+        try:
+            out.append(date.fromisoformat(p.name[5:]))
+        except ValueError:
+            continue
+    return sorted(out)
+
+
+_con = None
+
+
+def q(sql: str):
+    """跑一条 duckdb 查询; 出错返回 None (缺表/缺列都不该让报告失败)。"""
+    global _con
+    try:
+        import duckdb
+        if _con is None:
+            _con = duckdb.connect()
+        return _con.execute(sql).fetchall()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] query failed: {exc}", file=sys.stderr)
+        return None
+
+
+def pp(path: Path) -> str:
+    return str(path)
+
+
+def fmt_int(n) -> str:
+    try:
+        return f"{int(n):,}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def ts_to_dt(ms) -> datetime | None:
+    try:
+        v = int(ms or 0)
+    except (TypeError, ValueError):
+        return None
+    if v <= 0:
+        return None
+    # 兼容秒/毫秒
+    return datetime.fromtimestamp(v / 1000 if v > 10**11 else v, tz=CN)
+
+
+# ────────────────────────────── 数据采集 ──────────────────────────────
+
+def is_trading_day(day: date) -> bool:
+    """指数日K 当日有分区即视为交易日 (节假日无分区)。"""
+    return part_path("kline_index_daily", day) is not None
+
+
+def daily_stats(day: date) -> dict:
+    p = part_path("kline_daily", day)
+    if p is None:
+        return {"exists": False}
+    out = {"exists": True}
+    r = q(f"select count(*), count(distinct symbol) from read_parquet('{pp(p)}')")
+    if r:
+        out["rows"], out["symbols"] = int(r[0][0]), int(r[0][1])
+    r = q(f"select max(quote_ts), min(quote_ts) from read_parquet('{pp(p)}')")
+    if r:
+        out["quote_ts_max"] = ts_to_dt(r[0][0])
+        out["quote_ts_min"] = ts_to_dt(r[0][1])
+    return out
+
+
+def minute_stats(day: date) -> dict:
+    p = part_path("kline_minute", day)
+    if p is None:
+        return {"exists": False}
+    out = {"exists": True}
+    r = q(
+        f"select count(*), count(distinct symbol), min(datetime), max(datetime) "
+        f"from read_parquet('{pp(p)}')"
+    )
+    if r:
+        out["rows"] = int(r[0][0])
+        out["symbols"] = int(r[0][1])
+        out["dt_min"], out["dt_max"] = r[0][2], r[0][3]
+    r = q(f"select source, count(*) from read_parquet('{pp(p)}') group by 1 order by 2 desc")
+    if r:
+        out["sources"] = [(str(a), int(b)) for a, b in r[:4]]
+    if out.get("symbols"):
+        out["bars_per_symbol"] = round(out["rows"] / out["symbols"], 1)
+    return out
+
+
+def table_quick(table: str, day: date) -> dict:
+    p = part_path(table, day)
+    if p is None:
+        return {"exists": False}
+    r = q(f"select count(*), count(distinct symbol) from read_parquet('{pp(p)}')")
+    if not r:
+        return {"exists": True}
+    return {"exists": True, "rows": int(r[0][0]), "symbols": int(r[0][1])}
+
+
+def etf_gap(today: date) -> dict:
+    etf_days = set(part_days("kline_etf_daily"))
+    latest = max(etf_days) if etf_days else None
+    # 交易日基准取指数日K 分区 (TSP 自身认定的交易日)
+    ref = [d for d in part_days("kline_index_daily") if d <= today][-15:]
+    missing = [d for d in ref if d not in etf_days]
+    syms = None
+    if latest:
+        st = table_quick("kline_etf_daily", latest)
+        syms = st.get("symbols")
+    return {"latest": latest, "missing": missing, "symbols": syms}
+
+
+def sync_jobs(today: date) -> list[dict]:
+    out = []
+    base = DATA_DIR / "job_store"
+    if not base.is_dir():
+        return out
+    files = sorted(base.glob("*.json"), key=lambda p: p.stat().st_mtime)[-40:]
+    for f in files:
+        try:
+            j = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        started = j.get("started_at") or ""
+        try:
+            st = datetime.fromisoformat(started.replace("Z", "+00:00")).astimezone(CN)
+        except Exception:  # noqa: BLE001
+            continue
+        if st.date() != today:
+            continue
+        out.append(
+            {
+                "status": j.get("status"),
+                "stage": j.get("stage"),
+                "error": j.get("error"),
+                "duration": j.get("duration_s"),
+                "started": st,
+                "result": j.get("result"),
+                "progress": j.get("progress"),
+            }
+        )
+    out.sort(key=lambda r: r["started"])
+    return out
+
+
+def integrity_issue_list() -> list[str]:
+    """复用后端既有完整性扫描 (缺依赖/异常时降级为 None)。"""
+    try:
+        sys.path.insert(0, str(BACKEND_DIR))
+        from app.services import data_integrity  # noqa: PLC0415
+
+        issues = data_integrity.scan_recent_integrity(DATA_DIR)
+        return [f"{i.day.isoformat()} {i.table} {i.kind}" for i in issues]
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] integrity scan unavailable: {exc}", file=sys.stderr)
+        return []
+
+
+def s10_today(today: date) -> dict:
+    f = DATA_DIR / "s10_premium_events.jsonl"
+    if not f.exists():
+        return {"exists": False, "count": 0}
+    cnt, last = 0, None
+    try:
+        with f.open(encoding="utf-8") as fh:
+            for line in fh:
+                if today.isoformat() in line:
+                    cnt += 1
+                    last = line.strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return {"exists": True, "count": cnt, "last": last}
+
+
+def stockdb_probe() -> dict:
+    """探 .15:7899 日K/分钟K 两个端点 (只判可达与体量, 不解析私有二进制)。"""
+    out = {}
+    for label, target in (("daily", "日k:600702"), ("minute", "分钟k:600702")):
+        url = f"{STOCKDB}/?cmd=get&t={urllib.parse.quote(target)}"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "tsp-data-report"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = resp.read()
+                out[label] = {"status": resp.status, "bytes": len(body)}
+        except Exception as exc:  # noqa: BLE001
+            out[label] = {"status": None, "error": str(exc)[:120], "bytes": 0}
+    return out
+
+
+def readiness(today: date) -> tuple[bool, dict, dict]:
+    d = daily_stats(today)
+    m = minute_stats(today)
+    d_ok = bool(
+        d.get("exists")
+        and d.get("rows", 0) >= MIN_DAILY_ROWS
+        and d.get("quote_ts_max")
+        and d["quote_ts_max"].date() == today
+        and d["quote_ts_max"].time() >= DAILY_FINAL_AT
+    )
+    m_ok = bool(
+        m.get("exists")
+        and m.get("symbols", 0) >= MIN_MINUTE_SYMBOLS
+        and m.get("dt_max")
+        and m["dt_max"].date() == today
+        and m["dt_max"].time() >= MINUTE_FINAL_AT
+    )
+    return (d_ok and m_ok), d, m
+
+
+# ────────────────────────────── 报告生成 ──────────────────────────────
+
+def build_report(today: date, ready: bool, d: dict, m: dict) -> tuple[str, str]:
+    nowdt = now()
+    core: list[str] = []   # 核心表缺口 → 判 fail
+    side: list[str] = []   # 非核心 (ETF/任务/完整性/上游探针) → 只提示
+    lines: list[str] = []
+
+    idx = table_quick("kline_index_daily", today)
+    enr = table_quick("kline_daily_enriched", today)
+    etf = etf_gap(today)
+    jobs = sync_jobs(today)
+    integ = integrity_issue_list()
+    s10 = s10_today(today)
+    sb = stockdb_probe()
+
+    # ---- 状态判定 ----
+    if not d.get("exists"):
+        core.append("日K 当日无分区: 盘后同步还没写盘")
+    elif d.get("quote_ts_max") and d["quote_ts_max"].time() < DAILY_FINAL_AT:
+        core.append(
+            f"日K 停留在盘中快照 ({d['quote_ts_max']:%H:%M}), 未定版到 15:00 收盘价"
+        )
+    elif d.get("rows", 0) < MIN_DAILY_ROWS:
+        core.append(f"日K 覆盖只有 {fmt_int(d.get('rows'))} 只, 低于全市场量级")
+
+    if not m.get("exists"):
+        core.append("分钟K 当日无分区")
+    elif m.get("dt_max") and m["dt_max"].time() < MINUTE_FINAL_AT:
+        core.append(f"分钟K 只到 {m['dt_max']:%H:%M}, 尾盘未收满")
+    elif m.get("symbols", 0) < MIN_MINUTE_SYMBOLS:
+        core.append(f"分钟K 覆盖仅 {fmt_int(m.get('symbols'))} 只")
+
+    if etf["missing"]:
+        gap_txt = "、".join(x.strftime("%m-%d") for x in etf["missing"][-5:])
+        side.append(f"ETF 日K 缺 {len(etf['missing'])} 个交易日 ({gap_txt})")
+
+    if enr.get("exists") and d.get("rows") and enr.get("rows", 0) < d["rows"] * 0.98:
+        core.append(
+            f"日K衍生表(enriched) {fmt_int(enr.get('rows'))} 行 < 日K {fmt_int(d.get('rows'))} 行, 衍生计算未跟上"
+        )
+
+    if not (idx.get("exists") and idx.get("rows", 0) >= 5):
+        core.append(f"指数日K 当日缺失或覆盖不足 ({fmt_int(idx.get('rows'))} 条)")
+
+    failed_jobs = [j for j in jobs if j["status"] == "failed"]
+    if failed_jobs:
+        reasons = {str(j.get("error") or "未知"): 0 for j in failed_jobs}
+        for j in failed_jobs:
+            k = str(j.get("error") or "未知")
+            reasons[k] += 1
+        txt = ", ".join(f"{k}×{v}" for k, v in reasons.items())
+        side.append(f"今日同步任务失败 {len(failed_jobs)} 次 ({txt})")
+
+    if sb["daily"].get("status") != 200:
+        core.append("stockdb .15:7899 日K 端点不可达")
+    elif sb["minute"].get("status") != 200:
+        side.append("stockdb .15:7899 分钟K 端点不可达 (日K 端点正常)")
+
+    if integ:
+        side.append(f"完整性扫描发现 {len(integ)} 个问题分区 (见下)")
+
+    problems = core + side
+
+    # ---- 一句话结论 ----
+    intraday = nowdt.time() < dtime(15, 30)
+    if not ready and intraday:
+        verdict = "**盘中中间态**：日K 仍为快照、分钟K 未收满属正常，收盘定版后本报告会自动重出。"
+        status = "ok"
+    elif not ready:
+        verdict = "**未就绪**：当日数据未在预期时间内落完，下列缺口需人工确认。"
+        status = "fail"
+    elif core:
+        verdict = f"**核心数据有缺口**：{len(core)} 项核心问题、{len(side)} 项非核心提示，需关注。"
+        status = "fail"
+    elif side:
+        verdict = f"**核心正常，{len(side)} 项非核心缺口待跟进**（日K 已定版、分钟K 收满）。"
+        status = "ok"
+    else:
+        verdict = "**全链路正常**：日K 已定版、分钟K 收满、ETF 无新增缺口。"
+        status = "ok"
+
+    # ---- 正文 ----
+    lines.append(f"# 每日数据更新检查｜{today.isoformat()}（{WEEK[today.weekday()]}）")
+    lines.append("")
+    lines.append(f"**结论**：{verdict}")
+    lines.append("")
+    lines.append(
+        f"> 巡检时间 {nowdt:%Y-%m-%d %H:%M} · 数据盘 `data/` · "
+        f"上游 stockdb {STOCKDB.replace('http://', '')} · 门户 {BASE_URL.replace('http://', '')}"
+    )
+    lines.append("")
+
+    # 一、核心表
+    lines.append("## 一、核心表当日更新")
+    lines.append("")
+    lines.append("| 表 | 当日/最新 | 记录数 | 覆盖标的 | 状态 |")
+    lines.append("|---|---|---|---|---|")
+
+    def mark(ok: bool, warn: bool = False) -> str:
+        return "正常" if ok else ("待观察" if warn else "缺口")
+
+    if d.get("exists"):
+        d_final = bool(d.get("quote_ts_max") and d["quote_ts_max"].time() >= DAILY_FINAL_AT)
+        d_ok = d_final and d.get("rows", 0) >= MIN_DAILY_ROWS
+        when = f"{today:%m-%d} {d['quote_ts_max']:%H:%M}" if d.get("quote_ts_max") else f"{today:%m-%d}"
+        lines.append(
+            f"| 日K（个股） | {when}{' 定版' if d_final else ' 盘中快照'} | "
+            f"{fmt_int(d.get('rows'))} | {fmt_int(d.get('symbols'))} | {mark(d_ok)} |"
+        )
+    else:
+        lines.append(f"| 日K（个股） | 无 | — | — | 缺口 |")
+
+    if m.get("exists"):
+        m_final = bool(m.get("dt_max") and m["dt_max"].time() >= MINUTE_FINAL_AT)
+        m_ok = m_final and m.get("symbols", 0) >= MIN_MINUTE_SYMBOLS
+        span = f"{m['dt_min']:%H:%M}–{m['dt_max']:%H:%M}" if m.get("dt_max") else "—"
+        lines.append(
+            f"| 分钟K | {today:%m-%d} {span} | {fmt_int(m.get('rows'))} | "
+            f"{fmt_int(m.get('symbols'))} | {mark(m_ok)} |"
+        )
+    else:
+        lines.append("| 分钟K | 无 | — | — | 缺口 |")
+
+    if enr.get("exists"):
+        enr_ok = bool(d.get("rows")) and enr.get("rows", 0) >= d["rows"] * 0.98
+        lines.append(
+            f"| 日K 衍生（enriched） | {today:%m-%d} | {fmt_int(enr.get('rows'))} | "
+            f"{fmt_int(enr.get('symbols'))} | {mark(enr_ok)} |"
+        )
+    else:
+        lines.append("| 日K 衍生（enriched） | 无 | — | — | 缺口 |")
+
+    etf_ok = etf["latest"] == today
+    lines.append(
+        f"| ETF 日K | {etf['latest'].isoformat() if etf['latest'] else '无'} | — | "
+        f"{fmt_int(etf['symbols'])} | {mark(etf_ok)} |"
+    )
+
+    idx_ok = idx.get("exists") and idx.get("rows", 0) >= 5
+    lines.append(
+        f"| 指数日K | {today:%m-%d} | {fmt_int(idx.get('rows'))} | "
+        f"{fmt_int(idx.get('symbols'))} | {mark(bool(idx_ok))} |"
+    )
+    lines.append("")
+
+    # 二、链路探针
+    lines.append("## 二、数据链路探针")
+    lines.append("")
+    lines.append("| 链路 | 探针 | 结果 | 状态 |")
+    lines.append("|---|---|---|---|")
+    for label, key, name in (
+        ("stockdb 日K（.15:7899）", "daily", "GET 日k:600702"),
+        ("stockdb 分钟K（.15:7899）", "minute", "GET 分钟k:600702"),
+    ):
+        r = sb[key]
+        if r.get("status") == 200:
+            lines.append(f"| {label} | {name} | HTTP 200 · {r['bytes'] / 1024 / 1024:.1f}MB | 正常 |")
+        else:
+            lines.append(f"| {label} | {name} | {r.get('error') or '不可达'} | 缺口 |")
+    src_txt = "、".join(f"{s}({fmt_int(n)})" for s, n in (m.get("sources") or [])) or "—"
+    lines.append(f"| 分钟K 写入源 | kline_minute.source | {src_txt} | 参考 |")
+    if m.get("bars_per_symbol"):
+        lines.append(
+            f"| 分钟K 密度 | 行数/标的 | {m['bars_per_symbol']} 根/只（满档 240） | 参考 |"
+        )
+    lines.append("")
+
+    # 三、今日同步任务
+    lines.append("## 三、今日同步任务")
+    lines.append("")
+    if not jobs:
+        lines.append("今日无同步任务记录。")
+    else:
+        ok_n = sum(1 for j in jobs if j["status"] == "succeeded")
+        fail_n = sum(1 for j in jobs if j["status"] == "failed")
+        run_n = sum(1 for j in jobs if j["status"] == "running")
+        lines.append(f"共 {len(jobs)} 次：成功 {ok_n}、失败 {fail_n}" + (f"、进行中 {run_n}" if run_n else "") + "。")
+        lines.append("")
+        lines.append("| 开始 | 状态 | 阶段 | 进度 | 耗时 | 错误/结果 |")
+        lines.append("|---|---|---|---|---|---|")
+        for j in jobs[-8:]:
+            dur = f"{j['duration']:.0f}s" if j.get("duration") else "—"
+            note = j.get("error") or ""
+            if not note and j.get("result"):
+                note = json.dumps(j["result"], ensure_ascii=False)[:60]
+            st = {"succeeded": "成功", "failed": "失败", "running": "进行中"}.get(
+                str(j.get("status")), str(j.get("status"))
+            )
+            lines.append(
+                f"| {j['started']:%H:%M} | {st} | {j.get('stage') or '—'} | "
+                f"{j.get('progress') if j.get('progress') is not None else '—'} | {dur} | {note[:50] or '—'} |"
+            )
+    lines.append("")
+
+    # 四、异常与建议
+    lines.append("## 四、异常与建议")
+    lines.append("")
+    if not problems:
+        lines.append("今日未发现缺口。")
+    else:
+        for i, p in enumerate(problems, 1):
+            lines.append(f"{i}. {p}")
+        lines.append("")
+        lines.append("**建议**：")
+        for p in problems:
+            if "ETF 日K" in p:
+                lines.append(
+                    "- ETF 日K 走 TickFlow Free 档（盘中不更新），要么换付费 key，要么把 ETF 日K 切到 fuyao，"
+                    "否则缺口会一直累积。"
+                )
+            elif "stockdb" in p:
+                lines.append(
+                    "- stockdb 端点不可达先查 .15 是否在跑：`schtasks /query /tn stockdb-service`，"
+                    "再看 `D:\\stockdb\\stockdb_sync.log` 最近一轮是否收尾。"
+                )
+            elif "同步任务失败" in p:
+                lines.append(
+                    "- 失败任务看具体原因：`后端重启` 属被动中断，`用户手动取消` 属主动终止；"
+                    "核心表若仍正常则无需重跑。"
+                )
+            elif "分钟K" in p:
+                lines.append("- 分钟K 缺口先确认 7899 上游当日是否有数据，再决定是否单独补拉分钟线。")
+            elif "日K" in p:
+                lines.append("- 日K 未定版时不要跑衍生计算，等盘后批次收尾后重跑 enriched。")
+    if integ:
+        lines.append("")
+        lines.append("完整性扫描明细：")
+        for it in integ[:10]:
+            lines.append(f"- `{it}`")
+    lines.append("")
+
+    # 五、其他
+    lines.append("## 五、其他数据面")
+    lines.append("")
+    lines.append(
+        f"- S10 溢价事件：今日 {s10['count']} 条" + ("（无触发）" if s10["count"] == 0 else "")
+    )
+    fin_days = part_days("financials/income") if (DATA_DIR / "financials" / "income").is_dir() else []
+    lines.append(f"- 财务（income 分区）：{'最新 ' + fin_days[-1].isoformat() if fin_days else '未同步'}")
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+    lines.append(
+        "**口径**：日K「定版」= `quote_ts ≥ 15:00` 且覆盖 ≥ "
+        f"{MIN_DAILY_ROWS} 只；分钟K「收满」= 覆盖 ≥ {MIN_MINUTE_SYMBOLS} 只且末根 ≥ 14:57。"
+        "ETF 缺口以指数日K 分区为交易日基准计算。本报告由 `scripts/daily_data_report.py` 自动生成。"
+    )
+
+    return "\n".join(lines), status
+
+
+# ────────────────────────────── 推送 ──────────────────────────────
+
+def read_token() -> str | None:
+    f = DATA_DIR / "user_data" / ".wb_push_token"
+    try:
+        tok = f.read_text(encoding="utf-8").strip()
+        return tok or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def already_reported(today: date, *, require_final: bool = True) -> bool:
+    f = DATA_DIR / "user_data" / "wb_tasks.jsonl"
+    if not f.exists():
+        return False
+    try:
+        with f.open(encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or TASK_NAME not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                if r.get("task") != TASK_NAME:
+                    continue
+                ts = datetime.fromtimestamp(r.get("ts", 0) / 1000, tz=CN)
+                if ts.date() != today:
+                    continue
+                # 只有「收盘后推送的版本」才算已出报告; 盘中手工推的可以被收盘版覆盖
+                if not require_final or ts.time() >= dtime(15, 30):
+                    return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def post_report(task: str, status: str, content: str) -> bool:
+    token = read_token()
+    payload = json.dumps(
+        {"task": task, "status": status, "author": REPORTER, "content": content},
+        ensure_ascii=False,
+    ).encode()
+    url = f"{BASE_URL}/api/wb/tasks"
+    if token:
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                "User-Agent": f"{REPORTER}/1.0",
+                "X-Reporter": REPORTER,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read().decode("utf-8", "replace")
+                print(f"[ok] pushed to tsp: {body}")
+                return True
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+            print(f"[warn] HTTP {exc.code} from tsp: {detail}", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] push failed: {exc}", file=sys.stderr)
+
+    # 兜底: 后端不可用 (重启/未起) 时直写存储, 保证记录不丢
+    try:
+        sys.path.insert(0, str(BACKEND_DIR))
+        from app.services import wb_task_store  # noqa: PLC0415
+
+        rec = wb_task_store.append(
+            DATA_DIR, task=task, status=status, content=content, author=REPORTER
+        )
+        print(f"[ok] wrote directly to store, ts={rec['ts']}")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"[error] fallback append failed: {exc}", file=sys.stderr)
+        return False
+
+
+# ────────────────────────────── 主流程 ──────────────────────────────
+
+def deadline_dt(today: date) -> datetime:
+    hh, mm = (int(x) for x in WAIT_DEADLINE.split(":"))
+    return datetime.combine(today, dtime(hh, mm), tzinfo=CN)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="TSP 每日数据更新检查")
+    ap.add_argument("--wait", action="store_true", help="轮询等到数据就绪再推送")
+    ap.add_argument("--dry-run", action="store_true", help="只打印不推送")
+    ap.add_argument("--force", action="store_true", help="忽略当日已推送去重")
+    args = ap.parse_args()
+
+    today = now().date()
+    if not is_trading_day(today):
+        print(f"[skip] {today} 非交易日 (无指数日K 分区)")
+        return 2
+
+    if args.wait:
+        deadline = deadline_dt(today)
+        while True:
+            ready, d, m = readiness(today)
+            if ready:
+                print(f"[ok] 数据就绪 @ {now():%H:%M:%S}")
+                break
+            if now() >= deadline:
+                print(f"[warn] 等到 {WAIT_DEADLINE} 仍未就绪, 按实况出报告")
+                break
+            print(
+                f"[wait] {now():%H:%M} 未就绪 "
+                f"(日K rows={d.get('rows')} ts={d.get('quote_ts_max')}, "
+                f"分钟K syms={m.get('symbols')} dt={m.get('dt_max')}), "
+                f"{POLL_SECONDS}s 后重试"
+            )
+            time.sleep(POLL_SECONDS)
+    else:
+        ready, d, m = readiness(today)
+
+    content, status = build_report(today, ready, d, m)
+
+    if args.dry_run:
+        print(content)
+        print(f"\n[status={status} ready={ready}] (dry-run, 未推送)")
+        return 0
+
+    if already_reported(today) and not args.force:
+        print(f"[skip] {today} 已推送过「{TASK_NAME}」, 用 --force 覆盖")
+        return 0
+
+    ok = post_report(TASK_NAME, status, content)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

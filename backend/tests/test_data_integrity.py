@@ -60,10 +60,12 @@ def _write_daily_partition(root, table: str, day: date, quote_ts: int | None, sy
 
 def test_snapshot_predicate():
     noon = _ts_ms(FRIDAY, time(11, 58))
-    close_final = _ts_ms(FRIDAY, time(15, 0, 30))   # 15:00-15:30 的实时定版也不可信
-    after_cutoff = _ts_ms(FRIDAY, time(15, 30, 30))  # 过盘后固定价终止线才算收盘后写入
+    before_close = _ts_ms(FRIDAY, time(14, 59, 59))  # 收盘前 1 秒 → 盘中快照
+    close_final = _ts_ms(FRIDAY, time(15, 0, 30))    # 15:00 收盘定版 → 完整
+    after_cutoff = _ts_ms(FRIDAY, time(15, 30, 30))  # 盘后 → 完整
     assert _is_snapshot(FRIDAY, noon) is True
-    assert _is_snapshot(FRIDAY, close_final) is True
+    assert _is_snapshot(FRIDAY, before_close) is True
+    assert _is_snapshot(FRIDAY, close_final) is False
     assert _is_snapshot(FRIDAY, after_cutoff) is False
     assert _is_snapshot(FRIDAY, None) is False  # batch 历史 → 权威
 
@@ -109,15 +111,20 @@ def test_midday_snapshot_partition_is_flagged(tmp_path):
 
 
 def test_close_final_snapshot_is_flagged(tmp_path):
-    """15:00 后的 close_final 定版也是实时写入 → 判坏 (完整以盘后管道 batch 覆盖为准)。"""
+    """15:00 收盘定版 (close_final) 是完整数据 → 不判坏; 收盘前才是盘中快照。
+
+    回归 (2026-10-20): 旧阈值 15:30 把 fuyao 15:00:57 的收盘定版误判为
+    "盘中快照", 触发全市场重拉 (数据与 dump 权威值 100% 一致却被判坏)。
+    """
+    # 15:01 收盘定版 → 完整, 不判快照
     _write_daily_partition(tmp_path, "kline_daily", FRIDAY, _ts_ms(FRIDAY, time(15, 1)))
     _write_daily_partition(tmp_path, "kline_daily", TODAY, _ts_ms(TODAY, time(10, 0)))
-    issues = scan_recent_integrity(tmp_path, today=TODAY)
-    assert issues and issues[0].kind == "snapshot"
-
-    # 过 15:30 定版线 (盘后固定价终止) 的极晚写入 → 完整
-    _write_daily_partition(tmp_path, "kline_daily", FRIDAY, _ts_ms(FRIDAY, time(15, 31)))  # 覆写同分区
     assert scan_recent_integrity(tmp_path, today=TODAY) == []
+
+    # 14:59 收盘前 1 秒 (盘中停机) → 判快照
+    _write_daily_partition(tmp_path, "kline_daily", FRIDAY, _ts_ms(FRIDAY, time(14, 59)))
+    issues = scan_recent_integrity(tmp_path, today=TODAY)
+    assert [(i.day, i.kind) for i in issues] == [(FRIDAY, "snapshot")]
 
 
 def test_zero_volume_live_residue_amid_batch_rows_is_clean(tmp_path):
@@ -354,10 +361,12 @@ def test_branch4_start_without_stale_day_uses_latest():
 
 
 def test_timezone_conversion_is_cn():
-    # quote_ts 是毫秒 Unix 时间戳, 必须按 UTC+8 折算 — 15:30 边界用例
-    ts = int(datetime(2026, 8, 21, 7, 30, tzinfo=timezone.utc).timestamp() * 1000)  # 北京 15:30
+    # quote_ts 是毫秒 Unix 时间戳, 必须按 UTC+8 折算 — 收盘定版边界(15:00)两侧用例
+    ts = int(datetime(2026, 8, 21, 7, 30, tzinfo=timezone.utc).timestamp() * 1000)  # 北京 15:30 → 盘后完整
     assert _is_snapshot(FRIDAY, ts) is False
-    ts_morning = int(datetime(2026, 8, 21, 3, 58, tzinfo=timezone.utc).timestamp() * 1000)  # 北京 11:58
+    ts_at_close = int(datetime(2026, 8, 21, 7, 0, tzinfo=timezone.utc).timestamp() * 1000)  # 北京 15:00 → 收盘定版完整
+    assert _is_snapshot(FRIDAY, ts_at_close) is False
+    ts_morning = int(datetime(2026, 8, 21, 3, 58, tzinfo=timezone.utc).timestamp() * 1000)  # 北京 11:58 → 盘中快照
     assert _is_snapshot(FRIDAY, ts_morning) is True
 
 

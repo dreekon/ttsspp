@@ -24,6 +24,7 @@ import { navItemKey, type NavItem } from '@/lib/listNav'
 import { useListNav } from '@/lib/useListNav'
 import { DEFAULT_INTRADAY_DAYS } from '@/lib/kline'
 import { ExtensionSlot } from '@/extensions/ExtensionSlot'
+import { MoneyflowPanel } from './MoneyflowPanel'
 
 export interface Props {
   symbol: string | null
@@ -533,6 +534,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
             <div className="flex-1 overflow-auto p-3 sm:p-4">
               <div className="rounded border border-border/50 bg-base/30 p-3">
               {view === 'daily' ? (
+                <>
                 <StockPanel
                   symbol={symbol}
                   height={420}
@@ -546,6 +548,8 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   dailyKlineFlex="flex-[1.4]"
                   addedDate={addedDate}
                 />
+                <MoneyflowPanel symbol={symbol} />
+                </>
               ) : (
                 <div className="flex flex-col gap-3">
                 <StockPanel

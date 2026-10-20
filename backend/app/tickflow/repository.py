@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import threading
 import time
@@ -622,6 +623,9 @@ class KlineRepository:
         优化: 扩大历史读取范围, 同时缓存完整历史 (含指标), 供 filter_history 策略直接复用。
         """
         try:
+            # 保险: 确保 instruments 缓存在 enriched 之前加载, 否则 join 会跳过 name 列
+            if self._instruments_cache is None:
+                self._refresh_instruments()
             started = time.perf_counter()
             refresh_generation = self.get_matrix_data_generation("stock")
             logger.info("enriched refresh start")
@@ -694,6 +698,38 @@ class KlineRepository:
                     del df_hist
                     logger.info("enriched refresh step done: compute window rows=%d (%.2fs)",
                                 len(df_full), time.perf_counter() - step)
+
+                    # JOIN instruments 到完整历史 (filter_history/basic_filter 需要 name/股本等列)
+                    if instruments is not None and not instruments.is_empty():
+                        inst_cols = [c for c in ["name", "total_shares", "float_shares"]
+                                     if c in instruments.columns and c not in df_full.columns]
+                        if inst_cols:
+                            step = time.perf_counter()
+                            logger.info("enriched refresh step start: join instruments")
+                            df_full = df_full.join(
+                                instruments.select(["symbol", *inst_cols]).unique(subset=["symbol"]),
+                                on="symbol",
+                                how="left",
+                            )
+                            logger.info("enriched refresh step done: join instruments (%.2fs)", time.perf_counter() - step)
+                    # 回退查 ETF instruments: enriched 数据可能含 ETF, 补上 name
+                    if "name" in df_full.columns and df_full["name"].null_count() > 0:
+                        try:
+                            etf_inst = self._etf_instruments_cache if self._etf_instruments_cache is not None else pl.DataFrame()
+                            if etf_inst.is_empty() and (self.store.data_dir / "instruments_etf").exists():
+                                self._refresh_etf_instruments()
+                                etf_inst = self._etf_instruments_cache if self._etf_instruments_cache is not None else pl.DataFrame()
+                            if not etf_inst.is_empty() and "name" in etf_inst.columns:
+                                df_full = df_full.join(
+                                    etf_inst.select(["symbol", "name"]).rename({"name": "_etf_name"}),
+                                    on="symbol", how="left"
+                                )
+                                df_full = df_full.with_columns(
+                                    pl.coalesce([pl.col("name"), pl.col("_etf_name")]).alias("name")
+                                ).drop("_etf_name")
+                        except Exception as e:  # noqa: BLE001
+                            # 影响选股/回测的 name 展示, 不能无声吞掉
+                            logger.warning("enriched ETF name 回退 JOIN 失败: %s", e)
 
                     # 缓存完整历史 (含指标+必要基础信息) 供 filter_history/backtest 直接复用
                     if self.get_matrix_data_generation("stock") != refresh_generation:
@@ -1690,6 +1726,37 @@ class KlineRepository:
             return self.get_etf_daily(symbol, start, end, columns)
         return pl.DataFrame()
 
+    def get_daily_closes(
+        self,
+        asset_type: str,
+        symbol: str,
+        start: date,
+        end: date,
+    ) -> pl.DataFrame:
+        """只取 [start, end] 内标的的 (date, close) —— 供计算前收盘价。
+
+        与 get_daily_asset(..., columns=["date", "close"]) 的差别: 绕开 get_daily 的
+        「enriched 最新日覆盖」—— 那次覆盖要调 get_enriched_latest(), 缓存冷时会在
+        请求路径上同步重算全量指标 (实测 33s)。前收盘价只取严格早于目标交易日的
+        已收盘行, 盘中实时行不可能参与, 该覆盖对本用途没有意义。
+
+        返回列: date, close (按 date 升序); 无数据返回空表。
+        """
+        if asset_type == "stock":
+            df = self._scan_daily_symbol(symbol, start, end, ["date", "close"])
+        elif asset_type == "etf":
+            df = self.get_etf_daily(symbol, start, end, columns=["date", "close"])
+        elif asset_type == "index":
+            df = self.get_index_daily(symbol, start, end, columns=["date", "close"])
+        else:
+            return pl.DataFrame()
+        if df.is_empty():
+            return df
+        keep = [c for c in ("date", "close") if c in df.columns]
+        if len(keep) < 2:
+            return pl.DataFrame()
+        return df.select(keep).sort("date")
+
     def _minute_glob_for(self, asset_type: str) -> str:
         """按资产类型选择分钟K parquet glob。ETF 分钟数据独立存储于 kline_etf_minute。"""
         return self._etf_minute_glob if asset_type == "etf" else self._minute_glob
@@ -1898,9 +1965,43 @@ class KlineRepository:
             df = df.select(existing)
         return df.sort(["symbol", "date"])
 
+    def _daily_partition_files(self, glob: str, start: date, end: date) -> list[str] | None:
+        """列出 [start, end] 区间内实际存在的日线分区文件, 供 scan 精确读取。
+
+        日线 parquet 按 `date=YYYY-MM-DD/` 分区。把区间内的文件列表直接交给 polars,
+        只读相关分区; 否则全量 glob 每次请求都要摊开 1000+ 个 parquet 的 footer ——
+        实测同一查询 0.04s vs 0.9~1.3s (冷页缓存下 0.14s vs 19s)。
+
+        返回 None 表示布局无法按 `date=` 分区识别 (或区间内无分区), 调用方回退到
+        全量 glob, 保证存储布局变化时不会静默漏数据。
+        """
+        root = Path(glob.split("/**/", 1)[0])
+        try:
+            with os.scandir(root) as entries:
+                files: list[str] = []
+                for entry in entries:
+                    if not entry.name.startswith("date="):
+                        # 出现非 date= 的子目录 → 布局已变 (如 year= 分区), 回退 glob
+                        if entry.is_dir():
+                            return None
+                        continue
+                    try:
+                        partition_date = date.fromisoformat(entry.name[len("date="):])
+                    except ValueError:
+                        return None
+                    if start <= partition_date <= end:
+                        files.extend(sorted(str(p) for p in Path(entry.path).glob("*.parquet")))
+            files.sort()
+            return files or None
+        except OSError as e:
+            logger.warning("日线分区枚举失败, 回退全量 glob: %s", e)
+            return None
+
     def _scan_daily_symbol(self, symbol: str, start: date, end: date, columns: list[str] | None) -> pl.DataFrame:
         try:
-            lf = scan_enriched_parquet(self._enriched_glob,
+            files = self._daily_partition_files(self._enriched_glob, start, end)
+            source = files if files is not None else self._enriched_glob
+            lf = scan_enriched_parquet(source,
                                  cast_options=pl.ScanCastOptions(integer_cast="allow-float")).filter(
                 (pl.col("symbol") == symbol)
                 & (pl.col("date") >= start)
@@ -1917,7 +2018,11 @@ class KlineRepository:
 
     def _scan_daily_batch(self, symbols: list[str], start: date, end: date, columns: list[str] | None) -> pl.DataFrame:
         try:
-            lf = scan_enriched_parquet(self._enriched_glob,
+            # 与 _scan_daily_symbol 同构: 优先按 date= 分区精确读取区间文件,
+            # 布局无法识别 (files is None) 时回退全量 glob, 保证不静默漏数据。
+            files = self._daily_partition_files(self._enriched_glob, start, end)
+            source = files if files is not None else self._enriched_glob
+            lf = scan_enriched_parquet(source,
                                  cast_options=pl.ScanCastOptions(integer_cast="allow-float")).filter(
                 (pl.col("symbol").is_in(symbols))
                 & (pl.col("date") >= start)
@@ -1934,7 +2039,9 @@ class KlineRepository:
 
     def _scan_index_daily_symbol(self, symbol: str, start: date, end: date, columns: list[str] | None) -> pl.DataFrame:
         try:
-            lf = scan_enriched_parquet(self._index_enriched_glob,
+            files = self._daily_partition_files(self._index_enriched_glob, start, end)
+            source = files if files is not None else self._index_enriched_glob
+            lf = scan_enriched_parquet(source,
                                  cast_options=pl.ScanCastOptions(integer_cast="allow-float")).filter(
                 (pl.col("symbol") == symbol)
                 & (pl.col("date") >= start)
@@ -1951,7 +2058,9 @@ class KlineRepository:
 
     def _scan_etf_daily_symbol(self, symbol: str, start: date, end: date, columns: list[str] | None) -> pl.DataFrame:
         try:
-            lf = scan_enriched_parquet(self._etf_enriched_glob,
+            files = self._daily_partition_files(self._etf_enriched_glob, start, end)
+            source = files if files is not None else self._etf_enriched_glob
+            lf = scan_enriched_parquet(source,
                                  cast_options=pl.ScanCastOptions(integer_cast="allow-float")).filter(
                 (pl.col("symbol") == symbol)
                 & (pl.col("date") >= start)

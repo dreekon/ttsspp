@@ -17,7 +17,7 @@ export const MAX_H = 30
 
 export type WidgetType =
   | 'indices' | 'kpi' | 'distribution' | 'radar' | 'trend'
-  | 'concept-rank' | 'industry-rank'
+  | 'concept-rank' | 'industry-rank' | 's10-premium'
   | 'gainers' | 'losers' | 'turnover' | 'activity'
   | 'ladder' | 'monitor' | 'ext-link'
 

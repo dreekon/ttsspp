@@ -3,12 +3,12 @@ import { Link } from 'react-router-dom'
 import { useQuery, type UseQueryResult } from '@tanstack/react-query'
 import {
   Activity, ChevronRight, Compass, FlaskConical, HelpCircle, History, Power,
-  Radar, RefreshCw, Ruler, Search, Settings2,
+  Radar, RefreshCw, Ruler, Search, Settings2, Tags,
 } from 'lucide-react'
 import {
-  api, type AbnormalIntradayRow, type AbnormalOverview, type AbnormalRow,
-  type AbnormalStatus, type AuctionBenchmarkItem, type AuctionBenchmarkPayload,
-  type IntradaySignalKey,
+  api, type AbnormalExtLabels, type AbnormalIntradayRow, type AbnormalOverview,
+  type AbnormalRow, type AbnormalStatus, type AuctionBenchmarkItem,
+  type AuctionBenchmarkPayload, type IntradaySignalKey,
 } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { storage } from '@/lib/storage'
@@ -34,6 +34,108 @@ import { IconAlert } from '@/components/BrandIcons'
  * 展开查看。告警走系统监控体系: 在「监控中心」创建异动监控规则后由后端持续评估,
  * 统一触发记录/站内通知/外部渠道推送。
  */
+
+// ---- 同花顺行业/概念归属 (扩展数据 ext_hy_ths / ext_gn_ths) ----
+// 归属只作展示与筛选维度, 由后端按 symbol 富化下发; 未配置扩展数据时字段为 null,
+// 此时两列显示 "—"、筛选项为空, 不影响异动本身。
+
+/** 概念归属串 (分号分隔) → 概念数组 */
+function conceptList(raw?: string | null): string[] {
+  if (!raw) return []
+  return raw.split(/[;；]/).map(s => s.trim()).filter(Boolean)
+}
+
+/** 行业/概念筛选谓词 (盘中与偏移两表同口径): 行业为全路径精确匹配, 概念为关键词包含 */
+function matchesExtFilter(row: AbnormalExtLabels, industry: string, concept: string): boolean {
+  if (industry !== 'all' && row.industry !== industry) return false
+  const q = concept.trim().toLowerCase()
+  if (!q) return true
+  return conceptList(row.concepts).some(c => c.toLowerCase().includes(q))
+}
+
+/** 当前数据行里出现过的行业 (筛选下拉选项, 与既有客户端筛选一致: 只筛已加载行) */
+function useIndustryOptions(rows: AbnormalExtLabels[]): string[] {
+  return useMemo(() => {
+    const seen = new Set<string>()
+    for (const r of rows) if (r.industry) seen.add(r.industry)
+    return [...seen].sort()
+  }, [rows])
+}
+
+/** 数据刷新后行业选项里已不存在该值时自动回到「全部行业」, 避免下拉空显 */
+function useResetMissingIndustry(
+  value: string, options: string[], reset: (v: 'all') => void,
+): void {
+  useEffect(() => {
+    if (value !== 'all' && !options.includes(value)) reset('all')
+  }, [options, value, reset])
+}
+
+/** 行业下拉 (选项取自当前数据行) */
+function IndustrySelect({ value, onChange, options }: {
+  value: string
+  onChange: (v: string) => void
+  options: string[]
+}) {
+  return (
+    <select
+      value={value}
+      onChange={e => onChange(e.target.value)}
+      title="只看该同花顺行业的标的 (行业归属来自扩展数据)"
+      className="h-7 max-w-48 rounded border border-border bg-base px-1.5 text-[11px] text-foreground"
+    >
+      <option value="all">全部行业</option>
+      {options.map(v => <option key={v} value={v}>{v}</option>)}
+    </select>
+  )
+}
+
+/** 概念关键词筛选 */
+function ConceptFilterInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return (
+    <div className="relative" title="按同花顺概念关键词筛选 (一只股票可有多个概念)">
+      <Tags className="absolute left-2 top-2 h-3.5 w-3.5 text-muted" />
+      <input
+        value={value}
+        onChange={e => onChange(e.target.value)}
+        placeholder="概念筛选"
+        className="h-7 w-32 rounded border border-border bg-base pl-7 pr-2 text-[11px] text-foreground"
+      />
+    </div>
+  )
+}
+
+/** 表格尾部的行业/概念归属单元格 (两个 tab 共用) */
+function ExtLabelCells({ industry, concepts }: AbnormalExtLabels) {
+  const list = conceptList(concepts)
+  return (
+    <>
+      <td className="px-2 py-1.5">
+        {industry ? (
+          <span className="block max-w-40 truncate text-[11px] text-secondary" title={industry}>
+            {industry}
+          </span>
+        ) : (
+          <span className="text-muted/40">—</span>
+        )}
+      </td>
+      <td className="px-2 py-1.5">
+        {list.length === 0 ? (
+          <span className="text-muted/40">—</span>
+        ) : (
+          <span className="flex flex-wrap items-center gap-1" title={list.join('；')}>
+            {list.slice(0, 2).map(c => (
+              <span key={c} className="max-w-24 truncate rounded-full bg-elevated px-1.5 py-px text-[9px] text-secondary">
+                {c}
+              </span>
+            ))}
+            {list.length > 2 && <span className="text-[9px] text-muted">+{list.length - 2}</span>}
+          </span>
+        )}
+      </td>
+    </>
+  )
+}
 
 const WINDOW_KEYS = ['3d', '10d', '30d'] as const
 type WindowKey = (typeof WINDOW_KEYS)[number]
@@ -385,6 +487,8 @@ function IntradayView({ onPreview }: {
 }) {
   const [sigFilter, setSigFilter] = useState<'all' | IntradaySignalKey>('all')
   const [boardFilter, setBoardFilter] = useState<'all' | (typeof BOARDS)[number]>('all')
+  const [industryFilter, setIndustryFilter] = useState<string>('all')
+  const [conceptQuery, setConceptQuery] = useState('')
   const [query, setQuery] = useState('')
   const [excludeSt, setExcludeSt] = useState(true)
 
@@ -399,6 +503,9 @@ function IntradayView({ onPreview }: {
   const data = q.data
   const counts = data?.counts ?? {}
 
+  const industryOptions = useIndustryOptions(data?.rows ?? [])
+  useResetMissingIndustry(industryFilter, industryOptions, setIndustryFilter)
+
   const rows = useMemo(() => {
     let list = data?.rows ?? []
     if (sigFilter !== 'all') list = list.filter(r => r.signals.includes(sigFilter))
@@ -409,11 +516,12 @@ function IntradayView({ onPreview }: {
           : boardFilter === '科创板' ? '科' : '北'
       list = list.filter(r => (boardTag(r.symbol)?.label ?? null) === want)
     }
+    list = list.filter(r => matchesExtFilter(r, industryFilter, conceptQuery))
     if (excludeSt) list = list.filter(r => !(r.name ?? '').toUpperCase().includes('ST'))
     const s = query.trim().toLowerCase()
     if (s) list = list.filter(r => `${r.symbol} ${r.name ?? ''}`.toLowerCase().includes(s))
     return list
-  }, [data, sigFilter, boardFilter, excludeSt, query])
+  }, [data, sigFilter, boardFilter, excludeSt, industryFilter, conceptQuery, query])
 
   // 切股导航列表: 当前筛选后的行序
   const navItems = useMemo(() => toNavItems(rows), [rows])
@@ -465,6 +573,8 @@ function IntradayView({ onPreview }: {
             <input type="checkbox" checked={excludeSt} onChange={e => setExcludeSt(e.target.checked)} className="h-3 w-3 accent-accent" />
             过滤ST
           </label>
+          <IndustrySelect value={industryFilter} onChange={setIndustryFilter} options={industryOptions} />
+          <ConceptFilterInput value={conceptQuery} onChange={setConceptQuery} />
           <div className="relative">
             <Search className="absolute left-2 top-1.5 h-3.5 w-3.5 text-muted" />
             <input
@@ -479,7 +589,7 @@ function IntradayView({ onPreview }: {
 
       {/* 主表 */}
       <div className="min-h-0 flex-1 overflow-auto rounded-card border border-border bg-surface">
-        <table className="w-full min-w-[900px] text-xs">
+        <table className="w-full min-w-[1180px] text-xs">
           <thead className="sticky top-0 z-10 bg-surface">
             <tr className="border-b border-border text-[10px] uppercase tracking-wider text-muted">
               <th className="w-10 px-2 py-2 text-right">#</th>
@@ -490,14 +600,16 @@ function IntradayView({ onPreview }: {
               <th className="px-2 py-2 text-right" title="当日成交量 / 前5日平均成交量">量比</th>
               <th className="px-2 py-2 text-right" title="当日高低价差 / 前收盘价">振幅</th>
               <th className="px-2 py-2 text-right">换手</th>
+              <th className="px-2 py-2 text-left" title="所属同花顺行业 (扩展数据 ext_hy_ths)">行业</th>
+              <th className="px-2 py-2 text-left" title="所属同花顺概念 (扩展数据 ext_gn_ths), 多个概念仅显示前 2 个, 悬停看全部">概念</th>
             </tr>
           </thead>
           <tbody>
             {q.isLoading ? (
-              <tr><td colSpan={8} className="px-3 py-10 text-center text-muted">正在加载盘中信号…</td></tr>
+              <tr><td colSpan={10} className="px-3 py-10 text-center text-muted">正在加载盘中信号…</td></tr>
             ) : q.isError ? (
               <tr>
-                <td colSpan={8} className="px-3 py-10 text-center">
+                <td colSpan={10} className="px-3 py-10 text-center">
                   <div className="flex flex-col items-center gap-2">
                     <span className="text-xs text-secondary">盘中信号加载失败，请检查数据源与网络</span>
                     <button
@@ -513,7 +625,7 @@ function IntradayView({ onPreview }: {
                 </td>
               </tr>
             ) : rows.length === 0 ? (
-              <tr><td colSpan={8} className="px-3 py-10 text-center text-muted">{data ? '当前筛选下没有命中标的' : '暂无数据'}</td></tr>
+              <tr><td colSpan={10} className="px-3 py-10 text-center text-muted">{data ? '当前筛选下没有命中标的' : '暂无数据'}</td></tr>
             ) : (
               rows.map((r, i) => (
                 <IntradayRowView key={r.symbol} row={r} rank={i + 1} onPreview={handlePreviewRow} />
@@ -603,6 +715,7 @@ const IntradayRowView = memo(function IntradayRowView({ row, rank, onPreview }: 
       <td className="px-2 py-1.5 text-right font-mono text-xs tabular-nums text-secondary">
         {row.turnover_rate != null ? `${Number(row.turnover_rate).toFixed(2)}%` : '—'}
       </td>
+      <ExtLabelCells industry={row.industry} concepts={row.concepts} />
     </tr>
   )
 })
@@ -625,6 +738,8 @@ function DeviationView({ onPreview }: {
   const [windowFilter, setWindowFilter] = useState<'all' | WindowKey>('all')
   const [direction, setDirection] = useState<'both' | 'up' | 'down'>('both')
   const [boardFilter, setBoardFilter] = useState<'all' | (typeof BOARDS)[number]>('all')
+  const [industryFilter, setIndustryFilter] = useState<string>('all')
+  const [conceptQuery, setConceptQuery] = useState('')
   const [minCloseness, setMinCloseness] = useState(0.5)
   const [query, setQuery] = useState('')
   const [watchlistOnly, setWatchlistOnly] = useState(false)
@@ -673,6 +788,9 @@ function DeviationView({ onPreview }: {
     return set
   }, [watchlist.data])
 
+  const industryOptions = useIndustryOptions(view?.rows ?? [])
+  useResetMissingIndustry(industryFilter, industryOptions, setIndustryFilter)
+
   const rows = useMemo(() => {
     let list = view?.rows ?? []
     if (windowFilter !== 'all') {
@@ -689,6 +807,7 @@ function DeviationView({ onPreview }: {
       })
     }
     if (boardFilter !== 'all') list = list.filter(r => r.board === boardFilter)
+    list = list.filter(r => matchesExtFilter(r, industryFilter, conceptQuery))
     if (watchlistOnly) list = list.filter(r => watchSymbols.has(r.symbol))
     if (excludeSt) list = list.filter(r => !(r.name ?? '').toUpperCase().includes('ST'))
     const q = query.trim().toLowerCase()
@@ -696,7 +815,8 @@ function DeviationView({ onPreview }: {
       list = list.filter(r => `${r.symbol} ${r.name ?? ''}`.toLowerCase().includes(q))
     }
     return list
-  }, [view, windowFilter, direction, boardFilter, watchlistOnly, excludeSt, watchSymbols, query, minCloseness])
+  }, [view, windowFilter, direction, boardFilter, watchlistOnly, excludeSt, watchSymbols, query,
+      minCloseness, industryFilter, conceptQuery])
 
   // 切股导航列表: 当前筛选后的行序
   const navItems = useMemo(() => toNavItems(rows), [rows])
@@ -889,6 +1009,8 @@ function DeviationView({ onPreview }: {
                 className="h-1 w-24 accent-accent"
               />
             </label>
+            <IndustrySelect value={industryFilter} onChange={setIndustryFilter} options={industryOptions} />
+            <ConceptFilterInput value={conceptQuery} onChange={setConceptQuery} />
             <div className="relative ml-auto">
               <Search className="absolute left-2 top-1.5 h-3.5 w-3.5 text-muted" />
               <input
@@ -902,7 +1024,7 @@ function DeviationView({ onPreview }: {
 
           {/* 主表: 剩余空间内滚动 (页面本身不滚动) */}
           <div className="min-h-0 flex-1 overflow-auto rounded-card border border-border bg-surface">
-            <table className="w-full min-w-[860px] text-xs">
+            <table className="w-full min-w-[1260px] text-xs">
               <thead className="sticky top-0 z-10 bg-surface">
                 <tr className="border-b border-border text-[10px] uppercase tracking-wider text-muted">
                   <th className="w-10 px-2 py-2 text-right">#</th>
@@ -923,18 +1045,20 @@ function DeviationView({ onPreview }: {
                     <span className="ml-1 normal-case text-muted/60">(最高档)</span>
                   </th>
                   <th className="px-2 py-2 text-center">状态</th>
+                  <th className="px-2 py-2 text-left" title="所属同花顺行业 (扩展数据 ext_hy_ths)">行业</th>
+                  <th className="px-2 py-2 text-left" title="所属同花顺概念 (扩展数据 ext_gn_ths), 多个概念仅显示前 2 个, 悬停看全部">概念</th>
                 </tr>
               </thead>
               <tbody>
                 {overview.isLoading ? (
                   <tr>
-                    <td colSpan={9} className="px-3 py-10 text-center text-muted">
+                    <td colSpan={11} className="px-3 py-10 text-center text-muted">
                       正在计算全市场偏离值…
                     </td>
                   </tr>
                 ) : enabled && overview.isError ? (
                   <tr>
-                    <td colSpan={9} className="px-3 py-10 text-center">
+                    <td colSpan={11} className="px-3 py-10 text-center">
                       <div className="flex flex-col items-center gap-2">
                         <span className="text-xs text-secondary">偏离计算请求失败，请重试</span>
                         <button
@@ -951,7 +1075,7 @@ function DeviationView({ onPreview }: {
                   </tr>
                 ) : rows.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="px-3 py-10 text-center text-muted">
+                    <td colSpan={11} className="px-3 py-10 text-center text-muted">
                       {view ? '当前没有满足条件的标的' : '暂无数据'}
                     </td>
                   </tr>
@@ -1094,6 +1218,7 @@ const AbnormalRowView = memo(function AbnormalRowView({ row, rank, onPreview }: 
       <td className="px-2 py-1.5 text-center">
         <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${meta.cls}`}>{meta.label}</span>
       </td>
+      <ExtLabelCells industry={row.industry} concepts={row.concepts} />
     </tr>
   )
 })

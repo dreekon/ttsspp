@@ -1,0 +1,4 @@
+  File "<string>", line 4
+    for f in [../data/instruments_etf/instruments_etf.parquet,../data/instruments/instruments.parquet,../data/instruments_index/instruments_index.parquet]:
+              ^
+SyntaxError: invalid syntax

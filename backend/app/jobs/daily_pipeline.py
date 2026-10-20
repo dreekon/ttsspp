@@ -134,8 +134,14 @@ def _noop(stage: str, pct: int, msg: str, **kwargs) -> None:  # noqa: ARG001
 
 def _invalidate(table: str | None = None) -> None:
     """stage 写完调用,让 /api/data/status 只重算被影响的那张表。"""
-    from app.api.data import invalidate_data_cache
+    from app.api.data import invalidate_data_cache, invalidate_storage_only
     invalidate_data_cache(table)
+    if table is not None:
+        # 单 stage 写入同样改变了 storage 文件统计 (文件数/大小)，需一并清 storage
+        # 缓存；否则 pipeline 在兜底 _invalidate(None) (见 deploy 终态) 之前失败时，
+        # storage 面板最多陈旧 _STORAGE_TTL(900s)。
+        # table=None 时 invalidate_data_cache 已含 storage，无需重复。
+        invalidate_storage_only()
 
 
 def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
@@ -578,8 +584,10 @@ def run_now(
                         from datetime import datetime, timedelta
                         adj_end = datetime.now()
                         adj_path = repo.store.data_dir / "adj_factor_etf" / "all.parquet"
-                        # 首次无文件时与 ETF 日K 默认一年窗口对齐, 不要只拉 30 天。
-                        history_start = adj_end - timedelta(days=365)
+                        # 首次无文件/文件空 → 全量回补 (本地契约: ETF 日K 首次空
+                        # 回补 3 年, 一年窗口会漏掉窗口外除权 → 前复权价错;
+                        # 因子表极小, 全量代价可接受)。已有文件 → 走上游助手从最新事件日续拉。
+                        history_start = datetime(2004, 1, 1)
                         adj_start = index_sync.etf_adj_factor_window_start(adj_path, history_start)
                         _, affected_etfs = index_sync.sync_etf_adj_factor(
                             etf_symbols,
@@ -596,9 +604,26 @@ def run_now(
                 etf_dir = repo.store.data_dir / "kline_etf_enriched"
                 etf_dates = sorted(
                     d.name[5:] for d in etf_dir.glob("date=*")
-                    if d.is_dir() and d.name.startswith("date=")
+                    if d.is_dir() and d.name.startswith("date=") and len(d.name) == 15
                 ) if etf_dir.exists() else []
-                etf_start = _date.fromisoformat(etf_dates[-1]) if etf_dates else today - _td(days=365)
+                if etf_dates:
+                    latest_enriched = _date.fromisoformat(etf_dates[-1])
+                    # 同时检查 raw daily 最早交易日, 取较早者作为起点
+                    etf_daily_dir = repo.store.data_dir / "kline_etf_daily"
+                    etf_daily_dates = sorted(
+                        d.name[5:] for d in etf_daily_dir.glob("date=*")
+                        if d.is_dir() and d.name.startswith("date=") and len(d.name) == 15
+                    ) if etf_daily_dir.exists() else []
+                    earliest_point = (
+                        min(_date.fromisoformat(etf_daily_dates[0]), latest_enriched)
+                        if etf_daily_dates else latest_enriched
+                    )
+                    # 当覆盖不足 1 年时强制回补至少 1 年
+                    min_start = today - _td(days=365)
+                    etf_start = min(earliest_point, min_start)
+                else:
+                    # 首次空: 回补至少 3 年
+                    etf_start = today - _td(days=365 * 3)
                 # 同指数: 完整性修复时把 ETF 起点提前到最早坏日
                 if etf_stale_day is not None and etf_start > etf_stale_day:
                     etf_start = etf_stale_day
@@ -650,8 +675,7 @@ def run_now(
             minute_symbols, repo, capset, days=minute_days,
             on_chunk_done=_minute_chunk_progress,
         )
-        minute_dir = repo.store.data_dir / "kline_minute"
-        minute_cover_days = len(list(minute_dir.glob("date=*"))) if minute_dir.exists() else 0
+        minute_cover_days = len(repo.list_minute_dates(minute_start, today))
         emit("sync_minute", 93, f"分钟K完成,覆盖 {minute_cover_days} 天")
         logger.info("sync_minute: [%s ~ %s] done, %d days", minute_start, today, minute_cover_days)
         _invalidate("minute")
@@ -661,6 +685,30 @@ def run_now(
             logger.info("sync_minute skipped: no KLINE_MINUTE_BATCH capability")
         else:
             logger.info("sync_minute skipped: user disabled")
+
+
+    # ETF 分钟 K 同步(默认关闭) — 按需开启, 写入独立 kline_etf_minute 目录
+    etf_minute_on = preferences.get_etf_minute_sync_enabled()
+    written_etf_minute = 0
+    if etf_minute_on and capset.has(Cap.KLINE_MINUTE_BATCH):
+        emit("sync_minute", 93, "获取 ETF 分钟K…")
+        etf_inst = repo.get_etf_instruments()
+        if not etf_inst.is_empty() and "symbol" in etf_inst.columns:
+            etf_minute_symbols = sorted(set(etf_inst["symbol"].to_list()))
+            if etf_minute_symbols:
+                def _etf_minute_chunk(cur: int, tot: int, seg_label: str = "") -> None:
+                    emit("sync_minute", 93 + int(3 * cur / tot),
+                         f"ETF分钟K 批次 {cur}/{tot}" + (f" [{seg_label}]" if seg_label else ""),
+                         stage_pct=int(100 * cur / tot), skip_log=True)
+                written_etf_minute = kline_sync.sync_and_persist_minute(
+                    etf_minute_symbols, repo, capset, days=5,
+                    on_chunk_done=_etf_minute_chunk,
+                    asset_type="etf",
+                )
+                emit("sync_minute", 96, f"ETF分钟K完成,{written_etf_minute} 行")
+    else:
+        if etf_minute_on:
+            logger.info("etf_minute sync skipped: no KLINE_MINUTE_BATCH capability")
 
     # Step 2.6: 市场环境(regime) 增量计算 — enriched 已就绪后聚合环境指标。
     # 双检测(缺口+stale), 自动补算遗漏/被覆写的日。软失败: 不阻断主管道。
@@ -1376,6 +1424,71 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         _reprobe_capabilities,
         trigger=IntervalTrigger(minutes=60),
         id="reprobe_capabilities",
+        misfire_grace_time=600,
+        replace_existing=True,
+    )
+
+    # 分时缓冲定期落盘 (外挂③配套): 每 5 分钟把 intraday_buffer 合并进
+    # kline_minute 当日分区 — 分钟策略盘中可读当日数据, 重启不丢当日分时。
+    # 带 source="intraday_buffer" 口径标记; 官方盘后同步仍为最终口径。
+    # 收盘后 15:35 管道前由 _persist_buffer_final(force=True) 落最终版。
+    def _persist_buffer_tick():
+        from app.services.intraday_persist import persist_buffer_snapshot
+        app_state = _get_app_state()
+        qs = getattr(app_state, "quote_service", None)
+        if qs is None:
+            return
+        try:
+            persist_buffer_snapshot(repo, qs)
+        except Exception as e:  # noqa: BLE001 — 落盘失败不影响行情主链路
+            logger.warning("分时缓冲落盘失败: %s", e)
+
+    def _persist_buffer_final():
+        from app.services.intraday_persist import persist_buffer_snapshot
+        app_state = _get_app_state()
+        qs = getattr(app_state, "quote_service", None)
+        if qs is None:
+            return
+        try:
+            persist_buffer_snapshot(repo, qs, force=True)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("分时缓冲收盘落盘失败: %s", e)
+
+    # WorkBuddy automation 搬迁 (2026-10-17): 交易采集/信号脚本族 → TSP scheduler
+    from app.jobs.trading_scripts import register_trading_jobs
+    register_trading_jobs(scheduler)
+
+    # S10 溢价盘中推送 (二期B): 每 30 分钟检查跨阈值事件, 推 wb_tasks 看板
+    def _s10_premium_push():
+        from app.services.s10_push import push_premium_alerts
+        try:
+            r = push_premium_alerts()
+            if r.get("pushed"):
+                logger.info("S10 溢价推送: %s", r)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("S10 溢价推送失败: %s", e)
+
+    scheduler.add_job(
+        _s10_premium_push,
+        trigger=IntervalTrigger(minutes=30),
+        id="s10_premium_push",
+        misfire_grace_time=120,
+        replace_existing=True,
+    )
+
+    scheduler.add_job(
+        _persist_buffer_tick,
+        trigger=IntervalTrigger(seconds=300),
+        id="intraday_buffer_persist",
+        misfire_grace_time=60,
+        replace_existing=True,
+    )
+    # 收盘收尾: 15:31 一次 force 落盘 (15:00 后缓冲不再变化, 把全量定格进分区)
+    scheduler.add_job(
+        _persist_buffer_final,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=31,
+                            timezone="Asia/Shanghai"),
+        id="intraday_buffer_persist_final",
         misfire_grace_time=600,
         replace_existing=True,
     )

@@ -1,0 +1,11 @@
+# P2 整改 — 第三方依赖锁定（主版本范围）
+# 安装: uv pip install -r requirements.txt (推荐)
+#        pip3 install -r requirements.txt
+
+requests>=2.32,<3
+akshare>=1.18,<2
+baostock>=0.9,<1
+PyYAML>=6.0,<7
+beautifulsoup4>=4.14,<5
+lxml>=6.0,<7
+PySocks>=1.7,<2

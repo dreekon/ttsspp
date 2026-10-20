@@ -12,7 +12,7 @@ import polars as pl
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel
 
-from app.db_safe import is_valid_ext_ident, quote_ident
+from app.db_safe import quote_ident
 from app.market_time import CN_TZ
 from app.price_limits import (
     polars_is_risk_warning_name,
@@ -20,6 +20,9 @@ from app.price_limits import (
     polars_price_limit_pct,
 )
 from app.services import watchlist
+# 兼容 re-export：实现已迁至 app.services.ext_read（消除 service→api 倒挂）。
+# 保留本名字供既有测试/第三方导入；勿在本模块内重新定义。
+from app.services.ext_read import _parse_ext_columns
 from app.services.watchlist_csv import import_watchlist_codes, import_watchlist_csv
 from app.services.watchlist_ocr import import_watchlist_image
 from app.services.watchlist_ocr.provider import get_ocr_provider
@@ -632,8 +635,8 @@ def watchlist_enriched(
     if ext_specs:
         db = repo.store.db
         data_dir = repo.store.data_dir
-        from app.api.ext_data import _read_ext_dataframe
         from app.services.ext_data import ExtConfigStore
+        from app.services.ext_read import _read_ext_dataframe
 
         ext_store = ExtConfigStore(data_dir)
         configs = {c.id: c for c in ext_store.load_all()}
@@ -695,18 +698,3 @@ def watchlist_enriched(
     elapsed = (time.perf_counter() - t0) * 1000
     return {"rows": rows, "as_of": str(as_of) if as_of else None,
             "elapsed_ms": elapsed, "dates": quote_dates}
-
-
-def _parse_ext_columns(ext_columns: str) -> list[tuple[str, str]]:
-    """解析 'config_id1.field1,config_id2.field2' 为 [(config_id, field_name), ...]"""
-    result = []
-    for part in ext_columns.split(","):
-        part = part.strip()
-        if "." not in part:
-            continue
-        config_id, field_name = part.split(".", 1)
-        config_id = config_id.strip()
-        field_name = field_name.strip()
-        if config_id and field_name and is_valid_ext_ident(config_id):
-            result.append((config_id, field_name))
-    return result

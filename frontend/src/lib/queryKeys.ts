@@ -142,6 +142,9 @@ export const QK = {
   sectorRotationIndexDaily:  (symbol: string) => ['sector-rotation-index-daily', symbol] as const,
   // 扩展表 schema 清单 (板块切换的资金流列选择器等)
   extSchemaAll:         ['ext-schema-all'] as const,
+
+  // 二开扩展 (frontend/src/custom/wbtasks): 定时任务报告看板
+  wbTasks:              ['wb-tasks'] as const,
 } as const
 
 // ===== SSE 应该 invalidate 的 key 前缀列表 =====

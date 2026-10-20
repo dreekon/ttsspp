@@ -1,0 +1,172 @@
+# 二开变更台账（Secondary Development Changelog）
+
+本仓库在上游官方版本之上叠加了二开改动。本文登记这些改动的落点、开关与默认态，供**升级前复核**使用。
+约定与分级见 [`secondary-development.md`](secondary-development.md)；数据契约与验证要求见 [`CONTRIBUTING.md`](../CONTRIBUTING.md)。
+
+## 0. 基线
+
+| 项 | 值 |
+| --- | --- |
+| 二开基线上游 commit | `fa42005` |
+| 已合并的上游 commit | `469fd31` |
+| 二开分支 | `port/nas-a-tier` |
+| **硬约束** | `data/` 必须保持纯 `date=YYYY-MM-DD/` 分区；**不得引入 `partition_layout.py`（`year=` 分区）** |
+
+升级前先提交工作区（未提交内容不进入预演），再执行只读预检：
+
+```bash
+python3 scripts/upgrade_check.py <目标Tag或分支>
+```
+
+## 1. 已落地的外挂能力（A 档）
+
+| # | 能力 | 接入方式 | 落点文件 | 默认态 | 激活条件 | 失败行为 |
+| --- | --- | --- | --- | --- | --- | --- |
+| A1 | 任务报告看板 | **L2 扩展注册** | 后端 `backend/app/custom/wb_tasks.py`；前端 `frontend/src/custom/wbtasks/`；存储 `backend/app/services/wb_task_store.py` | 常开 | 无 | 扩展加载失败（loader 记 warning）→ 端点与页面**一并消失** |
+| A2 | 当日分时内存缓冲 | L3 源码接线 | `services/intraday_buffer.py`；`services/quote_service.py`；`api/kline.py` | **关**（缓冲恒空） | `realtime_quotes_enabled=true` 且处于连续竞价时段 | 读取异常→回退空表；**不落盘**，跨日/重启自清 |
+| A3 | 异动行业/概念列 | L3 源码接线 | `api/abnormal.py`；`services/abnormal_moves.py`；前端 `pages/AbnormalMoves.tsx`、`lib/api.ts` | 常开 | `ext_hy_ths` / `ext_gn_ths` 扩展数据存在 | 缺数据或加载异常→字段为 `null`，异动本体照常展示 |
+| A4 | 分时接口性能 | L3 源码 | `tickflow/repository.py`；`api/kline.py` | 常开（透明优化） | 无 | 遇**非 `date=` 目录**（布局被改坏）→ 回退全量 glob，静默不漏数据 |
+| A5 | 因子页时区白屏 | L3 前端 | `pages/backtest/MiningWorkbench.tsx`；`lib/date.ts` | 常开（修复） | 无 | — |
+| A6 | 数据状态接口提效 | L3 源码 | `api/data.py`；`jobs/daily_pipeline.py` | 常开（透明优化） | 无 | `year=` 分支**仅只读兼容**，本机恒 `date=` 不触发 |
+| A7 | ETF 分钟K 同步 | L3 源码 | `services/preferences.py`；`services/kline_sync.py`；`jobs/daily_pipeline.py` | **关** | `get_etf_minute_sync_enabled()` 为真 **且** 数据源具分钟能力 | 无能力→静默跳过；数据写**独立目录** `data/kline_etf_minute/`，不污染股票分钟表 |
+| A8 | ETF 回补策略修正 | L3 源码 | `jobs/daily_pipeline.py` | 随 A7 | 同 A7 | — |
+| A9 | enriched 补 name/股本 | L3 源码 | `tickflow/repository.py` | 常开 | 无 | instruments 缓存缺失→先刷新；ETF name 回退 JOIN 失败→记 `warning`（不再静默） |
+| A10 | S10 溢价监控卡 + 盘中推送 | L3 前端 + 调度 | 前端 `components/dashboard/S10PremiumWidget.tsx`、`components/dashboard/registry.tsx`；后端 `api/s10_premium.py`、`services/s10_events.py`、`services/s10_push.py`、`jobs/trading_scripts.py` | 常开 | 处于连续竞价时段（推送） | 净值取不到→LOF 兜底（先取 `cfg`，历史 `cfg` 未绑定 P0 已修）；token 缺失→静默不推 |
+| A11 | 交易脚本族并入仓库 | L3 源码 + 脚本 | 后端 `jobs/trading_scripts.py`、`services/news_analysis.py`；脚本 `scripts/trading/`（含 `hermes_scripts/`；`.venv`/`news/`/`logs/` 不入库） | 常开 | 无 | 执行器注入 `HOME`/`TRADING_BASE`，缺脚本或失败只记 `WARNING` |
+
+### 1.1 开关矩阵（谁能静默启用/关闭外挂）
+
+| 能力 | 开启方式 | 关闭方式 | 备注 |
+| --- | --- | --- | --- |
+| A1 任务报告 | 无开关，常驻 | 删除 `backend/app/custom/wb_tasks.py` 与 `frontend/src/custom/wbtasks/` | 删除即卸载；`POST` 需 `push:wb` scope 令牌 |
+| A2 当日分时缓冲 | 随核心 `realtime_quotes_enabled` **隐式**生效 | 关闭实时行情即停喂 | 无独立开关；"尽力增强、失败降级"是合规范式 |
+| A3 异动归属列 | 随扩展数据存在**隐式**生效 | 移除 `ext_hy_ths`/`ext_gn_ths` 配置 | 同上，无独立开关 |
+| A4 / A6 | 常驻（透明优化） | 无需关闭 | 有等价性与调用点守卫测试保护 |
+| A7 / A8 ETF 分钟 | `preferences.get_etf_minute_sync_enabled()` | 关闭该偏好 | 唯一走 preferences 的显式开关 |
+
+> 设计取舍：A2/A3 不给显式 feature flag —— 二者是"缺数据/异常即降级"的增强，加开关只会扩大配置面与误配风险（详见 `docs/` 评审台账 "不建议做" 一节）。
+
+## 2. 上游高冲突热点登记
+
+本二开改动触及或曾触及以下热点（`secondary-development.md` §5.2）。升级时**重点复核**：
+
+| 文件 | 本次改动 | 复核点 |
+| --- | --- | --- |
+| `backend/app/main.py` | 曾新增 `wb_tasks` 路由，**已迁出**（走 `app/custom/` 扩展） | 当前无残留改动；确认上游对 `include_router` 列表的变更 |
+| `backend/app/api/data.py` | A6：`_STORAGE_TTL=900`、`_INSTRUMENTS_TTL`、`invalidate_storage_only()`、`_real_date_range`、`_trading_days_from_partitions` | 缓存失效链路与 `year=` 只读兼容分支 |
+| `backend/app/tickflow/repository.py` | A4 `_daily_partition_files` + 三个 `_scan_*_symbol`/`_scan_daily_batch`；A9 instruments 顺序保险 + 兜底 JOIN | 分区枚举的 `None` 回退语义、enriched 冷启动顺序 |
+| `backend/app/jobs/daily_pipeline.py` | A7/A8：ETF 分钟段、`history_start`、`_invalidate` 连带清 storage | stage 失效点与 `_invalidate(None)` 兜底 |
+| `backend/app/services/kline_sync.py` | A7：`_minute_table(asset_type)` 贯通迁移/清理 | asset_type→表名的唯一落点 |
+| `frontend/src/lib/api.ts` | A1：新增 `WbTask`/`WbTasksResp` 类型与 `api.wbTasks()` | 与后端响应结构一致性 |
+| `frontend/src/lib/queryKeys.ts` | A1：新增 `wbTasks` 键 | 键冲突与 SSE 失效前缀 |
+
+**已从热点退出**（改走扩展契约，降低 merge 冲突）：`frontend/src/router.tsx`、`frontend/src/components/Layout.tsx`、`backend/app/main.py` 三处不再包含 A1 的接线。
+
+## 3. 相对内网 NAS 生产实例的差异（本机修正）
+
+| 项 | NAS 实现 | 本机修正 | 原因 |
+| --- | --- | --- | --- |
+| A7 落盘路由 | `_persist` 闭包**写死** `kline_minute` | 按 `asset_type` 路由到 `kline_etf_minute` / `kline_minute` | NAS 上 `kline_etf_minute` 恒为 0 分区（ETF 分钟写进了股票表） |
+| A7 清理 SQL | `_cleanup_null_datetime_minute` 的 SQL 写死 `FROM kline_minute` | SQL 随 `asset_type` 选视图 | 否则 ETF 清理会依据**股票视图**状态删 **ETF 文件** |
+| A7 迁移 | `_migrate_symbol_to_date_partition` 硬编码 `kline_minute` | 加 `asset_type` 参数 | ETF 同步曾顺带触发股票分钟迁移 |
+| A9 ETF name 回退 | 无（未触发该分支） | 修 `repository.py` 的 `or pl.DataFrame()` 真值缺陷 | polars DataFrame 在布尔上下文必抛 `TypeError`，导致回退 JOIN 从未生效、ETF `name` 恒 `null` |
+| 布局 | 引入 `partition_layout.py`（`year=`） | **不引入**，保持 `date=` | 本机硬约束 |
+| A2 缓冲 | —— | 保持纯内存、跨日清空 | 见 §1.1 |
+| A10 事件账本 | 事件文件路径写死在 `api/s10_premium.py`，`services/s10_push.py` 反向 import API 层 | 路径/读原语上移 `services/s10_events.py`；warn 态**只回放当日事件**并跨日清零 | 服务层不得 import API 层（`test_layering_no_service_to_api`）；回放全部历史会让昨日 `enter_warn` 永久抑制今日提醒 |
+| A11 脚本位置 | 脚本族在仓外 `/vol1/1000/appdata/trading`，靠 `$HOME` 拼路径 | 整体并入 `<repo>/scripts/trading/`，路径全部改绝对 | `tsp.service` 无 `HOME`，而脚本普遍 `set -u` 且引用 `$HOME`，导致 `briefing_materials.sh` rc=1 |
+
+## 4. 提交记录
+
+| commit | 内容 |
+| --- | --- |
+| `bbeb769` | `feat(addon)`: 移植 NAS A 档 9 项外挂功能（A1–A9） |
+| `6bf985a` | `test(addon)`: 补 A1–A9 质量闸门（49 例，含调用点 spy 守卫） |
+| `337573e` | `fix(addon)`: 外挂功能收尾（A4 / A1 / A6 / A7 / A9，含 1 处 P0） |
+| 结构收敛（本批） | `refactor(addon)`: A1 改走扩展契约、日期工具归一、二开台账 |
+
+## 5. 待办 / 未启用项
+
+- **A2 未启用**：`realtime_quotes_enabled=false`，缓冲恒空。启用前须走准入清单（数据前提、241 根桶口径、内存峰值、`/api/intraday/status` 自检）。
+- **A3 需先拉扩展数据**：`ext_hy_ths` / `ext_gn_ths` 快照未拉取时两列显示 `—`。
+- **A7 默认关**，且本机分钟源（TickFlow Free 档）无分钟权限；建议切 `lgdb` 分钟源后再启用。
+- **数据布局守卫的 CI 局限**：`test_no_year_partition_in_repo_data` 在 `data/` 缺失时会 `skip`；无 `data/` 的环境里由同文件不依赖真实 `data/` 的用例兜底，但应知悉。
+- **未做**：A6 配置项外置到 preferences、`_load_ext_value_maps` 上移服务层、把通用修复（A4/A6/A9）提上游 PR（需确定远端目标与 PR 流程）。
+
+---
+
+## 6. 2026-10-15 → 10-17 新增外挂（B 档：S10 / 数据链路 / 自动化搬迁）
+
+> 本节由 2026-10-17 补录。§0–§5 于 2026-10-11 写成，此后新增能力未登记。
+> **教训：** 本台账在 v0.3.6/v0.3.7「同步官方代码树」中曾整文件丢失，10-17 从
+> git 历史 `07509a2` 恢复。今后每次升级后须核对 `docs/` 下二开文档是否仍在。
+
+| # | 能力 | 接入方式 | 落点文件 | 依赖上游 | 失败行为 |
+| --- | --- | --- | --- | --- | --- |
+| B1 | S10 溢价监控 API | L2 新路由 | `api/s10_premium.py`（GET `/api/s10/premium`、`/history`、`/config`） | 否（新文件） | LGDB 净值不可用时 `nav=null`，现价仍出 |
+| B2 | S10 溢价监控页 | L3 前端 | `pages/S10Premium.tsx`、`router.tsx`、`Layout.tsx` | 否 | 页面 404，API 仍可用 |
+| B3 | S10 dashboard 卡片 | L3 前端 | `components/dashboard/S10PremiumWidget.tsx`、`registry.tsx`、`layout.ts` | 否 | 卡片不渲染 |
+| B4 | S10 盘中 30min 推送 | scheduler | `services/s10_push.py`、`daily_pipeline.py` | 否 | job 报错记日志，不影响其他 job |
+| B5 | 资金流接入 | L2+桥 | `api/moneyflow.py`、`components/MoneyflowPanel.tsx`、`StockPreviewDialogContent.tsx` | 桥 `/moneyflow` | 区块不显示 |
+| B6 | gtimg 官方分钟K 拉取 | L3 服务 | `services/gtimg_minute.py` | 否（外网 gtimg） | 静默回退 LGDB/buffer |
+| B7 | 分时每 5min 落盘 | scheduler | `services/intraday_persist.py`、`intraday_buffer.py`(+`dump_all`) | 否 | job 报错，buffer 仍内存可用 |
+| B8 | LGDB 分钟历史回补 | 一次性工具 | `services/backfill_minute_from_lgdb.py`、`kline_sync.py` | LGDB `.15:7899` | 手动执行，失败不影响服务 |
+| B9 | 交易脚本族搬迁(19 job) | scheduler | `jobs/trading_scripts.py`、`daily_pipeline.py` | 采集脚本在 NAS | 单 job 失败记日志 |
+| B10 | 新闻分析 pipeline | scheduler+LLM | `services/news_analysis.py`、`trading_scripts.py` | AI provider | 无 key 时跳过 |
+| B11 | 任务报告看板改版 | L2 扩展 | `frontend/src/custom/wbtasks/extension.tsx` | 否 | 扩展加载失败→页面消失 |
+
+### 6.1 已知技术债（本次升级复核确认，非 v0.3.8 引入）
+
+- **`services/s10_push.py:68` 反向 import `app.api.s10_premium`** —
+  违反「服务层不得 import API 层」棘轮守卫，`test_no_new_service_to_api_imports`
+  自 `10dc1bb0` 起持续失败。已用 `pre-v0.3.8-upgrade-20261017` worktree 复现，
+  **非本次升级引入**。修法：把 `_events_path` / `_load_warn_state` 上移到
+  `services/`（参照 `ext_read.py` 先例），然后从 allowlist 移除。
+- **`DimensionMembersDialog.test.ts` / `neighborPrefetch.test.ts`** 用 `node:test`
+  而非 vitest，被 vitest 收集时报 "No test suite found"。属既有问题。
+
+## 7. v0.3.8 升级记录（2026-10-17）
+
+| 项 | 值 |
+| --- | --- |
+| 升级前 HEAD | `99156691`（回滚 tag `pre-v0.3.8-upgrade-20261017`） |
+| 升级后 HEAD | `ecedd931`（tag `v0.3.8-nas-synced`） |
+| 方式 | `git diff v0.3.7 v0.3.8` → `git apply --3way`；沿用 v0.3.7 成功路径 |
+| 上游规模 | 22 commits / 105 files / +5175 −222 |
+| 冲突文件 | **1 个**：`frontend/src/lib/api.ts`（双方同插入点各加类型，手工合并取并集） |
+| 自动合并 | `backend/app/main.py` 三路合并干净（本地 s10/moneyflow 路由 与 上游 upgrade_guard 并存） |
+| 回滚备份 | `/root/tsp-pre-v0.3.8-20261017/port-nas-a-tier.bundle` |
+
+### 7.1 上游 v0.3.8 与本项目的关系
+
+| 上游变更 | 对我们 |
+| --- | --- |
+| 二次开发升级保护 `upgrade_guard`（+978 行） | **零生效** — 源码运行无 manifest，实测 `/api/upgrade-guard/status` → `enabled:false, reason:manifest_missing`。我们走 git，继续用 `scripts/upgrade_check.py` |
+| 策略种子（补回 25 个内置策略） | **已触发** — 有 `kline_daily`+`watchlist` 被判定为升级用户，启动时写入 `data/strategies/custom` 25 个策略 + `.seeded_v1` 标记 |
+| `enriched` warmup 有界重建（GH #480） | **有益** — 修缓存长期留冷；与本地 A9 区域不重叠，无冲突 |
+| 板块轮动分钟 pct 脏点剔除（GH #473） | **有益** — 我们在用板块轮动 + 分时链路 |
+| 策略安全校验 fail-closed（GH #475） | **有益** — AI 生成策略路径 |
+| `cn_today()` 替换 `date.today()`（7 处） | **有益** — NAS 跑 Shanghai tz，服务端默认日期可能漂 |
+| 数据源五挡盘口路由 / 模拟盘两处修复 | 中性 — 我们用 fuyao+LGDB，未开自定义五挡；模拟盘未实盘使用 |
+| 页面包 → 页面插件改名 | 无影响 — 未使用页面包，`apiVersion: 1` 契约不变 |
+
+### 7.2 升级后验证结果
+
+| 项 | 结果 |
+| --- | --- |
+| backend pytest | **2884 passed** / 7 skipped / 1 xfailed / 1 failed（既有债务，见 §6.1） |
+| `import app.main` | OK |
+| frontend `tsc --noEmit` | **0 error** |
+| frontend `pnpm build` | 通过（20.2s） |
+| frontend vitest | **155/155 passed** |
+| A1–A9 在位 | 全部 ✅ |
+| B1–B11 文件在位 | 全部 ✅ |
+| `/api/wb/tasks`、`/api/s10/premium`、`/api/s10/history`、`/api/moneyflow/daily`、`/api/kline/minute-range`、`/api/intraday/status`、`/api/strategies`、`/api/settings/plugins` | 全部 **200** |
+| scheduler | 19 个 trading job + `_news_briefing` + `_s10_premium_push` + `_persist_buffer_tick/final` 全部注册 |
+| 启动日志 | 无 ERROR / Traceback |
+
+## 8. 待办
+
+- [ ] 修 §6.1 的 `s10_push.py` 层次倒挂（唯一红灯）
+- [ ] 决定 25 个种子策略的去留：保留→直接可用；不保留→删 `data/strategies/custom/*.py` 但**保留** `.seeded_v1`（否则重启复活）
+- [ ] `test_no_year_partition_in_repo_data` 等既有 skip 项按需补
+- [ ] 上游 GH #473/#475/#480 已自行修复 → A4/A9 类通用改进仍可提上游 PR（需定远端流程）

@@ -47,9 +47,25 @@ export const EXT_DOMAIN_PAGE_PATHS: readonly string[] = [
 ]
 
 /**
+ * 二开扩展页面路径 (frontend/src/custom/ 下非官方的自有页面)。
+ *
+ * 与 EXT_DOMAIN_PAGE_PATHS 的区别: 官方那 11 项参与 DEFAULT_NAV_PATHS
+ * 排序基准 (老用户升级无感), 因此被 navOrder.test.ts 锚定; 二开页面对
+ * 应官方语义里的「未知路径」—— 不参与默认排序基准 (侧栏排在已知路径
+ * 之后), 但同样希望新装用户默认隐藏。故独立成清单, 互不干扰。
+ *
+ * 新增二开页面: 在此追加其路由 path 即可, 无需改动官方清单与测试。
+ */
+export const SECONDARY_DEV_PAGE_PATHS: readonly string[] = [
+  '/wb-tasks',
+]
+
+/**
  * 新装用户种子: 返回应写入 nav_hidden 的完整列表 (与已有隐藏项取并集);
  * 老用户返回 null 表示不动。判定信号是 onboarding_completed —— 首启
  * 向导强制完成, 升级前用过应用的用户必然为 true。
+ *
+ * 覆盖范围: 官方迁移的 11 个扩展域页面 + 二开自有页面 (各自维护清单)。
  */
 export function seedHiddenForNewUser(
   onboardingCompleted: boolean | undefined,
@@ -58,5 +74,6 @@ export function seedHiddenForNewUser(
   if (onboardingCompleted !== false) return null
   const hidden = new Set(currentHidden ?? [])
   for (const p of EXT_DOMAIN_PAGE_PATHS) hidden.add(p)
+  for (const p of SECONDARY_DEV_PAGE_PATHS) hidden.add(p)
   return [...hidden]
 }

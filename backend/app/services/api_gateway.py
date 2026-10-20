@@ -64,6 +64,8 @@ _RULES: list[tuple[str, str, str]] = [
     # SSE 流本体: 网关只做标记 (契约可见); 真正凭证是 query 里的票据,
     # 由端点内校验 (EventSource 带不了 Authorization 头)
     ("GET", "/api/events", "*"),
+    # WorkBuddy 定时任务报告推送: 需 push:wb scope
+    ("POST", "/api/wb/tasks", "push:wb"),
 ]
 
 # 后缀规则表 — 路径中段含动态段 (如 config_id), 前缀表表达不了"以 X 结尾"语义。
