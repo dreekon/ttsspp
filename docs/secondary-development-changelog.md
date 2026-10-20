@@ -116,13 +116,16 @@ python3 scripts/upgrade_check.py <目标Tag或分支>
 
 ### 6.1 已知技术债（本次升级复核确认，非 v0.3.8 引入）
 
-- **`services/s10_push.py:68` 反向 import `app.api.s10_premium`** —
+- ~~**`services/s10_push.py:68` 反向 import `app.api.s10_premium`** —
   违反「服务层不得 import API 层」棘轮守卫，`test_no_new_service_to_api_imports`
   自 `10dc1bb0` 起持续失败。已用 `pre-v0.3.8-upgrade-20261017` worktree 复现，
   **非本次升级引入**。修法：把 `_events_path` / `_load_warn_state` 上移到
-  `services/`（参照 `ext_read.py` 先例），然后从 allowlist 移除。
+  `services/`（参照 `ext_read.py` 先例），然后从 allowlist 移除。~~
+  → **已解决（2026-10-20，v0.3.9 收敛）**：`s10_push` 现只依赖 `app.services.s10_events`，
+  `test_no_new_service_to_api_imports` 的 `ALLOWLIST` 仅余上游自带的 4 条，
+  backend 全量 2969 passed / 0 failed。
 - **`DimensionMembersDialog.test.ts` / `neighborPrefetch.test.ts`** 用 `node:test`
-  而非 vitest，被 vitest 收集时报 "No test suite found"。属既有问题。
+  而非 vitest，被 vitest 收集时报 "No test suite found"。属既有问题。**仍未处理**（2026-10-20 复核仍在）。
 
 ## 7. v0.3.8 升级记录（2026-10-17）
 
@@ -173,7 +176,7 @@ python3 scripts/upgrade_check.py <目标Tag或分支>
 
 ---
 
-## 8. v0.3.9 升级记录（2026-10-20）
+## 9. v0.3.9 升级记录（2026-10-20）
 
 | 项 | 值 |
 | --- | --- |
@@ -185,16 +188,17 @@ python3 scripts/upgrade_check.py <目标Tag或分支>
 | 冲突文件 | **2 个**：`api/screener.py`、`api/watchlist.py`（其余 7 个交集文件自动合并） |
 | 回滚点 | tag `pre-v0.3.9-fork`（外挂基线）、`pre-v0.3.9-upgrade-20261020`（快照） |
 
-### 8.1 先决问题：`~/tsp` 原本没有 git
+### 9.1 先决问题（已解决）：迁移后的目录原本没有 git
 
 从 NAS 迁移到本机时打包排除了 `.git`，导致台账此前登记的 `port/nas-a-tier` 分支、
 `pre-v0.3.8-upgrade-20261017` / `v0.3.8-nas-synced` tag **在本机全部不存在**，
 `scripts/upgrade_check.py`（依赖 `git merge-tree`）也跑不了。
 
 本次已重建：`git init` → 以上游 `v0.3.8` 为基 → 外挂改动单独提交 → `upstream` 远端指向
-`https://github.com/shy3130/tick-stock-panel.git`。**今后 `~/tsp` 是带 git 的路径。**
+`https://github.com/shy3130/tick-stock-panel.git`。**今后代码目录（现为
+`/Users/admin/projects/tsp`）是带 git 的路径。**
 
-### 8.2 关键决策：core 读取层按「官方架构」收敛（方案 A）
+### 9.2 关键决策：core 读取层按「官方架构」收敛（方案 A）
 
 冲突的真因不是功能打架，而是**同一批 ext 读取原语放哪**：
 
@@ -218,7 +222,7 @@ python3 scripts/upgrade_check.py <目标Tag或分支>
 > **代价（已知并接受）**：`quote_service` 等服务文件会反向 import `app.api.screener`，
 > 分层不再干净；但这是**官方自身的设计**，棘轮只防我们在此基础上再加乱。
 
-### 8.3 验证结果
+### 9.3 验证结果
 
 | 项 | 结果 |
 | --- | --- |
@@ -232,7 +236,7 @@ python3 scripts/upgrade_check.py <目标Tag或分支>
 | 官方新功能 | `/api/ext-data/{id}/series` 已注册；`collapse_ext_rows_at` 在 screener/watchlist 生效 |
 | 服务 | launchd `com.tickflow.tsp` 重启正常，`VERSION`/`pyproject`/`package.json` 三处均 v0.3.9 |
 
-### 8.4 数据源无关性说明
+### 9.4 数据源无关性说明
 
 本次升级**不涉及** `data/` 布局（仍是纯 `date=YYYY-MM-DD/`，未引入 `partition_layout.py`），
 也不改变数据源路由（日K/实时/除权/财务 ← fuyao，分钟 ← LGDB）。迁移到 `.3` 后的运行环境不变。
