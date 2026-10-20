@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 财经新闻采集：从 Miniflux RSS 拉取当日文章，去重→过滤→压缩→分类
-输出: /vol1/1000/appdata/tsp/scripts/trading/news/raw/YYYY-MM-DD.json  (供LLM分析)
-      /vol1/1000/appdata/tsp/scripts/trading/news/raw/YYYY-MM-DD-en.json
+输出: ${TSP_HOME}/scripts/trading/news/raw/YYYY-MM-DD.json  (供LLM分析)
+      ${TSP_HOME}/scripts/trading/news/raw/YYYY-MM-DD-en.json
 
 过滤逻辑：
 - 核心财经源 → 全部保留（cn_finance / en_finance）
@@ -13,6 +13,22 @@
 
 压缩：摘要从500→120字
 """
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
 import json
 import os
 import re
@@ -25,7 +41,7 @@ from collections import defaultdict
 # ── 配置 ──
 MINIFLUX_URL = "http://10.10.10.10:8080/v1"
 MINIFLUX_TOKEN = "dd91786b6d480b9184a320aa6e03be9ec92822269f834b489d6863f3cd28caea"
-NEWS_DIR = os.path.expanduser("/vol1/1000/appdata/tsp/scripts/trading/news/raw")
+NEWS_DIR = os.path.expanduser(TSP_HOME + "/scripts/trading/news/raw")
 os.makedirs(NEWS_DIR, exist_ok=True)
 
 SUMMARY_MAX = 120  # 摘要最大字数（压缩精简）

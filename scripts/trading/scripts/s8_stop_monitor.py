@@ -7,10 +7,26 @@ S8 持仓止损监控 · 每5分钟执行
 3. 计算高点回撤%
 4. 回撤≥5% → 飞书告警
 """
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
 import sys, os, json, math
 from datetime import datetime
 
-sys.path.insert(0, "/vol1/1000/appdata/tsp/scripts/trading/scripts")
+sys.path.insert(0, TSP_HOME + "/scripts/trading/scripts")
 from feishu_card_sender import send_card
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

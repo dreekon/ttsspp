@@ -15,6 +15,22 @@
 
 验证报告：docs/成交额集中度指标验证-20260816.md（2026-08-16，含假信号检验）
 """
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
 import argparse, json, sys, urllib.request
 from collections import defaultdict
 
@@ -93,7 +109,7 @@ def main():
 
     if args.save:
         import os
-        p = os.path.expanduser('/vol1/1000/appdata/tsp/scripts/trading/data/concentration_ratio.csv')
+        p = os.path.expanduser(TSP_HOME + '/scripts/trading/data/concentration_ratio.csv')
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, 'w') as f:
             f.write('ym,n_stocks,ratio_pct\n')

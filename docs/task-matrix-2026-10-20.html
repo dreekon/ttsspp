@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>定时任务矩阵 · 10.10.10.3 · 2026-10-20</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --panel:#ffffff; --bd:#e3e6eb; --tx:#1c1f23; --tx2:#5b6470;
+    --acc:#2563eb; --ok:#12855a; --warn:#b45309; --del:#c0392b; --pend:#6b7280;
+    --chip:#eef2f7;
+  }
+  html[data-theme="dark"]{
+    --bg:#14171a; --panel:#1b1f24; --bd:#2d343b; --tx:#e8eaed; --tx2:#9aa4af;
+    --acc:#6ea8fe; --ok:#4ade80; --warn:#fbbf24; --del:#f87171; --pend:#9ca3af;
+    --chip:#242a31;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--tx);
+       font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;}
+  .wrap{max-width:1500px;margin:0 auto;padding:26px 20px 60px}
+  header{display:flex;flex-wrap:wrap;align-items:flex-end;gap:14px;margin-bottom:18px}
+  h1{font-size:21px;margin:0;font-weight:650;letter-spacing:-.2px}
+  .sub{color:var(--tx2);font-size:12.5px;margin-top:4px}
+  .spacer{flex:1}
+  .btn{border:1px solid var(--bd);background:var(--panel);color:var(--tx);
+       padding:6px 12px;border-radius:7px;cursor:pointer;font-size:13px}
+  .btn:hover{border-color:var(--acc);color:var(--acc)}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:10px;margin:0 0 16px}
+  .card{background:var(--panel);border:1px solid var(--bd);border-radius:10px;padding:11px 13px}
+  .card b{display:block;font-size:22px;font-weight:660;line-height:1.15}
+  .card span{font-size:11.5px;color:var(--tx2)}
+  .bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;
+       background:var(--panel);border:1px solid var(--bd);border-radius:10px;padding:10px 12px;margin-bottom:12px}
+  .bar input[type=search]{flex:1;min-width:180px;border:1px solid var(--bd);background:var(--bg);
+       color:var(--tx);padding:6px 10px;border-radius:7px;font-size:13px}
+  .seg{display:flex;border:1px solid var(--bd);border-radius:7px;overflow:hidden}
+  .seg button{border:0;background:transparent;color:var(--tx2);padding:6px 11px;cursor:pointer;font-size:12.5px}
+  .seg button.on{background:var(--acc);color:#fff}
+  table{width:100%;border-collapse:separate;border-spacing:0;background:var(--panel);
+        border:1px solid var(--bd);border-radius:10px;overflow:hidden;font-size:13px}
+  th{position:sticky;top:0;background:var(--panel);border-bottom:1px solid var(--bd);
+     text-align:left;padding:9px 10px;font-weight:600;font-size:12px;color:var(--tx2);white-space:nowrap;z-index:2}
+  td{border-bottom:1px solid var(--bd);padding:8px 10px;vertical-align:top}
+  tr:last-child td{border-bottom:0}
+  tbody tr:hover{background:var(--chip)}
+  .id{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--tx2);white-space:nowrap}
+  .task{font-weight:560;white-space:nowrap}
+  .desc{color:var(--tx2);min-width:230px}
+  .tm{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:var(--tx2);white-space:nowrap}
+  .mk{text-align:center;font-size:14px}
+  .mark{display:inline-block;min-width:44px;padding:1px 6px;border-radius:5px;font-size:11px;text-align:center}
+  .m-tsp{background:rgba(37,99,235,.14);color:var(--acc)}
+  .m-hermes{background:rgba(18,133,90,.15);color:var(--ok)}
+  .m-wb{background:rgba(180,83,9,.15);color:var(--warn)}
+  .none{color:var(--pend);opacity:.5}
+  .rec{white-space:nowrap;font-size:12px;font-weight:540}
+  .rec.keep{color:var(--ok)} .rec.del{color:var(--del)} .rec.wait{color:var(--warn)}
+  .rec.arch{color:var(--tx2)}
+  select{border:1px solid var(--bd);background:var(--bg);color:var(--tx);
+         border-radius:6px;padding:3px 6px;font-size:12px;cursor:pointer}
+  select.d-keep{border-color:var(--ok);color:var(--ok)}
+  select.d-del{border-color:var(--del);color:var(--del)}
+  select.d-hold{border-color:var(--warn);color:var(--warn)}
+  .grp{font-size:11.5px;color:var(--tx2);white-space:nowrap}
+  .note{color:var(--tx2);font-size:11.5px}
+  footer{margin-top:14px;color:var(--tx2);font-size:12px;line-height:1.7}
+  @media(max-width:900px){.desc{min-width:0}.tm{white-space:normal}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>定时任务级矩阵 · 10.10.10.3</h1>
+      <div class="sub">按「任务」去重 · 100 条注册 → 50 件独立任务 · 盘点于 2026-10-20 22:5x</div>
+    </div>
+    <div class="spacer"></div>
+    <button class="btn" id="theme">切换主题</button>
+    <button class="btn" id="export">导出决议 CSV</button>
+    <button class="btn" id="reset">清空决议</button>
+  </header>
+
+  <div class="cards" id="cards"></div>
+
+  <div class="bar">
+    <input type="search" id="q" placeholder="搜任务名 / 描述 / job id …">
+    <div class="seg" id="fTsp">
+      <button data-v="all" class="on">全部</button>
+      <button data-v="tsp">只在 TSP</button>
+      <button data-v="multi">多处重复</button>
+    </div>
+    <div class="seg" id="fRec">
+      <button data-v="all" class="on">全部建议</button>
+      <button data-v="待定">待定</button>
+      <button data-v="删除">删除</button>
+      <button data-v="归档">归档</button>
+    </div>
+    <div class="seg" id="fDec">
+      <button data-v="all" class="on">全部决议</button>
+      <button data-v="unset">未决议</button>
+      <button data-v="set">已决议</button>
+    </div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>#</th><th>任务</th><th>任务描述</th><th>时点</th>
+        <th style="text-align:center">TSP</th><th style="text-align:center">Hermes</th><th style="text-align:center">WorkBuddy</th>
+        <th>建议</th><th>备注</th><th>你的决议</th>
+      </tr>
+    </thead>
+    <tbody id="tb"></tbody>
+  </table>
+
+  <footer>
+    <b>口径</b>：✅ = 该调度器有一份注册；同一任务在多处注册只算一行。<br>
+    <b>建议列含义</b>：保留 TSP（要读 DB/parquet/LGDB，跨进程会读到半成品）｜保留 Hermes（元监控、跨进程巡检、skill 治理，不能自监控）｜归档（已被覆盖，留着会模糊真源）｜删除（目标已不存在）｜待定（TSP 无对应，需拍板）。<br>
+    <b>决议</b>保存在本机浏览器 localStorage，刷新不丢；导出 CSV 可直接贴回仓库。
+  </footer>
+</div>
+
+<script>
+const DATA = [
+ ["A01","盘前维表刷新","刷 instruments 维表（代码/名称/板块映射），供全天解析用","交易日 09:10","pre_market_instruments","","",'保留 TSP',"","A. 数据采集与加工"],
+ ["A02","日线管道","fuyao daily dump 落库 + 缓存刷新","交易日 15:35","daily_pipeline","","",'保留 TSP',"","A. 数据采集与加工"],
+ ["A03","盘口深度定版","收盘盘口快照定版","交易日 15:02","depth_finalize","","",'保留 TSP',"","A. 数据采集与加工"],
+ ["A04","分时缓冲落盘","盘中分时 buffer 周期写盘，防进程崩了丢数据","每 5 分钟","intraday_buffer_persist","","",'保留 TSP',"","A. 数据采集与加工"],
+ ["A05","收盘分时定版","收盘后最后一次分时落盘","交易日 15:31","intraday_buffer_persist_final","","",'保留 TSP',"","A. 数据采集与加工"],
+ ["A06","数据源能力重探","探 fuyao / LGDB / ETF 各源可用性与档位","每 60 分钟","reprobe_capabilities","","",'保留 TSP',"","A. 数据采集与加工"],
+ ["A07","情绪数据采集","akshare 拉情绪/资金类指标","交易日 15:35","tb_akshare_1535","已归档","PAUSED",'保留 TSP',"","A. 数据采集与加工"],
+ ["A08","情绪数据二次采集","收盘后补采，修盘中缺失","交易日 22:06","tb_akshare_2206","","",'保留 TSP',"","A. 数据采集与加工"],
+ ["A09","远程辅助行情采集","板块/概念/大盘/北向（远程 stockdb）","交易日 15:35","tb_remote_aux_1535","已归档","PAUSED",'保留 TSP',"","A. 数据采集与加工"],
+ ["A10","远程辅助行情预采集","14:50 报告先用的预采版，15:35 正式跑覆盖","交易日 14:45","tb_precollect_1445","1e49f2bf0bba 停用、e194ddf7418e 停用","PAUSED",'保留 TSP',"","A. 数据采集与加工"],
+ ["A11","远程辅助行情二次采集","收盘后补采","交易日 22:20","tb_remote_aux_2220","","",'保留 TSP',"","A. 数据采集与加工"],
+ ["A12","两融数据采集","collect_margin.sh 两融余额","交易日 18:10","tb_margin_1810","已归档","PAUSED",'保留 TSP',"⚠️ 脚本仍硬编码 /vol1，本机 rc=1","A. 数据采集与加工"],
+ ["A13","早盘净值采集（QDII）","远程 stockdb 补采 QDII 净值","交易日 09:13","tb_nav_morning","已归档","PAUSED",'保留 TSP',"","A. 数据采集与加工"],
+ ["A14","5 分钟 K 线采集","从远程采 5 分钟 K","交易日 15:10","","7fe06ee7c1cd 停用·error","",'归档',"TSP minute_refresh + intraday_persist 已覆盖","A. 数据采集与加工"],
+ ["A15","日 K 线增量采集","远程增量拉日线","交易日 18:00","","448b69de3483 停用·error","",'归档',"daily_pipeline 已覆盖","A. 数据采集与加工"],
+ ["A16","每周数据库 VACUUM","SQLite 体积回收","周日 02:00","","已删除","",'已删除',"目标库 0 字节且在回收站；三份脚本已归档","A. 数据采集与加工"],
+ ["A17","数据采集日报","核 9 张 LGDB 表当天是否到位","交易日 18:50","tb_collect_report（新迁）","已删除","",'保留 TSP',"两个误报源已修；推 wb_tasks","A. 数据采集与加工"],
+
+ ["B01","早报素材预采集","briefing_materials.sh 抓早报原始素材","交易日 08:25","tb_briefing_materials","已归档","PAUSED",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B02","早报素材 merge+拆分","news_analysis_input.sh 合并拆分素材","交易日 08:30","tb_news_input_0830","","",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B03","LLM 财经早报","LLM 出早报（含机会分析）","交易日 08:35","tb_news_briefing","已归档","PAUSED",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B04","竞价快报 + 原油夜盘","opening_call_report.py 集合竞价解读","交易日 09:30","tb_opening_call","已归档","PAUSED",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B05","午间扫描","midday_scan.py 上午盘面复盘","交易日 11:30","tb_midday_scan","已归档","PAUSED",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B06","新闻分段采集（上午）","news_collect_seg.sh 抓当日新闻分段","交易日 14:00","tb_news_seg_1400","已归档","PAUSED",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B07","新闻素材 merge（盘中）","素材合并 + 按主题拆分","交易日 14:10","tb_news_input_1410","已归档","PAUSED",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B08","LLM 盘中新闻分析","盘中新闻 → 影响判断","交易日 14:15","tb_news_midday","已归档","PAUSED",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B09","新闻分段采集（下午）","盘后新闻分段","交易日 18:30","tb_news_seg_1830","已归档","PAUSED",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B10","新闻素材 merge（盘后）","素材合并（晚间分析输入）","交易日 18:40","tb_news_input_1840","已归档","PAUSED",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B11","LLM 晚间新闻分析","晚间新闻总结","交易日 18:45","tb_news_evening","已归档","PAUSED",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B12","新闻分段采集（二次）","收盘后再抓一轮","交易日 22:21","tb_news_seg_2221","","",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B13","收盘信号合并","daily_1450_combined.py 合并收盘信号","交易日 14:50","tb_daily_1450","3 条同族：fb7a2bb6664a、7bf23f61bb91、784c755334f4","PAUSED",'保留 TSP',"Hermes 3 条归档","B. 新闻、信号与报告"],
+ ["B14","全行情 ETF 动量扫描","agent 型，扫全市场 ETF 动量","交易日 14:50","","已删除","",'已删除',"依赖 /vol1 的 etf_v7 半成品，不重建","B. 新闻、信号与报告"],
+ ["B15","合并复盘","daily_board_review.sh 板块 + 个股复盘","交易日 19:00","tb_board_review","已归档","PAUSED",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B16","财经新闻采集（RSS）","agent 型，抓 RSS 源","交易日 16:00","","7ca1179295a6 停用","",'保留 Hermes',"仅修脚本路径","B. 新闻、信号与报告"],
+ ["B17","财经新闻分析汇总","agent 型，汇总 → md","交易日 16:15","","7bf81272f10f 停用","",'保留 Hermes',"与 B16 同进同退","B. 新闻、信号与报告"],
+ ["B18","A 股周末交易复盘","LLM 周复盘（本周交易 + 板块 + 下周计划）","周六 10:00","tb_week_review（新迁）","已归档","PAUSED",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B19","周日雷达周报","agent 型，周度雷达扫描","周日 21:00","","9010bca25379 停用","已归档",'保留 Hermes',"仅修脚本路径","B. 新闻、信号与报告"],
+ ["B20","抖音 up 主小时分析","douyin_hourly.py，非股票域","08–21 每小时","","已删除","",'已删除',"与股票链无关","B. 新闻、信号与报告"],
+ ["B21","S10 溢价告警推送","10 只 LOF 池溢价率监控，超阈值推","每 30 分钟","s10_premium_push","","",'保留 TSP',"","B. 新闻、信号与报告"],
+ ["B22","定时复盘","scheduled_review，时点走 preferences 配置","交易日 15:40","scheduled_review","","",'保留 TSP',"","B. 新闻、信号与报告"],
+
+ ["C01","cron 失败检测重发","扫失败记录并重投","9–18 每 30 分","","61389f525628 启用·ok","PAUSED",'保留 Hermes',"","C. 监控与治理"],
+ ["C02","长任务进度看护","长任务有变化才报","8–23 每 5 分","","6b2b23bccf68 启用·ok","",'保留 Hermes',"","C. 监控与治理"],
+ ["C03","系统健康检查","跨进程巡检（CPU/内存/磁盘/端口/VM）","交易日 16:30","","7c8efa44a453 启用·error","PAUSED",'保留 Hermes',"需修 error","C. 监控与治理"],
+ ["C04","SKILL 机械检测","cleanup_skills.sh 技能体积/重复/失效路径","每 3 天 03:00","","dc55e3cefda3 启用·error","PAUSED",'保留 Hermes',"10-19 超时 3600s，疑似与 03:30 抢 git 锁","C. 监控与治理"],
+ ["C05","Skill 深度分析","agent 型，技能语义治理","每 3 天 03:30","","d821e0832ae1 启用·error","PAUSED",'保留 Hermes',"prompt 里 venv 路径已删","C. 监控与治理"],
+ ["C06","TradingAgents 更新检查","git fetch + rev-list 比对上游","每日 02:00","tb_ta_check（新迁）","b4138fe24cf2 启用·脚本已删","PAUSED",'保留 TSP',"","C. 监控与治理"],
+ ["C07","同步 cron 脚本到 trading/cron","把 Hermes 脚本镜像到 trading 目录","每日 00:00","","8ec93828762a 启用·error","PAUSED",'删除',"目标目录不存在","C. 监控与治理"],
+ ["C08","TSP 记忆/技能体检","memory_audit.py 四类体检","周一 07:30","tb_memory_audit","","",'保留 TSP',"","C. 监控与治理"],
+ ["C09","PVE 克隆进度推送","克隆有变化才报","每 5 分钟","","6c73cb09a369 启用·ok","",'删除',"克隆早已完成，纯空跑","C. 监控与治理"],
+ ["C10","TSP 任务报告每日推送","汇总当日任务执行情况推送","每日 21:30","","","已软删",'已删除',"deleted_at 已置；内容源不存在，从未运行","C. 监控与治理"],
+ ["C11","HFC 发布监控","盯 HFC 发布 + 飞书卡片修复","每日 10:00 / 22:00","","脚本已归档","已删×2",'已删除',"四处痕迹已清；HFC 运行时（插件+sidecar）保留","C. 监控与治理"]
+];
+
+const KEY = "tsp-task-matrix-2026-10-20";
+let decisions = JSON.parse(localStorage.getItem(KEY) || "{}");
+let q = "", fTsp = "all", fRec = "all", fDec = "all";
+
+const OPT = ["未定","保留","删除","待议"];
+const recClass = r => r.startsWith("保留") ? "keep" : (r==="删除"||r.startsWith("已删除")) ? "del" : r==="待定" ? "wait" : "arch";
+
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+
+function rows(){
+  return DATA.filter(r=>{
+    const [id,name,desc,tm,tsp,herm,wb,rec,note,grp]=r;
+    if(q){
+      const hay=[id,name,desc,tsp,herm,wb,note,grp].join(" ").toLowerCase();
+      if(!hay.includes(q.toLowerCase())) return false;
+    }
+    const cnt=(tsp?1:0)+(herm?1:0)+(wb?1:0);
+    if(fTsp==="tsp" && !tsp) return false;
+    if(fTsp==="multi" && cnt<2) return false;
+    if(fRec!=="all" && rec.replace(/^已(?=删除)/,"")!==fRec) return false;
+    const d=decisions[id]||"未定";
+    if(fDec==="unset" && d!=="未定") return false;
+    if(fDec==="set" && d==="未定") return false;
+    return true;
+  });
+}
+
+function cell(v,cls){
+  return v ? `<span class="mark ${cls}">${esc(v)}</span>` : '<span class="none">—</span>';
+}
+
+function render(){
+  const list=rows();
+  document.getElementById("tb").innerHTML = list.map(r=>{
+    const [id,name,desc,tm,tsp,herm,wb,rec,note,grp]=r;
+    const d=decisions[id]||"未定";
+    const dcls=d==="保留"?"d-keep":d==="删除"?"d-del":d==="待议"?"d-hold":"";
+    return `<tr>
+      <td class="id">${id}<div class="grp">${esc(grp.split(".")[0])}</div></td>
+      <td class="task">${esc(name)}</td>
+      <td class="desc">${esc(desc)}</td>
+      <td class="tm">${esc(tm)}</td>
+      <td class="mk">${cell(tsp,"m-tsp")}</td>
+      <td class="mk">${cell(herm,"m-hermes")}</td>
+      <td class="mk">${cell(wb,"m-wb")}</td>
+      <td class="rec ${recClass(rec)}">${esc(rec)}</td>
+      <td class="note">${esc(note)}</td>
+      <td><select data-id="${id}" class="${dcls}">${OPT.map(o=>`<option ${o===d?"selected":""}>${o}</option>`).join("")}</select></td>
+    </tr>`;
+  }).join("");
+
+  document.querySelectorAll("select[data-id]").forEach(s=>{
+    s.onchange=e=>{
+      const id=e.target.dataset.id;
+      if(e.target.value==="未定") delete decisions[id]; else decisions[id]=e.target.value;
+      localStorage.setItem(KEY,JSON.stringify(decisions));
+      const v=e.target.value;
+      e.target.className = v==="保留"?"d-keep":v==="删除"?"d-del":v==="待议"?"d-hold":"";
+      cards();
+    };
+  });
+  cards();
+  document.getElementById("cnt").textContent = list.length;
+}
+
+function cards(){
+  const c={保留:0,删除:0,待议:0,未定:0};
+  DATA.forEach(r=>{const d=decisions[r[0]]||"未定";c[d]++;});
+  const t=DATA.length;
+  document.getElementById("cards").innerHTML = `
+    <div class="card"><b>${t}</b><span>独立任务总数</span></div>
+    <div class="card"><b>33</b><span>TSP 现有 job（保留）</span></div>
+    <div class="card"><b>8</b><span>建议留 Hermes</span></div>
+    <div class="card"><b>0</b><span>待拍板</span></div>
+    <div class="card"><b style="color:var(--ok)">${c.保留}</b><span>你已决定保留</span></div>
+    <div class="card"><b style="color:var(--del)">${c.删除}</b><span>你已决定删除</span></div>
+    <div class="card"><b style="color:var(--warn)">${c.待议}</b><span>你标了待议</span></div>
+    <div class="card"><b style="color:var(--pend)">${c.未定}</b><span>还没决议</span></div>`;
+}
+
+document.getElementById("q").oninput=e=>{q=e.target.value;render()};
+function seg(id,setter){
+  const el=document.getElementById(id);
+  el.onclick=e=>{
+    if(e.target.tagName!=="BUTTON")return;
+    [...el.children].forEach(b=>b.classList.toggle("on",b===e.target));
+    setter(e.target.dataset.v);render();
+  };
+}
+seg("fTsp",v=>fTsp=v); seg("fRec",v=>fRec=v); seg("fDec",v=>fDec=v);
+
+document.getElementById("theme").onclick=()=>{
+  const h=document.documentElement;
+  h.dataset.theme = h.dataset.theme==="dark" ? "light" : "dark";
+};
+document.getElementById("reset").onclick=()=>{
+  if(!confirm("清空所有决议？")) return;
+  decisions={};localStorage.removeItem(KEY);render();
+};
+document.getElementById("export").onclick=()=>{
+  const head=["编号","任务","任务描述","时点","TSP","Hermes","WorkBuddy","建议","备注","决议"];
+  const lines=[head.join(",")].concat(DATA.map(r=>{
+    const d=decisions[r[0]]||"未定";
+    return [r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],d]
+      .map(x=>`"${String(x).replace(/"/g,'""')}"`).join(",");
+  }));
+  const blob=new Blob(["\ufeff"+lines.join("\n")],{type:"text/csv;charset=utf-8"});
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);
+  a.download="task-matrix-decisions-2026-10-20.csv";
+  a.click();
+};
+render();
+</script>
+</body>
+</html>

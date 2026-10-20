@@ -52,6 +52,25 @@ facts:
     probe: command
     command: "crontab -l 2>/dev/null | grep -vc '^#' || echo 0"
     verified_at: "2026-10-20"
+  hermes.cron.total:
+    value: 8
+    probe: command
+    command: "python3 -c \"import json,os;d=json.load(open(os.path.expanduser('~/.hermes/cron/jobs.json')));j=d.get('jobs',d);print(len(j))\" 2>/dev/null || echo -1"
+    verified_at: "2026-10-20"
+  hermes.cron.enabled:
+    value: 5
+    probe: command
+    command: "python3 -c \"import json,os;d=json.load(open(os.path.expanduser('~/.hermes/cron/jobs.json')));j=d.get('jobs',d);i=list(j.values()) if isinstance(j,dict) else j;print(sum(1 for x in i if x.get('enabled')))\" 2>/dev/null || echo -1"
+    verified_at: "2026-10-20"
+  workbuddy.automations.undeleted:
+    value: 0
+    probe: command
+    command: "sqlite3 /Users/admin/.workbuddy/workbuddy.db \"select count(*) from automations where deleted_at is null\" 2>/dev/null || echo -1"
+    verified_at: "2026-10-20"
+  task.matrix.ledger:
+    value: "docs/task-matrix-2026-10-20.md"
+    probe: none
+    note: "任务级去重台账（50 件独立任务 / 100 条注册），配套可交互 HTML 同名"
 
 # 命中以下词的行属于「警示语境」（在讲历史坑/明确禁止），不算陈旧
 exempt_line_rx: "已删|已废弃|已作废|已失效|不要|禁止|曾经|曾用|曾把|旧记忆|历史参考|不成立|已下线|已清空|不再是|硬编码|回滚|残留"
@@ -72,8 +91,8 @@ stale_markers:
     why: "旧项目目录已删除，已并入 tsp/scripts/trading"
   - pattern: "ext_read"
     why: "v0.3.9 起该模块已删除，读取原语回归 api/ext_data.py"
-  - pattern: "接管 ?21 ?个定时任务|21 个定时任务"
-    why: "job 数已从 21 变为 23"
+  - pattern: "接管 ?21 ?个定时任务|21 个定时任务|jobs registered: 2[123]"
+    why: "trading job 数 21→23→24（删 tb_ta_check 后回到 24），判当前值只认 tsp.scheduler.job_count"
   - pattern: "WorkBuddy 的 ?9 ?个交易分析自动化"
     why: "WorkBuddy 自动化已全部下线并迁入 TSP"
 

@@ -11,6 +11,22 @@
 6. 北向资金+涨停情绪数据
 """
 
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
+
 import json
 import math
 import os
@@ -27,7 +43,7 @@ import lgdb_reader as lgdb
 log = logging.getLogger(__name__)
 
 
-ETF_MAP_PATH = "/vol1/1000/appdata/tsp/scripts/trading-agents/scripts/concept_etf_map.json"
+ETF_MAP_PATH = TSP_HOME + "/scripts/trading-agents/scripts/concept_etf_map.json"
 
 # ── 你的历史成功领域 ──
 SUCCESS_DOMAINS = {
@@ -495,7 +511,7 @@ def _send_feishu_card(md_text, title="板块持续性复盘"):
     """把 markdown 文本以飞书交互卡片形式发送到群聊"""
     import sys
     # 导入卡片工具
-    _sys_path = "/vol1/1000/appdata/tsp/scripts/trading/scripts"
+    _sys_path = TSP_HOME + "/scripts/trading/scripts"
     if _sys_path not in sys.path:
         sys.path.insert(0, _sys_path)
     try:

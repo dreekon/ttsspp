@@ -13,10 +13,26 @@ S10 合并动量 · 14:50 实时信号
 数据源：LGDB KV（http://10.10.10.15:7899）→ 日k / 每日大盘 / 基金净值 / 资金流水
 输出：飞书卡片
 """
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
 import sys, os, json, math
 from datetime import datetime, timedelta
 
-sys.path.insert(0, "/vol1/1000/appdata/tsp/scripts/trading/scripts")
+sys.path.insert(0, TSP_HOME + "/scripts/trading/scripts")
 from feishu_card_sender import send_card
 
 # LGDB 统一读库（与回测同源：日k 字段与 daily_kline 同构）

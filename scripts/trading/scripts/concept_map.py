@@ -5,6 +5,22 @@
 - 逐概念爬成分股（直连 + 重试）
 - 写入 concept_stock_map
 """
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
 import os
 import sys
 import re
@@ -35,7 +51,7 @@ HEADERS = {
 
 # 从 akshare 获取概念列表（一次性的）
 def get_concept_list():
-    sys.path.insert(0, "/vol1/1000/appdata/tsp/scripts/trading-agents")
+    sys.path.insert(0, TSP_HOME + "/scripts/trading-agents")
     os.environ.pop("http_proxy", None)
     os.environ.pop("https_proxy", None)
     os.environ.pop("HTTP_PROXY", None)

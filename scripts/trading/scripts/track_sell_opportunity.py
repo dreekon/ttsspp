@@ -1,4 +1,4 @@
-#!/vol1/1000/appdata/tsp/scripts/trading-agents/.venv/bin/python3
+#!/usr/bin/env python3
 """
 监控半导体(512480)和消费电子(159732)的冲高机会
 当反弹到指定价位时通知用户卖出

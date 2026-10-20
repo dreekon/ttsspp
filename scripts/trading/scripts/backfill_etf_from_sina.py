@@ -4,8 +4,8 @@
 补充写入 stock_klines 表。
 
 用法:
-    /vol1/1000/appdata/tsp/scripts/trading/scripts/.venv/bin/python3 \\
-        /vol1/1000/appdata/tsp/scripts/trading/logs/scripts/backfill_etf_from_sina.py
+    ${TSP_HOME}/scripts/trading/scripts/.venv/bin/python3 \\
+        ${TSP_HOME}/scripts/trading/logs/scripts/backfill_etf_from_sina.py
 
 依赖: 仅标准库（sqlite3, urllib, json, time, sys）
 """

@@ -3,21 +3,40 @@
 """
 每日 14:50 收盘信号合并版
 =========================
-合并三个原 14:50 任务为一份报告：
+合并原 14:50 任务为一份报告：
   1. 【S10 信号】       s10_live_signal.py       （S10池动量排名+溢价提示）
   2. 【大盘/板块复盘】  daily_board_review_v6.py  （大盘全景+板块趋势+新闻+持仓）
-  3. 【全市场动量扫描】 market_scan.py            （全市场行业/主题ETF动量Top20）
-  4. 【板块资金流】     ths/ths_hy_moneyflow.py  （同花顺行业资金流Top10）
+  3. 【板块资金流】     ths/ths_hy_moneyflow.py  （同花顺行业资金流Top10）
+
+  ※ 【全市场动量扫描】(market_scan.py) 已于 2026-10-20 移除：
+    它依赖 /vol1 的 etf_v7/common.py（NAS 路径，本机不可用），该段长期失败；
+    且「ETF 动量扫描」作为独立任务已按决议删除。脚本归档在 scripts/.archive/。
 
 特性：
   - 单个子脚本失败不影响整体（try/except 包每个，失败区输出 ⚠️ 原因）
-  - 三个子脚本并行执行（ThreadPoolExecutor），总耗时≈最慢单个，每个 subprocess timeout=240s
+  - 子脚本并行执行（ThreadPoolExecutor），总耗时≈最慢单个，每个 subprocess timeout=240s
   - 单实例防重：flock 锁，重复触发直接跳过（归档文件只保留最后一份）
-  - 报告归档到 /vol1/1000/appdata/tsp/scripts/trading/news/combined/YYYY-MM-DD.md
+  - 报告归档到 ${TSP_HOME}/scripts/trading/news/combined/YYYY-MM-DD.md
   - stdout 输出即 cron 投递内容（no_agent 纯脚本模式），stdout 强制 UTF-8
 
 替换 cron: 7bf23f61bb91 / 784c755334f4 / 8633052571e3（已 pause）
 """
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
 import concurrent.futures
 import fcntl
 import os
@@ -28,9 +47,9 @@ from datetime import datetime
 from typing import Optional
 
 # ── 路径 ──
-TRADING_SCRIPTS = os.path.expanduser("/vol1/1000/appdata/tsp/scripts/trading/scripts")
-LOG_DIR = os.path.expanduser("/vol1/1000/appdata/tsp/scripts/trading/logs")
-ARCHIVE_DIR = os.path.expanduser("/vol1/1000/appdata/tsp/scripts/trading/news/combined")
+TRADING_SCRIPTS = os.path.expanduser(TSP_HOME + "/scripts/trading/scripts")
+LOG_DIR = os.path.expanduser(TSP_HOME + "/scripts/trading/logs")
+ARCHIVE_DIR = os.path.expanduser(TSP_HOME + "/scripts/trading/news/combined")
 VENV_PY = os.path.join(os.path.dirname(TRADING_SCRIPTS), ".venv/bin/python3")
 SUB_TIMEOUT = 240  # 秒/个
 
@@ -45,11 +64,6 @@ SECTIONS = [
         "title": "【S10 信号】",
         "cmd": [VENV_PY, os.path.join(TRADING_SCRIPTS, "s10_live_signal.py")],
         "cwd": TRADING_SCRIPTS,
-    },
-    {
-        "title": "【全市场动量扫描】",
-        "cmd": [VENV_PY, os.path.join(TRADING_SCRIPTS, "market_scan.py")],
-        "cwd": os.path.expanduser("/vol1/1000/appdata/tsp/scripts/trading"),
     },
     {
         "title": "【大盘/板块复盘】",

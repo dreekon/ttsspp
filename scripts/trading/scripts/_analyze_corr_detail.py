@@ -1,4 +1,4 @@
-#!/vol1/1000/appdata/tsp/scripts/trading-agents/.venv/bin/python3
+#!/usr/bin/env python3
 """分析28只ETF同行业内的相关性"""
 import sqlite3, os, statistics
 from db import DB_PATH

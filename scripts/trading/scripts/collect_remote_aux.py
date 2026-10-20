@@ -9,6 +9,22 @@ collect_remote_aux.py — 辅助行情数据采集 → LGDB
   4. 北向资金      → north_bound    (同花顺 hsgtApi 分钟级累计净买入)
 写入方式: LgdbClient.mset 按 lgdb_schema.py key 结构写中文表，幂等覆盖。
 """
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
 import os
 import sys
 import json
@@ -23,7 +39,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # 复用 trading-agents daily_review 的采集函数 (macOS 迁移后路径, /home/admin 在 macOS 无效)
-sys.path.insert(0, "/vol1/1000/appdata/tsp/scripts/trading/scripts")
+sys.path.insert(0, TSP_HOME + "/scripts/trading/scripts")
 import daily_review as dr  # noqa: E402
 from retry_utils import requests_get as _retry_get
 from lgdb_client import LgdbClient

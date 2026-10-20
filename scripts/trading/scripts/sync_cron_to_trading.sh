@@ -1,12 +1,26 @@
 #!/bin/bash
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+if [ -z "${TSP_HOME:-}" ]; then
+  _tsp_src="$0"
+  [ -n "${BASH_SOURCE:-}" ] && _tsp_src="$BASH_SOURCE"
+  _tsp_d="$(cd "$(dirname "$_tsp_src")" 2>/dev/null && pwd || echo "$PWD")"
+  while [ "$_tsp_d" != "/" ] && [ -n "$_tsp_d" ]; do
+    [ -d "$_tsp_d/backend" ] && [ -d "$_tsp_d/scripts" ] && break
+    _tsp_d="$(dirname "$_tsp_d")"
+  done
+  TSP_HOME="${_tsp_d:-$HOME/projects/tsp}"
+  unset _tsp_src _tsp_d
+fi
+export TSP_HOME
 # 每日 00:00 执行：全量同步所有 profile 的 cron 脚本到 projects/trading/cron/
 # 按 profile 分目录存放，保持只读镜像
 
-BASE="/vol1/1000/appdata/tsp/scripts/trading/projects/trading/cron"
-SRC_DEFAULT="/vol1/1000/appdata/tsp/scripts/trading/hermes_scripts/"
-SRC_ANALYST="/vol1/1000/appdata/tsp/scripts/trading/.hermes/profiles/analyst/scripts/"
-SRC_CODER="/vol1/1000/appdata/tsp/scripts/trading/.hermes/profiles/coder/scripts/"
-SRC_AUDIT="/vol1/1000/appdata/tsp/scripts/trading/.hermes/profiles/audit/scripts/"
+BASE="${TSP_HOME}/scripts/trading/projects/trading/cron"
+SRC_DEFAULT="${TSP_HOME}/scripts/trading/hermes_scripts/"
+SRC_ANALYST="${TSP_HOME}/scripts/trading/.hermes/profiles/analyst/scripts/"
+SRC_CODER="${TSP_HOME}/scripts/trading/.hermes/profiles/coder/scripts/"
+SRC_AUDIT="${TSP_HOME}/scripts/trading/.hermes/profiles/audit/scripts/"
 
 echo "=== 同步 Hermes Cron 脚本到 trading/cron ==="
 echo "时间: $(date '+%Y-%m-%d %H:%M')"

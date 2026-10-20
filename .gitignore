@@ -120,6 +120,8 @@ reports/cursor_tickflow_pro_rate_limit_p0.bundle
 # ===== 交易脚本族 (2026-10-19 从 NAS 外挂目录并入) =====
 # 代码入库；数据/运行产物留在部署机上，不入库。
 scripts/trading/.venv/
+# 迁机前的 Linux venv 备份(557M)，仅本地留档，不入库
+scripts/trading/.venv-*/
 scripts/trading/logs/
 scripts/trading/news/
 scripts/trading/*.duckdb

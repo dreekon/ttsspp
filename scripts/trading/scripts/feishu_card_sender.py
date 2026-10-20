@@ -16,6 +16,22 @@ feishu_card_sender.py — 飞书消息底座
 自动管理 token 缓存，无需每次重新获取。
 目标配置在 ~/.hermes/trading-db/feishu_config.json，自动读取。
 """
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
 import json, os, sys, time, urllib.request
 
 _CACHE_FILE = os.path.expanduser("~/.hermes/trading-db/feishu_token_cache.json")
@@ -86,7 +102,7 @@ def send_card(md_text, title=None, template="blue", chat_id=None, user_id=None):
         chat_id:    群聊 ID（优先于配置）
         user_id:    用户 ID（优先于配置和 chat_id）
     """
-    sys.path.insert(0, "/vol1/1000/appdata/tsp/scripts/trading/scripts")
+    sys.path.insert(0, TSP_HOME + "/scripts/trading/scripts")
     from feishu_card import send_card_openapi
 
     # 确定目标

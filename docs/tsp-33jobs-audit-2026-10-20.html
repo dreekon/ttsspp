@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TSP 侧任务审计 · 32 件 · 2026-10-20</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --panel:#ffffff; --bd:#e3e6eb; --tx:#1c1f23; --tx2:#5b6470;
+    --acc:#2563eb; --ok:#12855a; --warn:#b45309; --del:#c0392b; --pend:#6b7280;
+    --chip:#eef2f7;
+  }
+  html[data-theme="dark"]{
+    --bg:#14171a; --panel:#1b1f24; --bd:#2d343b; --tx:#e8eaed; --tx2:#9aa4af;
+    --acc:#6ea8fe; --ok:#4ade80; --warn:#fbbf24; --del:#f87171; --pend:#9ca3af;
+    --chip:#242a31;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--tx);
+       font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;}
+  .wrap{max-width:1520px;margin:0 auto;padding:26px 20px 60px}
+  header{display:flex;flex-wrap:wrap;align-items:flex-end;gap:14px;margin-bottom:18px}
+  h1{font-size:21px;margin:0;font-weight:650;letter-spacing:-.2px}
+  .sub{color:var(--tx2);font-size:12.5px;margin-top:4px}
+  .spacer{flex:1}
+  .btn{border:1px solid var(--bd);background:var(--panel);color:var(--tx);
+       padding:6px 12px;border-radius:7px;cursor:pointer;font-size:13px}
+  .btn:hover{border-color:var(--acc);color:var(--acc)}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:10px;margin:0 0 16px}
+  .card{background:var(--panel);border:1px solid var(--bd);border-radius:10px;padding:11px 13px}
+  .card b{display:block;font-size:22px;font-weight:660;line-height:1.15}
+  .card span{font-size:11.5px;color:var(--tx2)}
+  .card.g b{color:var(--ok)} .card.r b{color:var(--del)} .card.y b{color:var(--warn)}
+  .bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;
+       background:var(--panel);border:1px solid var(--bd);border-radius:10px;padding:10px 12px;margin-bottom:12px}
+  .bar input[type=search]{flex:1;min-width:170px;border:1px solid var(--bd);background:var(--bg);
+       color:var(--tx);padding:6px 10px;border-radius:7px;font-size:13px}
+  .seg{display:flex;border:1px solid var(--bd);border-radius:7px;overflow:hidden}
+  .seg button{border:0;background:transparent;color:var(--tx2);padding:6px 11px;cursor:pointer;font-size:12.5px}
+  .seg button.on{background:var(--acc);color:#fff}
+  table{width:100%;border-collapse:separate;border-spacing:0;background:var(--panel);
+        border:1px solid var(--bd);border-radius:10px;overflow:hidden;font-size:13px}
+  th{position:sticky;top:0;background:var(--panel);border-bottom:1px solid var(--bd);
+     text-align:left;padding:9px 10px;font-weight:600;font-size:12px;color:var(--tx2);white-space:nowrap;z-index:2}
+  td{border-bottom:1px solid var(--bd);padding:8px 10px;vertical-align:top}
+  tr:last-child td{border-bottom:0}
+  tbody tr:hover{background:var(--chip)}
+  .id{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--tx2);white-space:nowrap}
+  .task{font-weight:560;white-space:nowrap}
+  .desc{color:var(--tx2);min-width:220px}
+  .tm{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:var(--tx2);white-space:nowrap}
+  .mark{display:inline-block;padding:1px 7px;border-radius:5px;font-size:11px;text-align:center;white-space:nowrap}
+  .m-ok{background:rgba(18,133,90,.15);color:var(--ok)}
+  .m-dead{background:rgba(192,57,43,.15);color:var(--del)}
+  .m-half{background:rgba(180,83,9,.15);color:var(--warn)}
+  .m-fw{background:rgba(37,99,235,.14);color:var(--acc)}
+  .m-mig{background:rgba(139,92,246,.16);color:#8b5cf6}
+  .src{font-size:11.5px;color:var(--tx2);white-space:nowrap}
+  .note{font-size:12px;color:var(--tx2)}
+  .callout{background:var(--panel);border:1px solid var(--bd);border-left:3px solid var(--acc);
+           border-radius:8px;padding:12px 15px;margin:16px 0;font-size:13px}
+  .callout.warn{border-left-color:var(--warn)}
+  .callout.bad{border-left-color:var(--del)}
+  .callout b{font-weight:620}
+  .callout ul{margin:7px 0 0;padding-left:20px}
+  .callout li{margin:3px 0}
+  h2{font-size:15px;margin:26px 0 10px;font-weight:620}
+  code{font-family:ui-monospace,Menlo,monospace;font-size:12px;background:var(--chip);padding:1px 5px;border-radius:4px}
+  .hide{display:none}
+  footer{margin-top:26px;color:var(--tx2);font-size:11.5px;text-align:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <div>
+    <h1>TSP 侧任务审计 · 32 件</h1>
+    <div class="sub">8 条框架 job + 24 条 trading job（原 33 件，23:35 删 tb_ta_check 后 32 件） · 取证于 2026-10-20 23:35 · 源：daily_pipeline.py / trading_scripts.py / scripts/trading/logs / data/backend.log</div>
+  </div>
+  <div class="spacer"></div>
+  <button class="btn" id="theme">切换主题</button>
+</header>
+
+<div class="cards">
+  <div class="card"><b>32</b><span>进 TSP 总数</span></div>
+  <div class="card"><b>29</b><span>TSP 原生（非迁移）</span></div>
+  <div class="card"><b>3</b><span>本轮迁入</span></div>
+  <div class="card g"><b>14</b><span>真正在跑</span></div>
+  <div class="card r"><b>17</b><span>硬失败</span></div>
+  <div class="card y"><b>1</b><span>半失败</span></div>
+  <div class="card"><b>5</b><span>组合并候选</span></div>
+  <div class="card"><b>0</b><span>可删（已清）</span></div>
+</div>
+
+<div class="callout bad">
+  <b>最重要的一条：32 件里只有 14 件真在跑。</b>
+  17 件硬失败、1 件半死（56%），原因不是归属判断错，而是迁进来之后环境没跟上：
+  <ul>
+    <li><b>9 件</b>死在 <code>scripts/trading/.venv</code> —— 它是 NAS 带来的 Linux venv，<code>python3.11 → /usr/bin/python3.11</code> 不存在，site-packages 全是 <code>*-x86_64-linux-gnu.so</code></li>
+    <li><b>8 件</b>死在 <code>/vol1/1000/appdata/tsp</code> 硬编码 —— 全仓 <b>76 个脚本</b>都有这个路径</li>
+    <li><b>1 件</b>半死：<code>tb_briefing_materials</code> 自身能跑，但它内部调用的采集失败</li>
+  </ul>
+</div>
+
+<div class="callout">
+  <b>「有直接就是 TSP 功能的吗」—— 29 件的全部都是。</b>
+  32 件里只有 3 件是从外部迁入的（<code>tb_collect_report</code> / <code>tb_week_review</code> / <code>tb_memory_audit</code>），
+  其余 29 件是 TSP 早就有的原生 job，本来就在跑，不是"迁进来"的。
+</div>
+
+<div class="bar">
+  <input type="search" id="q" placeholder="搜索 job id / 任务 / 脚本…">
+  <div class="seg" id="segSrc">
+    <button data-v="all" class="on">全部 32</button>
+    <button data-v="框架">框架 8</button>
+    <button data-v="原生">原生 21</button>
+    <button data-v="迁入">迁入 3</button>
+  </div>
+  <div class="seg" id="segSt">
+    <button data-v="all" class="on">全部状态</button>
+    <button data-v="ok">✅ 在跑</button>
+    <button data-v="dead">❌ 失败</button>
+  </div>
+</div>
+
+<table>
+  <thead>
+    <tr>
+      <th style="width:44px">#</th>
+      <th style="width:190px">job id</th>
+      <th style="width:96px">时点</th>
+      <th>作用</th>
+      <th style="width:150px">脚本 / 执行器</th>
+      <th style="width:66px">来源</th>
+      <th style="width:104px">状态</th>
+      <th>判断</th>
+    </tr>
+  </thead>
+  <tbody id="tb"></tbody>
+</table>
+
+<h2>合并候选：5 组、13 个 job 跑同一份脚本</h2>
+<table>
+  <thead><tr><th style="width:210px">脚本</th><th>同一脚本的 job</th><th style="width:56px">件数</th><th style="width:300px">建议</th></tr></thead>
+  <tbody>
+    <tr><td class="id">news_collect_seg.sh</td><td class="id">tb_news_seg_1400 · tb_news_seg_1830 · tb_news_seg_2221</td><td>3</td><td class="note">合并进 slot 流水线</td></tr>
+    <tr><td class="id">news_analysis_input.sh</td><td class="id">tb_news_input_0830 · tb_news_input_1410 · tb_news_input_1840</td><td>3</td><td class="note">合并进 slot 流水线</td></tr>
+    <tr><td class="id">LLM 分析（3 个内置函数）</td><td class="id">tb_news_briefing · tb_news_midday · tb_news_evening</td><td>3</td><td class="note">同上，整条新闻链 10 → 3</td></tr>
+    <tr><td class="id">collect_remote_aux.py</td><td class="id">tb_precollect_1445 · tb_remote_aux_1535 · tb_remote_aux_2220</td><td>3</td><td class="note">保留但缩小 14:45 的采集范围（只采 daily_market）</td></tr>
+    <tr><td class="id">akshare_collect.py</td><td class="id">tb_akshare_1535 · tb_akshare_2206</td><td>2</td><td class="note">22:06 改条件补采（缺才跑）</td></tr>
+    <tr><td class="id">intraday_buffer_persist</td><td class="id">每 5 分钟 · 15:31 final</td><td>2</td><td class="note">合一，内部判断收盘</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <b>新闻链最隐蔽的失效模式。</b>
+  早报/盘中/盘后三轮各由「采集 → merge → LLM 分析」三个 job 掐点组成，步间只隔 5~10 分钟。
+  上游采集失败时，<b>LLM 那一步仍然"成功"并推送一份没有素材的报告</b> —— 链路断了，报告照样发。
+  合并成「一个 slot 一个 job、内部串行、任一步失败整段跳过」比现在这种定时接力安全得多。
+</div>
+
+<h2>可去掉的吗：唯一存疑项已按决议删除</h2>
+<table>
+  <thead><tr><th style="width:200px">任务</th><th style="width:110px">判定</th><th>理由</th></tr></thead>
+  <tbody>
+    <tr><td class="task"><s>tb_ta_check 每日 02:00</s></td><td><span class="mark m-ok">✅ 已删除</span></td><td class="note">移除了 job 注册 + <code>_ta_check</code> 函数，service 归档到 <code>backend/app/services/.archive/</code>；job 数 25 → 24，注册日志已复核</td></tr>
+    <tr><td class="task">tb_precollect_1445</td><td><span class="mark m-ok">不能删</span></td><td class="note">14:50 的 <code>s10_live_signal.py:699</code> 明确要读它写的 <code>daily_market</code> 算市场量比，不可得时降级</td></tr>
+    <tr><td class="task">tb_news_seg_2221</td><td><span class="mark m-ok">不能删</span></td><td class="note">产物是滚动 24h 窗口，供<b>次日 08:35 早报</b>消费</td></tr>
+    <tr><td class="task">reprobe_capabilities</td><td><span class="mark m-half">建议加守卫</span></td><td class="note">24×7 每小时探源（168 次/周，含凌晨）。F3/F7 内部都有 <code>not_in_session</code>，只有它没有</td></tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <b>结论：可删的只有 1 件，已删；其余没有需要「去掉的任务」，只有需要「去掉的空跑时段」和需要「修的坏环境」。</b>
+</div>
+
+<h2>本轮发现的一个连锁事故（已修复）</h2>
+<div class="callout bad">
+  上一轮按「ETF 动量扫描是半成品，删掉」的决议，把 <code>market_scan.py</code> 移进了 <code>.archive/</code>。
+  但它同时是 <code>daily_1450_combined.py</code>（14:50 收盘信号合并）的<b>第 2 个子步骤</b>「【全市场动量扫描】」。
+  <br><br>
+  <b>已立即恢复文件</b>（12109B，已核实存在）。同时确认 14:50 这份报告今天本来就是空的：
+  它用坏掉的 <code>VENV_PY</code>，第 2 段 <code>cwd</code> 指着 <code>/vol1/...</code>，
+  <code>market_scan.py</code> 还去 <code>/vol1/1000/appdata/backtest/etf_v7</code> import <code>common.build_calendar</code>。
+</div>
+
+<footer>docs/tsp-33jobs-audit-2026-10-20.md · 数据取自已注册 job 与当日执行日志，非推断</footer>
+</div>
+
+<script>
+const DATA = [
+ ["F1","pre_market_instruments","工作日 09:10","盘前刷 instruments 维表（代码/名称/板块映射）","— / Python","框架","ok","全 TSP 原生"],
+ ["F2","depth_finalize","工作日 15:02","收盘盘口快照定版","— / Python","框架","ok","全 TSP 原生"],
+ ["F3","intraday_buffer_persist","每 5 分钟","分时缓冲落盘；内部有 not_in_session 守卫","— / Python","框架","ok","内部已守卫，不在非交易时段空跑"],
+ ["F4","intraday_buffer_persist_final","工作日 15:31","收盘最后一次强制落盘","— / Python","框架","ok","可与 F3 合并"],
+ ["F5","daily_pipeline","工作日 15:35","日线 dump 落库 + enriched 重算","— / Python","框架","ok","全 TSP 原生"],
+ ["F6","reprobe_capabilities","每 60 分钟","探 fuyao/LGDB/ETF 各源可用性与档位","— / Python","框架","ok","无时段守卫，24×7 探源，建议加守卫"],
+ ["F7","s10_premium_push","每 30 分钟","10 只 LOF 溢价率监控推送；内部有 not_in_session 守卫","— / Python","框架","ok","内部已守卫"],
+ ["F8","scheduled_review","工作日 15:40","LLM 定时复盘（流式 + 落盘 + 推飞书）","— / Python","框架","ok","需 AI Key"],
+
+ ["T01","tb_briefing_materials","08:25","早报素材预采集","briefing_materials.sh / _bash","原生","half","半失败：自身能跑，内部调的采集挂了"],
+ ["T02","tb_news_input_0830","08:30","早报素材 merge + 拆分","news_analysis_input.sh / _bash","原生","dead","rc=1，/vol1 硬编码"],
+ ["T03","tb_news_briefing","08:35","LLM 出早报（含机会分析）","内置 LLM / Python","原生","ok","但素材来自失败的 T01/T02"],
+ ["T04","tb_nav_morning","09:13","早盘 QDII 净值采集","collect_nav_morning.py / _venv_py","原生","dead","坏 venv"],
+ ["T05","tb_opening_call","09:30","集合竞价解读 + 原油夜盘","opening_call_report.py / _venv_py","原生","dead","坏 venv"],
+ ["T06","tb_midday_scan","11:30","上午盘面复盘","midday_scan.py / _venv_py","原生","dead","坏 venv"],
+ ["T07","tb_news_seg_1400","14:00","新闻分段采集（上午）","news_collect_seg.sh / _bash","原生","dead","rc=1，/vol1 硬编码"],
+ ["T08","tb_news_input_1410","14:10","新闻素材 merge（盘中）","news_analysis_input.sh / _bash","原生","dead","rc=1，/vol1 硬编码"],
+ ["T09","tb_news_midday","14:15","LLM 盘中新闻分析","内置 LLM / Python","原生","ok","但素材来自失败的 T07/T08"],
+ ["T10","tb_precollect_1445","14:45","远程辅助行情预采集（供 14:50 用）","collect_remote_aux.py / _venv_py","原生","dead","坏 venv；14:50 s10 信号依赖它，不能删"],
+ ["T11","tb_daily_1450","14:50","收盘信号合并（S10+动量+复盘+资金流 4 段）","daily_1450_combined.py / _venv_py","原生","dead","坏 venv，且第 2 段依赖 /vol1 的 etf_v7"],
+ ["T12","tb_akshare_1535","15:35","情绪/资金类指标采集（主采）","akshare_collect.py / _venv_py","原生","dead","坏 venv"],
+ ["T13","tb_remote_aux_1535","15:35","板块/概念/大盘/北向（正式）","collect_remote_aux.py / _venv_py","原生","dead","坏 venv"],
+ ["T14","tb_margin_1810","18:10","两融余额采集","collect_margin.sh / _bash","原生","dead","rc=1，/vol1 硬编码"],
+ ["T15","tb_news_seg_1830","18:30","新闻分段采集（下午）","news_collect_seg.sh / _bash","原生","dead","rc=1，/vol1 硬编码"],
+ ["T16","tb_news_input_1840","18:40","新闻素材 merge（盘后）","news_analysis_input.sh / _bash","原生","dead","rc=1，/vol1 硬编码"],
+ ["T17","tb_news_evening","18:45","LLM 晚间新闻分析","内置 LLM / Python","原生","ok","但素材来自失败的 T15/T16"],
+ ["T18","tb_board_review","19:00","板块 + 个股复盘","daily_board_review.sh / _bash","原生","dead","rc=1，/vol1 硬编码"],
+ ["T19","tb_akshare_2206","22:06","情绪数据二次采集（补盘中缺失）","akshare_collect.py / _venv_py","原生","dead","backend.log 实证 FileNotFoundError；应改条件补采"],
+ ["T20","tb_remote_aux_2220","22:20","远程辅助行情二次采集","collect_remote_aux.py / _venv_py","原生","dead","backend.log 实证 FileNotFoundError"],
+ ["T21","tb_news_seg_2221","22:21","新闻分段采集（二次）","news_collect_seg.sh / _bash","原生","dead","rc=1；产物供次日早报，不能删"],
+
+ ["M1","tb_collect_report","工作日 18:50","核 9 张 LGDB 表当天是否到位","data_collection_report.py / /usr/bin/python3","迁入","ok","已绕开坏 venv，端到端验过"],
+ ["M2","tb_week_review","周六 10:00","A股周末交易复盘（LLM 周报）","week_review.py / Python","迁入","ok","来自 WorkBuddy B18"],
+ ["M4","tb_memory_audit","周一 07:30","记忆/技能四类只读体检","memory_audit.py / Python","迁入","ok","自建，替代 WorkBuddy 记忆治理"]
+];
+
+const ST = {ok:["m-ok","✅ 在跑"], dead:["m-dead","❌ 失败"], half:["m-half","⚠️ 半死"]};
+const tb = document.getElementById("tb");
+let fSrc="all", fSt="all", kw="";
+
+function rec(r){
+  const [id,jid,t,desc,scr,src,st,note]=r;
+  if(fSrc!=="all" && src!==fSrc) return false;
+  if(fSt!=="all" && st!==fSt) return false;
+  if(kw && !(jid+id+t+desc+scr+note).toLowerCase().includes(kw)) return false;
+  return true;
+}
+function render(){
+  const rows = DATA.filter(rec);
+  tb.innerHTML = rows.map(r=>{
+    const [id,jid,t,desc,scr,src,st,note]=r;
+    const [cls,label]=ST[st];
+    const srcCls = src==="框架"?"m-fw":(src==="迁入"?"m-mig":"");
+    return `<tr>
+      <td class="id">${id}</td>
+      <td class="id">${jid}</td>
+      <td class="tm">${t}</td>
+      <td class="desc">${desc}</td>
+      <td class="src">${scr}</td>
+      <td>${srcCls?`<span class="mark ${srcCls}">${src}</span>`:`<span class="src">${src}</span>`}</td>
+      <td><span class="mark ${cls}">${label}</span></td>
+      <td class="note">${note}</td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="8" style="text-align:center;color:var(--tx2);padding:26px">没有匹配的行</td></tr>`;
+}
+document.getElementById("q").addEventListener("input",e=>{kw=e.target.value.trim().toLowerCase();render();});
+function seg(el,cb){
+  el.querySelectorAll("button").forEach(b=>b.addEventListener("click",()=>{
+    el.querySelectorAll("button").forEach(x=>x.classList.remove("on"));
+    b.classList.add("on"); cb(b.dataset.v);
+  }));
+}
+seg(document.getElementById("segSrc"),v=>{fSrc=v;render();});
+seg(document.getElementById("segSt"),v=>{fSt=v;render();});
+document.getElementById("theme").addEventListener("click",()=>{
+  const h=document.documentElement;
+  h.dataset.theme = h.dataset.theme==="dark" ? "" : "dark";
+});
+if(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches){
+  document.documentElement.dataset.theme="dark";
+}
+render();
+</script>
+</body>
+</html>

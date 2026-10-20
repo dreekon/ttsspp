@@ -1,7 +1,23 @@
 #!/usr/bin/env python3
 """一次性补采 2026-08-10（周一）日K线缺口 → 远程 StockDB。复用 daily_kline_incremental 函数。"""
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
 import sys, time, random
-sys.path.insert(0, "/vol1/1000/appdata/tsp/scripts/trading/scripts")
+sys.path.insert(0, TSP_HOME + "/scripts/trading/scripts")
 import daily_kline_incremental as dk
 from db import get_conn
 import baostock as bs

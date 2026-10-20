@@ -1,4 +1,4 @@
-#!/vol1/1000/appdata/tsp/scripts/trading-agents/.venv/bin/python3
+#!/usr/bin/env python3
 """分析28只ETF两两相关性，找出高相关对"""
 import sqlite3, os, statistics
 from db import DB_PATH

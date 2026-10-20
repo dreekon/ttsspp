@@ -12,6 +12,7 @@
   14:50 daily_1450_combined (收盘信号合并版)
   15:35 akshare_collect (情绪/龙虎榜 → LGDB)
   18:10 collect_margin (两融)
+  18:50 data_collection_report (数据采集日报, 2026-10-20 由 Hermes 迁入)
   18:40 news_analysis_input
   19:00 daily_board_review (板块+交易合并复盘)
   22:06 akshare_collect (晚盘补采)
@@ -96,12 +97,6 @@ def _week_review():
     run_week_review()
 
 
-def _ta_check():
-    """TradingAgents 上游更新检查 (原 WorkBuddy/Hermes 每日 02:00)。"""
-    from app.services.tradingagents_check import run_tradingagents_check
-    run_tradingagents_check()
-
-
 def _memory_audit():
     """Agent 记忆/技能体检 (每周一 07:30)。
 
@@ -147,6 +142,53 @@ def _memory_audit():
         logger.warning("memory_audit failed: %s", e)
 
 
+COLLECT_REPORT_PY = "/usr/bin/python3"
+
+
+def _collect_report():
+    """数据采集日报 (原 Hermes 工作日 18:50，2026-10-20 迁入)。
+
+    核 9 张 LGDB 表当天是否到位（板块/概念/5分钟K/情绪/日K/两融/龙虎榜/净值/大盘），
+    输出推 wb_tasks 看板，全文落 logs/collect_report_<date>.log。
+
+    注意：不用 _venv_py —— scripts/trading/.venv 是 NAS 带过来的 Linux venv，
+    macOS 上不可执行（见 COLLECT_REPORT_PY 注释）。
+    """
+    script = BASE + "/scripts/data_collection_report.py"
+    if not os.path.isfile(script):
+        logger.warning("collect_report 跳过: 脚本不存在 %s", script)
+        return
+    if not os.path.isfile(COLLECT_REPORT_PY):
+        logger.warning("collect_report 跳过: 解释器不存在 %s", COLLECT_REPORT_PY)
+        return
+    os.makedirs(LOGS, exist_ok=True)
+    day = datetime.now().strftime("%Y-%m-%d")
+    log_file = os.path.join(LOGS, "collect_report_" + day + ".log")
+    env = dict(os.environ)
+    env.setdefault("HOME", BASE)
+    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:" + env.get("PATH", "")
+    try:
+        proc = subprocess.run(
+            [COLLECT_REPORT_PY, script], cwd=BASE,
+            capture_output=True, text=True, timeout=600, env=env,
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+        with open(log_file, "w", encoding="utf-8") as f:
+            f.write(out)
+        if proc.returncode != 0:
+            logger.warning("collect_report exit=%d:\n%s", proc.returncode,
+                           "\n".join(out.strip().splitlines()[-15:]))
+        else:
+            logger.info("collect_report ok")
+        try:
+            from app.services.news_analysis import _push_wb
+            _push_wb("数据采集日报 " + day, "```\n" + out.strip()[-3500:] + "\n```")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("collect_report 推送失败: %s", e)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("collect_report failed: %s", e)
+
+
 def register_trading_jobs(scheduler) -> None:
     """注册全部交易脚本时点 job (工作日)。cron 触发对齐原 automation。"""
     from apscheduler.triggers.cron import CronTrigger
@@ -169,6 +211,7 @@ def register_trading_jobs(scheduler) -> None:
         ("tb_akshare_1535", "mon-fri", 15, 35, _venv_py("akshare_collect.py")),
         ("tb_remote_aux_1535", "mon-fri", 15, 35, _venv_py("collect_remote_aux.py")),
         ("tb_margin_1810", "mon-fri", 18, 10, _bash("scripts/collect_margin.sh")),
+        ("tb_collect_report", "mon-fri", 18, 50, _collect_report),
         ("tb_news_input_1840", "mon-fri", 18, 40, _bash("hermes_scripts/news_analysis_input.sh")),
         # 晚间 LLM 新闻分析 (原 hermes np-evening-1845)
         ("tb_news_evening", "mon-fri", 18, 45, _news_analyze("evening")),
@@ -178,8 +221,6 @@ def register_trading_jobs(scheduler) -> None:
         ("tb_news_seg_2221", "mon-fri", 22, 21, _bash("hermes_scripts/news_collect_seg.sh")),
         # 周末复盘 LLM (原 WorkBuddy「A股周末交易复盘」SAT 10:00)
         ("tb_week_review", "sat", 10, 0, _week_review),
-        # TradingAgents 上游更新检查 (原 WorkBuddy/Hermes 每日 02:00)
-        ("tb_ta_check", "mon-sun", 2, 0, _ta_check),
         # Agent 记忆/技能体检 (每周一 07:30，只读)
         ("tb_memory_audit", "mon", 7, 30, _memory_audit),
     ]

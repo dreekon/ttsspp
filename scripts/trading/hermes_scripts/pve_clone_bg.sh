@@ -1,11 +1,25 @@
 #!/bin/bash
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+if [ -z "${TSP_HOME:-}" ]; then
+  _tsp_src="$0"
+  [ -n "${BASH_SOURCE:-}" ] && _tsp_src="$BASH_SOURCE"
+  _tsp_d="$(cd "$(dirname "$_tsp_src")" 2>/dev/null && pwd || echo "$PWD")"
+  while [ "$_tsp_d" != "/" ] && [ -n "$_tsp_d" ]; do
+    [ -d "$_tsp_d/backend" ] && [ -d "$_tsp_d/scripts" ] && break
+    _tsp_d="$(dirname "$_tsp_d")"
+  done
+  TSP_HOME="${_tsp_d:-$HOME/projects/tsp}"
+  unset _tsp_src _tsp_d
+fi
+export TSP_HOME
 # pve_clone_bg.sh — PVE VMID 克隆改名后台编排脚本(独立运行,不依赖 Hermes)
 # 流程: 等10010克隆完 → clone 10012(lubuntu) → clone 10011(sa6400)
 #        → 恢复各新VM的MAC+smbios1 → 启动 10015/10010 → 验证
 # 日志: ~/.hermes/scripts/pve_clone.log
 # 注意: 不删除旧 VM(100/101/102/103), 等用户确认后手动删
 
-LOG="/vol1/1000/appdata/tsp/scripts/trading/hermes_scripts/pve_clone.log"
+LOG="${TSP_HOME}/scripts/trading/hermes_scripts/pve_clone.log"
 PVE="liva-z5"
 
 log() { echo "[$(date '+%F %T')] $*"; }

@@ -12,6 +12,22 @@ SKILL.md 自动瘦身脚本 · 每周一凌晨运行
 Token估算：字符数 ÷ 4
 """
 
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
+
 import os
 import json
 import re
@@ -581,7 +597,7 @@ def main():
 
     # ── 调用 feishu_card_sender 发报告 ──
     try:
-        sys.path.insert(0, "/vol1/1000/appdata/tsp/scripts/trading/scripts")
+        sys.path.insert(0, TSP_HOME + "/scripts/trading/scripts")
         from feishu_card_sender import send_card
         
         report_md = f"# 📋 SKILL.md 瘦身报告 · {TODAY}\\n\\n"

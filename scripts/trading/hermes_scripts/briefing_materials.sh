@@ -1,22 +1,36 @@
 #!/bin/bash
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+if [ -z "${TSP_HOME:-}" ]; then
+  _tsp_src="$0"
+  [ -n "${BASH_SOURCE:-}" ] && _tsp_src="$BASH_SOURCE"
+  _tsp_d="$(cd "$(dirname "$_tsp_src")" 2>/dev/null && pwd || echo "$PWD")"
+  while [ "$_tsp_d" != "/" ] && [ -n "$_tsp_d" ]; do
+    [ -d "$_tsp_d/backend" ] && [ -d "$_tsp_d/scripts" ] && break
+    _tsp_d="$(dirname "$_tsp_d")"
+  done
+  TSP_HOME="${_tsp_d:-$HOME/projects/tsp}"
+  unset _tsp_src _tsp_d
+fi
+export TSP_HOME
 # 08:25 早报素材预采集（供 08:30 agent 早报 cron 只读文件，agent 不再自己跑脚本）
-# 产出：/vol1/1000/appdata/tsp/scripts/trading/news/raw/briefing_materials.md
+# 产出：${TSP_HOME}/scripts/trading/news/raw/briefing_materials.md
 #   区块1 = daily_board_review_v6.py 复盘（LGDB 7899 读层）
 #   区块2 = 增量新闻（fetch_incremental_news.py 拉取+解析，原早报agent第2步前移）
 #   区块3 = 昨日新闻分析 md 头部（已分析内容去重用）
 set -u
 
-LOG_DIR="/vol1/1000/appdata/tsp/scripts/trading/logs"
+LOG_DIR="${TSP_HOME}/scripts/trading/logs"
 DATE=$(date +%Y-%m-%d)
-OUT="/vol1/1000/appdata/tsp/scripts/trading/news/raw/briefing_materials.md"
+OUT="${TSP_HOME}/scripts/trading/news/raw/briefing_materials.md"
 mkdir -p "$LOG_DIR" "$(dirname "$OUT")"
 
-PY=/vol1/1000/appdata/tsp/scripts/trading/.venv/bin/python3
-V6=/vol1/1000/appdata/tsp/scripts/trading/scripts/daily_board_review_v6.py
-SCRIPTS=/vol1/1000/appdata/tsp/scripts/trading/scripts
+PY=${TSP_HOME}/scripts/trading/.venv/bin/python3
+V6=${TSP_HOME}/scripts/trading/scripts/daily_board_review_v6.py
+SCRIPTS=${TSP_HOME}/scripts/trading/scripts
 
 # ── 步骤0：滚动24h分段采集（D1，产出 seg/YYYY-MM-DD_HHMM.json，供全链统一去重）──
-( "/vol1/1000/appdata/tsp/scripts/trading/hermes_scripts/news_collect_seg.sh" ) >> "${LOG_DIR}/briefing_materials_${DATE}.log" 2>&1
+( "${TSP_HOME}/scripts/trading/hermes_scripts/news_collect_seg.sh" ) >> "${LOG_DIR}/briefing_materials_${DATE}.log" 2>&1
 echo "$(date '+%F %T') seg-collect rc=$?" >> "${LOG_DIR}/briefing_materials_${DATE}.log"
 
 # ── 步骤A：拉增量新闻 + 解析成纯文本（原早报 agent 第2步，前移到模型外）──
@@ -60,7 +74,7 @@ echo "$NEWS_BLOCK"
 echo
 echo "## 区块3：最近新闻分析 md（路径与头部）"
 echo
-LATEST=$(ls -t "/vol1/1000/appdata/tsp/scripts/trading/news/"[0-9][0-9][0-9][0-9]-*.md 2>/dev/null | head -1)
+LATEST=$(ls -t "${TSP_HOME}/scripts/trading/news/"[0-9][0-9][0-9][0-9]-*.md 2>/dev/null | head -1)
 if [ -n "$LATEST" ]; then
   echo "最近文件: $LATEST"
   echo '```'

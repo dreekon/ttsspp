@@ -1,4 +1,4 @@
-#!/vol1/1000/appdata/tsp/scripts/trading-agents/.venv/bin/python3
+#!/usr/bin/env python3
 """查ETF名字，按行业分类"""
 import sqlite3, os, requests, re
 from db import DB_PATH

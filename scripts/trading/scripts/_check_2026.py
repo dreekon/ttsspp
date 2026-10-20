@@ -1,4 +1,4 @@
-#!/vol1/1000/appdata/tsp/scripts/trading-agents/.venv/bin/python3
+#!/usr/bin/env python3
 """分析2026年28只ETF走势 + M3信号"""
 import sqlite3, os
 from db import DB_PATH

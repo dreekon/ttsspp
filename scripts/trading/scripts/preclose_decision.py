@@ -10,13 +10,29 @@
   - 同花顺板块实时排行
   - LGDB: 日k / 每日板块 / ETF指数映射 / 资金流水
 """
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
 import sys, os, math, json, requests, re, logging
 from datetime import datetime, timedelta, date
 
 log = logging.getLogger(__name__)
 
 # 新浪5分钟量价分析
-sys.path.insert(0, "/vol1/1000/appdata/tsp/scripts/trading/scripts")
+sys.path.insert(0, TSP_HOME + "/scripts/trading/scripts")
 import importlib
 sina_5min = importlib.import_module("sina_5min_analysis")
 fetch_5min = sina_5min.fetch_5min

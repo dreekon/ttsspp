@@ -18,6 +18,22 @@
   scripts/.venv/bin/python scripts/backfill_lgdb.py --table daily_sentiment
 """
 
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
+
 import argparse
 import json
 import logging
@@ -37,7 +53,7 @@ from lgdb_schema import CUSTOM_TABLES, LgdbTable
 from stockdb_client import stockdb_sql
 
 
-LOG_DIR = os.path.expanduser("/vol1/1000/appdata/tsp/scripts/trading/logs")
+LOG_DIR = os.path.expanduser(TSP_HOME + "/scripts/trading/logs")
 STOCKDB_SOURCE = "http://10.10.10.10:8000/api/sql"
 USER_LEDGER = "user_account_ledger"
 NO_DATE_KEY = {"同花顺自选"}

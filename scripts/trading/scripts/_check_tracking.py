@@ -1,4 +1,4 @@
-#!/vol1/1000/appdata/tsp/scripts/trading-agents/.venv/bin/python3
+#!/usr/bin/env python3
 """对比ETF vs 对应行业指数的走势差异"""
 import sqlite3, os, statistics
 from db import DB_PATH

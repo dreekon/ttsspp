@@ -2,6 +2,22 @@
 # -*- coding: utf-8 -*-
 """采集同花顺行业资金流并写入 LGDB。"""
 
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
+
 import argparse
 import contextlib
 import io
@@ -25,7 +41,7 @@ from lgdb_writer import latest_first_key, spec_for, write_rows
 BASE_URL = "http://data.10jqka.com.cn/funds/hyzjl/"
 PAGE_URL = BASE_URL + "field/zdf/order/desc/page/{page}/ajax.html/free/1"
 LGDB_TABLE = "同花顺行业资金流"
-LOG_DIR = os.path.expanduser("/vol1/1000/appdata/tsp/scripts/trading/logs")
+LOG_DIR = os.path.expanduser(TSP_HOME + "/scripts/trading/logs")
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
     "Referer": BASE_URL,

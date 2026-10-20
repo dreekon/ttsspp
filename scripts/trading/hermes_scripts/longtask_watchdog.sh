@@ -1,8 +1,22 @@
 #!/bin/bash
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+if [ -z "${TSP_HOME:-}" ]; then
+  _tsp_src="$0"
+  [ -n "${BASH_SOURCE:-}" ] && _tsp_src="$BASH_SOURCE"
+  _tsp_d="$(cd "$(dirname "$_tsp_src")" 2>/dev/null && pwd || echo "$PWD")"
+  while [ "$_tsp_d" != "/" ] && [ -n "$_tsp_d" ]; do
+    [ -d "$_tsp_d/backend" ] && [ -d "$_tsp_d/scripts" ] && break
+    _tsp_d="$(dirname "$_tsp_d")"
+  done
+  TSP_HOME="${_tsp_d:-$HOME/projects/tsp}"
+  unset _tsp_src _tsp_d
+fi
+export TSP_HOME
 # 长任务进度监视器——检测活跃的codex/WorkBuddy/pytest等后台任务，有变化才输出（无输出=cron静默）
 # 机制：当前状态hash存 ~/.hermes/cache/longtask_state.hash，与上次不同才打印详情
 
-STATE_FILE="/vol1/1000/appdata/tsp/scripts/trading/.hermes/cache/longtask_state.hash"
+STATE_FILE="${TSP_HOME}/scripts/trading/.hermes/cache/longtask_state.hash"
 mkdir -p "$(dirname "$STATE_FILE")"
 
 report=""
@@ -36,7 +50,7 @@ if [ -n "$PYTEST_PIDS" ]; then
 fi
 
 # 4. 关键git仓库有未提交变更(工作区脏=任务可能进行中)
-for repo in /Users/admin/projects/tick-stock-panel /vol1/1000/appdata/tsp/scripts/trading; do
+for repo in /Users/admin/projects/tick-stock-panel ${TSP_HOME}/scripts/trading; do
     if [ -d "$repo/.git" ]; then
         DIRTY=$(git -C "$repo" status --porcelain 2>/dev/null | grep -vE '^\?\?|news/raw/|\.bak$' | grep -E '\.(py|sh|ts|tsx|js|md|toml|yaml)' | wc -l | tr -d ' ')
         if [ "$DIRTY" -gt 0 ]; then

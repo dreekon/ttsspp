@@ -10,9 +10,25 @@
     python3 fetch_incremental_news.py            # 默认窗口=昨日16:00→现在，输出增量 JSON
     python3 fetch_incremental_news.py --hours 8  # 自定义窗口=8小时前→现在
 
-输出：/vol1/1000/appdata/tsp/scripts/trading/news/raw/incremental_latest.json（LLM 分析的增量数据）
+输出：${TSP_HOME}/scripts/trading/news/raw/incremental_latest.json（LLM 分析的增量数据）
       stdout 打印摘要（条数/分类/样例标题）
 """
+
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
 import json, sys, time, urllib.request, urllib.parse, re, os, glob
 from datetime import datetime, timezone, timedelta
 
@@ -223,7 +239,7 @@ def main():
     douyin = get_douyin_reports(int(after_ts * 1000))
     out["douyin_doubao"] = douyin
 
-    out_path = "/vol1/1000/appdata/tsp/scripts/trading/news/raw/incremental_latest.json"
+    out_path = TSP_HOME + "/scripts/trading/news/raw/incremental_latest.json"
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=1)
 

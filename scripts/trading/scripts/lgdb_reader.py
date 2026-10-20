@@ -161,7 +161,7 @@ def fetch_kline_rows(
     start: Optional[str] = None,
     end: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """返回排序后的完整日K dict 列表，market_scan/复盘可直接本地构造 DataFrame。"""
+    """返回排序后的完整日K dict 列表，复盘可直接本地构造 DataFrame。"""
     rows = _filter_dates(_kline_rows(code), start, end)
     rows.sort(key=lambda r: _norm_date(r.get("date")))
     return rows

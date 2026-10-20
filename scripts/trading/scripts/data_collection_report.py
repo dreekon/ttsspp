@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
-"""数据采集日报 - 每天18:50运行，汇报当天数据完整性（LGDB 版）"""
+"""数据采集日报 - 每天18:50运行，汇报当天数据完整性（LGDB 版）。
+
+2026-10-20 修订：① 诊断改直连 LGDB 主源 .15（原来 ssh 到退役镜像 .10 查 systemd，
+永远报 inactive）；② 两融/龙虎榜/净值的窗口改按交易日（原来按自然日，周一/节后必误报）；
+③ 日K/5分钟K 改为带滞后天数的三态（0 天 ✅ / 1 天 ⚠️ / ≥2 天 ❌）。
+"""
 from datetime import date, timedelta
+import os
 import subprocess
+import urllib.request
 
 import lgdb_reader as lgdb
 
@@ -61,22 +68,71 @@ def get_db_count(table, d):
     return 0
 
 
-def check_stockdb_update_service():
-    """只读远程查询 stockdb-update timer/service 激活状态；失败返回 None。"""
-    cmd = [
-        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-        "root@10.10.10.10",
-        "systemctl is-active stockdb-update.timer; systemctl is-active stockdb-update.service",
-    ]
-    valid_states = {"active", "inactive", "activating", "deactivating", "reloading", "failed"}
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
-        states = [line.strip().lower() for line in proc.stdout.splitlines() if line.strip()]
-        if len(states) < 2 or any(state not in valid_states for state in states[:2]):
-            return None
-        return states[0], states[1]
-    except Exception:
+LGDB_HOST = os.environ.get("LGDB_HOST", "10.10.10.15:7899")
+
+
+def recent_trading_days(n=3, end=None):
+    """最近 n 个交易日（跳过周末）。无节假日日历，但足以兜住周一/节后的误报。"""
+    out = []
+    d = end or date.today()
+    while len(out) < n:
+        if d.weekday() < 5:
+            out.append(d)
+        d -= timedelta(days=1)
+    return out
+
+
+def lag_in_trading_days(db_date):
+    """最新数据日期落后今天几个交易日；无法解析返回 None。"""
+    raw = str(db_date or "").strip().replace("-", "")
+    if not raw:
         return None
+    if not raw[:8].isdigit():
+        return 0  # 分钟级时间戳（HH:MM:SS）等，视为当日
+    if len(raw) != 8:
+        return None
+    try:
+        d = date(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
+    except ValueError:
+        return None
+    t = date.today()
+    if d >= t:
+        return 0
+    lag, cur = 0, t
+    while cur > d:
+        cur -= timedelta(days=1)
+        if cur.weekday() < 5:
+            lag += 1
+    return lag
+
+
+def _mark(lag):
+    if lag is None:
+        return "❌"
+    return "✅" if lag == 0 else ("⚠️" if lag <= 1 else "❌")
+
+
+def _lag_note(lag):
+    if lag is None:
+        return "（日期无法解析）"
+    return "" if lag == 0 else f"（落后 {lag} 个交易日）"
+
+
+def probe_lgdb(timeout=6):
+    """直接探 LGDB 主源端点是否可达。返回 (reachable, detail)。
+
+    取代原先 ssh 到 .10 查 systemctl 的做法：LGDB 主源 2026-10-14 已迁到 .15，
+    .10 只剩退役镜像，查它只会永远报 inactive。
+    """
+    url = ("http://" + LGDB_HOST + "/?cmd=keys&t="
+           "%E6%AF%8F%E6%97%A5%E4%B8%A4%E8%9E%8D&json=1")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "tsp-collect-report"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(160).decode("utf-8", "ignore").strip()
+        return True, "LGDB " + LGDB_HOST + " 可达" + ("（" + body[:40] + "…）" if body else "")
+    except Exception as e:  # noqa: BLE001
+        return False, "LGDB " + LGDB_HOST + " 不可达: " + type(e).__name__ + ": " + str(e)
 
 
 def main():
@@ -98,9 +154,10 @@ def main():
 
     # 2. 5分钟K线（采集 cron 已停，LGDB 自维护）
     k5_date = get_db_latest("minute_kline")
-    k5_ok = same_day(k5_date, today)
-    lines.append(f"⏱ 5分钟K线(LGDB): {'✅' if k5_ok else '❌'}")
-    lines.append(f"   最新日期: {k5_date or '无'}")
+    k5_lag = lag_in_trading_days(k5_date)
+    k5_ok = k5_lag is not None and k5_lag <= 1
+    lines.append(f"⏱ 5分钟K线(LGDB): {_mark(k5_lag)}")
+    lines.append(f"   最新日期: {k5_date or '无'}{_lag_note(k5_lag)}")
     lines.append("")
 
     # 3. 情绪数据 (15:35)
@@ -112,46 +169,39 @@ def main():
 
     # 4. 日K线（采集 cron 已停，LGDB 自维护）
     etf_date = get_db_latest("daily_kline")
-    etf_ok = same_day(etf_date, today)
-    lines.append(f"📉 日K线(LGDB): {'✅' if etf_ok else '❌'}")
-    lines.append(f"   最新日期: {etf_date or '无'}")
+    k_lag = lag_in_trading_days(etf_date)
+    etf_ok = k_lag is not None and k_lag <= 1
+    lines.append(f"📉 日K线(LGDB): {_mark(k_lag)}")
+    lines.append(f"   最新日期: {etf_date or '无'}{_lag_note(k_lag)}")
     if not etf_ok:
-        service_states = check_stockdb_update_service()
-        if service_states is None:
-            lines.append("   ❌ 数据未更新，请检查 stockdb-update 服务")
+        reachable, detail = probe_lgdb()
+        lines.append("   诊断: " + detail)
+        if not reachable:
+            lines.append("   [修复] LGDB 端点不通，先查 10.10.10.15:7899 上的 stockdb 进程/端口")
         else:
-            timer_state, service_state = service_states
-            lines.append(f"   诊断: stockdb-update.timer={timer_state} · service={service_state}")
-            if timer_state != "active" or service_state != "active":
-                lines.append("   [修复] 数据更新未运行，可 ssh root@10.10.10.10 执行: systemctl start stockdb-update.service")
+            lines.append("   [说明] 端点可达但表未更新 = 上游同步未跑，不是查询侧问题")
     lines.append("")
 
     # 5. 两融数据 (18:10) — 官方 T+1 发布，近三天正常
     margin_date = get_db_latest("daily_margin")
-    margin_ok = any(
-        same_day(margin_date, str((date.today() - timedelta(days=n)).isoformat()))
-        for n in range(3)
-    )
+    margin_ok = any(same_day(margin_date, d.isoformat())
+                  for d in recent_trading_days(3))
     lines.append(f"💰 两融余额: {'✅' if margin_ok else '❌'}")
     lines.append(f"   最新日期: {margin_date or '无'}")
     lines.append("")
 
     # 6. 龙虎榜 (15:35) — 当天数据发布较晚，近三天正常
     lhb_date = get_db_latest("daily_lhb")
-    lhb_ok = any(
-        same_day(lhb_date, str((date.today() - timedelta(days=n)).isoformat()))
-        for n in range(3)
-    )
+    lhb_ok = any(same_day(lhb_date, d.isoformat())
+                  for d in recent_trading_days(3))
     lines.append(f"🔥 龙虎榜: {'✅' if lhb_ok else '❌'}")
     lines.append(f"   最新日期: {lhb_date or '无'}")
     lines.append("")
 
     # 7. 基金净值 (09:10) — T+1 更新，QDII 延迟 1-2 天，近三天正常
     nav_date = get_db_latest("daily_nav")
-    nav_ok = any(
-        same_day(nav_date, str((date.today() - timedelta(days=n)).isoformat()))
-        for n in range(3)
-    )
+    nav_ok = any(same_day(nav_date, d.isoformat())
+                  for d in recent_trading_days(3))
     lines.append(f"📦 基金净值: {'✅' if nav_ok else '❌'}")
     lines.append(f"   最新日期: {nav_date or '无'}")
     lines.append("")

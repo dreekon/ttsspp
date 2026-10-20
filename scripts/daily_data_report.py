@@ -21,6 +21,22 @@
 """
 from __future__ import annotations
 
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
+
 import argparse
 import json
 import os
@@ -33,8 +49,8 @@ from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-DATA_DIR = Path(os.environ.get("TSP_DATA_DIR", "/vol1/1000/appdata/tsp/data"))
-BACKEND_DIR = Path(os.environ.get("TSP_BACKEND_DIR", "/vol1/1000/appdata/tsp/backend"))
+DATA_DIR = Path(os.environ.get("TSP_DATA_DIR", TSP_HOME + "/data"))
+BACKEND_DIR = Path(os.environ.get("TSP_BACKEND_DIR", TSP_HOME + "/backend"))
 BASE_URL = os.environ.get("TSP_BASE_URL", "http://127.0.0.1:8888")
 TASK_NAME = "每日数据更新检查"
 # 上报方简称: 看板按此区分来源 (workbuddy / tsp / hermes / dsh ...)

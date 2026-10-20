@@ -7,6 +7,22 @@
 分段文件中，不进入当前 1084 条口径的分析素材。
 """
 
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
+
 import argparse
 import difflib
 import json
@@ -23,7 +39,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from config import setup_logging  # noqa: E402
 
-ROOT_DIR = Path("/vol1/1000/appdata/tsp/scripts/trading")
+ROOT_DIR = Path(TSP_HOME + "/scripts/trading")
 SEG_DIR = ROOT_DIR / "news" / "raw" / "seg"
 OUTPUT_PATH = ROOT_DIR / "news" / "raw" / "analysis_input.json"
 LOG_DIR = ROOT_DIR / "logs"

@@ -1,10 +1,26 @@
 #!/usr/bin/env python3
 """日K线数据源切换审计脚本 — 核对 10jqka vs baostock 数据一致性"""
 
+# --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
+def _tsp_home() -> str:
+    import os as _os
+
+    _p = _os.path.dirname(_os.path.abspath(__file__))
+    while True:
+        if _os.path.isdir(_os.path.join(_p, "backend")) and _os.path.isdir(_os.path.join(_p, "scripts")):
+            return _p
+        _parent = _os.path.dirname(_p)
+        if _parent == _p:
+            return _os.environ.get("TSP_HOME") or _os.path.expanduser("~/projects/tsp")
+        _p = _parent
+
+
+TSP_HOME = _tsp_home()
+
 import os
 import sys
 
-sys.path.insert(0, os.path.expanduser("/vol1/1000/appdata/tsp/scripts/trading/scripts"))
+sys.path.insert(0, os.path.expanduser(TSP_HOME + "/scripts/trading/scripts"))
 from datetime import datetime
 
 from db import get_conn

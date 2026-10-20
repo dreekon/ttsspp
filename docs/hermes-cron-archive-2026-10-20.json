@@ -1,0 +1,1449 @@
+{
+  "archived_at": "2026-10-20T23:54:06",
+  "reason": "与 TSP 职责重复或已判死；TSP 已承接。保留 8 件（运维监控5 + RSS链2 + 雷达周报1）。",
+  "kept_ids": [
+    "61389f525628",
+    "6b2b23bccf68",
+    "7bf81272f10f",
+    "7c8efa44a453",
+    "7ca1179295a6",
+    "9010bca25379",
+    "d821e0832ae1",
+    "dc55e3cefda3"
+  ],
+  "count": 27,
+  "jobs": [
+    {
+      "id": "8ec93828762a",
+      "name": "同步 Hermes Cron 脚本到 trading/cron",
+      "prompt": "",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "sync_cron_to_trading.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 0 * * *",
+        "display": "0 0 * * *"
+      },
+      "schedule_display": "0 0 * * *",
+      "repeat": {
+        "times": null,
+        "completed": 96
+      },
+      "enabled": true,
+      "state": "scheduled",
+      "paused_at": null,
+      "paused_reason": null,
+      "created_at": "2026-07-17T11:41:09.560386+08:00",
+      "next_run_at": "2026-10-21T00:00:00+08:00",
+      "last_run_at": "2026-10-20T00:00:49.021613+08:00",
+      "last_status": "error",
+      "last_error": "Script exited with code 126\nstderr:\n/Users/admin/.hermes/scripts/sync_cron_to_trading.sh: line 3: /Users/admin/projects/trading/scripts/sync_cron_to_trading.sh: No such file or directory\n/Users/admin/.hermes/scripts/sync_cron_to_trading.sh: line 3: exec: /Users/admin/projects/trading/scripts/sync_cron_to_trading.sh: cannot execute: No such file or directory",
+      "last_delivery_error": null,
+      "deliver": "local",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 1,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-20T00:00:00+08:00",
+        "dispatched_at": "2026-10-20T00:00:48.694355+08:00",
+        "lateness_seconds": 48.7,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-20T00:00:49.021613+08:00",
+        "detail": "Script exited with code 126\nstderr:\n/Users/admin/.hermes/scripts/sync_cron_to_trading.sh: line 3: /Users/admin/projects/trading/scripts/sync_cron_to_trading.sh: No such file or directory\n/Users/admin/.hermes/scripts/sync_cron_to_trading.sh: line 3: exec: /Users/admin/projects/trading/scripts/sync_cron_to_trading.sh: cannot execute: No such file or directory"
+      }
+    },
+    {
+      "id": "9b11588eecf1",
+      "name": "合并复盘（19:00）",
+      "prompt": "",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "daily_board_review.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 19 * * 1-5",
+        "display": "0 19 * * 1-5"
+      },
+      "schedule_display": "0 19 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 64
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:56:21.733976+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-24T11:35:27.684355+08:00",
+      "next_run_at": "2026-10-19T19:00:00+08:00",
+      "last_run_at": "2026-10-16T19:00:51.346635+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 0,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-16T19:00:00+08:00",
+        "dispatched_at": "2026-10-16T19:00:02.762752+08:00",
+        "lateness_seconds": 2.8,
+        "kind": "on_time"
+      }
+    },
+    {
+      "id": "e9c7db910a5c",
+      "name": "09:30 竞价快报+原油夜盘",
+      "prompt": "运行 python3 /Users/admin/projects/trading/scripts/opening_call_report.py 并输出结果",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "opening_call_report.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 9 * * 1-5",
+        "display": "30 9 * * 1-5"
+      },
+      "schedule_display": "30 9 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 61
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:56:15.368936+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-24T11:35:29.707675+08:00",
+      "next_run_at": "2026-10-20T09:30:00+08:00",
+      "last_run_at": "2026-10-19T09:30:51.010584+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 0,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T09:30:00+08:00",
+        "dispatched_at": "2026-10-19T09:30:47.991914+08:00",
+        "lateness_seconds": 48.0,
+        "kind": "on_time"
+      }
+    },
+    {
+      "id": "f8530ca59c25",
+      "name": "11:30 午间扫描",
+      "prompt": "",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "midday_scan.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 11 * * 1-5",
+        "display": "30 11 * * 1-5"
+      },
+      "schedule_display": "30 11 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 61
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:56:17.472721+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-24T11:35:30.722927+08:00",
+      "next_run_at": "2026-10-20T11:30:00+08:00",
+      "last_run_at": "2026-10-19T11:30:51.670408+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 0,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T11:30:00+08:00",
+        "dispatched_at": "2026-10-19T11:30:48.140578+08:00",
+        "lateness_seconds": 48.1,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-16T11:31:05.452572+08:00",
+        "detail": "Script exited with code 1\nstderr:\n/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/__init__.py:35: NotOpenSSLWarning: urllib3 v2 only supports OpenSSL 1.1.1+, currently the 'ssl' module is compiled with 'LibreSSL 2.8.3'. See: https://github.com/urllib3/urllib3/issues/3020\n  warnings.warn(\nget_sentiment_today failed\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/connectionpool.py\", line 534, in _make_request\n    response = conn.getresponse()\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/connection.py\", line 571, in getresponse\n    httplib_response = super().getresponse()\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/http/client.py\", line 1349, in getresponse\n    response.begin()\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/http/client.py\", line 316, in begin\n    version, status, reason = self._read_status()\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/http/client.py\", line 277, in _read_status\n    line = str(self.fp.readline(_MAXLINE + 1), \"iso-8859-1\")\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/socket.py\", line 704, in readinto\n    return self._sock.recv_into(b)\nsocket.timeout: timed out\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/requests/adapters.py\", line 644, in send\n    resp = conn.urlopen(\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/connectionpool.py\", line 841, in urlopen\n    retries = retries.increment(\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/util/retry.py\", line 490, in increment\n    raise reraise(type(error), error, _stacktrace)\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/util/util.py\", line 39, in reraise\n    raise value\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/connectionpool.py\", line 787, in urlopen\n    response = self._make_request(\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/connectionpool.py\", line 536, in _make_request\n    self._raise_timeout(err=e, url=url, timeout_value=read_timeout)\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/connectionpool.py\", line 367, in _raise_timeout\n    raise ReadTimeoutError(\nurllib3.exceptions.ReadTimeoutError: HTTPConnectionPool(host='10.10.10.15', port=7899): Read timed out. (read timeout=30.0)\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 218, in _http\n    resp = self._session.get(\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/requests/sessions.py\", line 602, in get\n    return self.request(\"GET\", url, **kwargs)\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/requests/sessions.py\", line 589, in request\n    resp = self.send(prep, **send_kwargs)\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/requests/sessions.py\", line 703, in send\n    r = adapter.send(request, **kwargs)\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/requests/adapters.py\", line 690, in send\n    raise ReadTimeout(e, request=request)\nrequests.exceptions.ReadTimeout: HTTPConnectionPool(host='10.10.10.15', port=7899): Read timed out. (read timeout=30.0)\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/midday_scan.py\", line 26, in get_sentiment_today\n    rows = lgdb.vals(lgdb.TABLE_SENTIMENT, target)\n  File \"/Users/admin/projects/trading/scripts/lgdb_reader.py\", line 55, in vals\n    return get_client().vals_prefix(table, *keys)\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 193, in vals_prefix\n    return self._http(\"vals\", table, [], path=path)\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 224, in _http\n    raise LgdbError(\nlgdb_client.LgdbError: LGDB HTTP timeout cmd=vals t=每日情绪:20261016:*: HTTPConnectionPool(host='10.10.10.15', port=7899): Read timed out. (read timeout=30.0)\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/connectionpool.py\", line 534, in _make_request\n    response = conn.getresponse()\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/connection.py\", line 571, in getresponse\n    httplib_response = super().getresponse()\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/http/client.py\", line 1349, in getresponse\n    response.begin()\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/http/client.py\", line 316, in begin\n    version, status, reason = self._read_status()\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/http/client.py\", line 277, in _read_status\n    line = str(self.fp.readline(_MAXLINE + 1), \"iso-8859-1\")\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/socket.py\", line 704, in readinto\n    return self._sock.recv_into(b)\nsocket.timeout: timed out\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/requests/adapters.py\", line 644, in send\n    resp = conn.urlopen(\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/connectionpool.py\", line 841, in urlopen\n    retries = retries.increment(\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/util/retry.py\", line 490, in increment\n    raise reraise(type(error), error, _stacktrace)\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/util/util.py\", line 39, in reraise\n    raise value\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/connectionpool.py\", line 787, in urlopen\n    response = self._make_request(\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/connectionpool.py\", line 536, in _make_request\n    self._raise_timeout(err=e, url=url, timeout_value=read_timeout)\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/connectionpool.py\", line 367, in _raise_timeout\n    raise ReadTimeoutError(\nurllib3.exceptions.ReadTimeoutError: HTTPConnectionPool(host='10.10.10.15', port=7899): Read timed out. (read timeout=30.0)\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 218, in _http\n    resp = self._session.get(\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/requests/sessions.py\", line 602, in get\n    return self.request(\"GET\", url, **kwargs)\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/requests/sessions.py\", line 589, in request\n    resp = self.send(prep, **send_kwargs)\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/requests/sessions.py\", line 703, in send\n    r = adapter.send(request, **kwargs)\n  File \"/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/requests/adapters.py\", line 690, in send\n    raise ReadTimeout(e, request=request)\nrequests.exceptions.ReadTimeout: HTTPConnectionPool(host='10.10.10.15', port=7899): Read timed out. (read timeout=30.0)\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/midday_scan.py\", line 110, in <module>\n    print(generate_report())\n  File \"/Users/admin/projects/trading/scripts/midday_scan.py\", line 90, in generate_report\n    hs = get_holdings_status()\n  File \"/Users/admin/projects/trading/scripts/trading_common.py\", line 740, in get_holdings_status\n    holdings = get_holdings()\n  File \"/Users/admin/projects/trading/scripts/trading_common.py\", line 735, in get_holdings\n    } for row in lgdb.fetch_holdings_for_report()]\n  File \"/Users/admin/projects/trading/scripts/lgdb_reader.py\", line 499, in fetch_holdings_for_report\n    holdings = fetch_current_holdings()\n  File \"/Users/admin/projects/trading/scripts/lgdb_reader.py\", line 467, in fetch_current_holdings\n    for row in _ledger_rows():\n  File \"/Users/admin/projects/trading/scripts/lgdb_reader.py\", line 454, in _ledger_rows\n    data = vals(TABLE_LEDGER)\n  File \"/Users/admin/projects/trading/scripts/lgdb_reader.py\", line 55, in vals\n    return get_client().vals_prefix(table, *keys)\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 193, in vals_prefix\n    return self._http(\"vals\", table, [], path=path)\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 224, in _http\n    raise LgdbError(\nlgdb_client.LgdbError: LGDB HTTP timeout cmd=vals t=资金流水:*: HTTPConnectionPool(host='10.10.10.15', port=7899): Read timed out. (read timeout=30.0)"
+      }
+    },
+    {
+      "id": "7fe06ee7c1cd",
+      "name": "5分钟K线采集（15:10）",
+      "prompt": "",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "collect_5min_kline.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "10 15 * * 1-5",
+        "display": "10 15 * * 1-5"
+      },
+      "schedule_display": "10 15 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 9
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-08-11T19:32:52.454133+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-24T11:35:31.739741+08:00",
+      "next_run_at": "2026-08-12T15:10:00+08:00",
+      "last_run_at": "2026-08-05T15:12:28.901659+08:00",
+      "last_status": "error",
+      "last_error": "Script exited with code 1\nstdout:\n===== 5分钟K线采集开始 2026年 08月 05日 星期三 15:10:13 CST =====\n[尝试 1/3] 2026年 08月 05日 星期三 15:10:13 CST\n⚠️ 第 1 次失败(exit=1)，60 秒后重试...\n[尝试 2/3] 2026年 08月 05日 星期三 15:11:14 CST\n⚠️ 第 2 次失败(exit=1)，60 秒后重试...\n[尝试 3/3] 2026年 08月 05日 星期三 15:12:14 CST\n⚠️ 第 3 次失败(exit=1)，60 秒后重试...\n❌ 5分钟K线采集失败（重试3次后）\n最后错误: exit=1\n日志: /Users/admin/.hermes/logs/minute_kline_2026-08-05.log\nsent",
+      "last_delivery_error": null,
+      "deliver": "origin",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null
+    },
+    {
+      "id": "448b69de3483",
+      "name": "日K线增量采集（18:00）",
+      "prompt": "",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "collect_daily_kline.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 18 * * 1-5",
+        "display": "0 18 * * 1-5"
+      },
+      "schedule_display": "0 18 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 23
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-08-27T13:53:26.571059+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-24T11:35:32.756039+08:00",
+      "next_run_at": "2026-08-27T18:00:00+08:00",
+      "last_run_at": "2026-08-26T19:00:41.491738+08:00",
+      "last_status": "error",
+      "last_error": "Script timed out after 3600s: /Users/admin/.hermes/scripts/collect_daily_kline.sh",
+      "last_delivery_error": null,
+      "deliver": "origin",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 2
+    },
+    {
+      "id": "641b2e1fa4a0",
+      "name": "情绪数据采集（15:35）",
+      "prompt": "",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "akshare_collect.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "35 15 * * 1-5",
+        "display": "35 15 * * 1-5"
+      },
+      "schedule_display": "35 15 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 63
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:56:08.841113+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-24T11:35:43.790014+08:00",
+      "next_run_at": "2026-10-20T15:35:00+08:00",
+      "last_run_at": "2026-10-19T15:35:53.878401+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 0,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T15:35:00+08:00",
+        "dispatched_at": "2026-10-19T15:35:48.431382+08:00",
+        "lateness_seconds": 48.4,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-16T15:39:20.063878+08:00",
+        "detail": "Script exited with code 1\nstderr:\n/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/__init__.py:35: NotOpenSSLWarning: urllib3 v2 only supports OpenSSL 1.1.1+, currently the 'ssl' module is compiled with 'LibreSSL 2.8.3'. See: https://github.com/urllib3/urllib3/issues/3020\n  warnings.warn(\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 325, in _run_remote\n    proc = subprocess.run(\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py\", line 507, in run\n    stdout, stderr = process.communicate(input, timeout=timeout)\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py\", line 1134, in communicate\n    stdout, stderr = self._communicate(input, endtime, timeout)\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py\", line 1980, in _communicate\n    self._check_timeout(endtime, orig_timeout, stdout, stderr)\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py\", line 1178, in _check_timeout\n    raise TimeoutExpired(\nsubprocess.TimeoutExpired: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/akshare_collect.py\", line 128, in <module>\n    main(sys.argv[1:])\n  File \"/Users/admin/projects/trading/scripts/akshare_collect.py\", line 123, in main\n    save_all(date_str, dry_run=args.dry_run)\n  File \"/Users/admin/projects/trading/scripts/akshare_collect.py\", line 101, in save_all\n    write_rows(client, spec_for(\"daily_sentiment\"), [s], dry_run=dry_run)\n  File \"/Users/admin/projects/trading/scripts/lgdb_writer.py\", line 161, in write_rows\n    result = client.mset(batch)\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 294, in mset\n    return self._run_remote({\"op\": \"mset\", \"items\": normalized})\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 335, in _run_remote\n    raise LgdbError(\nlgdb_client.LgdbError: LGDB SSH timeout host=fnos-z5 op=mset: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds\nstdout:\n采集日期: 20261016\n  每日情绪: mset 批写入失败，第 1 次重试: LGDB SSH timeout host=fnos-z5 op=mset: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds\n  每日情绪: mset 批写入失败，第 2 次重试: LGDB SSH timeout host=fnos-z5 op=mset: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds\n  每日情绪: mset 批写入失败，第 3 次重试: LGDB SSH timeout host=fnos-z5 op=mset: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds"
+      }
+    },
+    {
+      "id": "ab900d1ab01e",
+      "name": "两融数据采集（18:10）",
+      "prompt": "",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "collect_margin.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "10 18 * * 1-5",
+        "display": "10 18 * * 1-5"
+      },
+      "schedule_display": "10 18 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 61
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:56:13.241671+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-24T11:35:45.813898+08:00",
+      "next_run_at": "2026-10-19T18:10:00+08:00",
+      "last_run_at": "2026-10-16T18:10:45.300804+08:00",
+      "last_status": "error",
+      "last_error": "Script exited with code 1\nstdout:\n===== 两融数据采集开始 Fri Oct 16 18:10:03 CST 2026 =====\n===== 采集结束 exit=1 =====\n两融余额: 24951.57亿 | 最新日期: N/A | 累计: N/A行",
+      "last_delivery_error": null,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 24,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-16T18:10:00+08:00",
+        "dispatched_at": "2026-10-16T18:10:02.772913+08:00",
+        "lateness_seconds": 2.8,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-16T18:10:45.300804+08:00",
+        "detail": "Script exited with code 1\nstdout:\n===== 两融数据采集开始 Fri Oct 16 18:10:03 CST 2026 =====\n===== 采集结束 exit=1 =====\n两融余额: 24951.57亿 | 最新日期: N/A | 累计: N/A行"
+      }
+    },
+    {
+      "id": "b4138fe24cf2",
+      "name": "TradingAgents每日更新检查",
+      "prompt": "",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "check_update.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 2 * * *",
+        "display": "0 2 * * *"
+      },
+      "schedule_display": "0 2 * * *",
+      "repeat": {
+        "times": null,
+        "completed": 88
+      },
+      "enabled": true,
+      "state": "scheduled",
+      "paused_at": null,
+      "paused_reason": null,
+      "created_at": "2026-07-24T11:35:46.829672+08:00",
+      "next_run_at": "2026-10-21T02:00:00+08:00",
+      "last_run_at": "2026-10-20T02:00:52.670918+08:00",
+      "last_status": "error",
+      "last_error": "Script exited with code 126\nstderr:\n/Users/admin/.hermes/scripts/check_update.sh: line 3: /Users/admin/projects/trading/scripts/check_update.sh: No such file or directory\n/Users/admin/.hermes/scripts/check_update.sh: line 3: exec: /Users/admin/projects/trading/scripts/check_update.sh: cannot execute: No such file or directory",
+      "last_delivery_error": "live adapter send failed: [230002] Bot/User can NOT be out of the chat.; live adapter delivery to feishu:oc_0c38a68806cd127f00f2999ee151da44 failed: [230002] Bot/User can NOT be out of the chat.; delivery error: Feishu send failed: [230002] Bot/User can NOT be out of the chat. (target feishu:oc_0c38a68806cd127f00f2999ee151da44)",
+      "deliver": "all",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 1,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-20T02:00:00+08:00",
+        "dispatched_at": "2026-10-20T02:00:48.995409+08:00",
+        "lateness_seconds": 49.0,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-20T02:00:52.670918+08:00",
+        "detail": "Script exited with code 126\nstderr:\n/Users/admin/.hermes/scripts/check_update.sh: line 3: /Users/admin/projects/trading/scripts/check_update.sh: No such file or directory\n/Users/admin/.hermes/scripts/check_update.sh: line 3: exec: /Users/admin/projects/trading/scripts/check_update.sh: cannot execute: No such file or directory"
+      }
+    },
+    {
+      "id": "7bf23f61bb91",
+      "name": "14:50 S10合并动量信号",
+      "prompt": "S10信号脚本已内置溢价过滤和完整报告输出，脚本输出即为交付内容。",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "s10_live_signal.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "50 14 * * 1-5",
+        "display": "50 14 * * 1-5"
+      },
+      "schedule_display": "50 14 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 18
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-08-11T00:04:09.253904+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-24T11:35:47.846717+08:00",
+      "next_run_at": "2026-08-11T14:50:00+08:00",
+      "last_run_at": "2026-08-10T14:50:57.594976+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "origin",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": [
+        "terminal",
+        "file"
+      ],
+      "workdir": null,
+      "fire_claim": null
+    },
+    {
+      "id": "7fbd04a26831",
+      "name": "A股周末交易复盘",
+      "prompt": "你是一个交易纪律教练。做本周的交易行为复盘，帮用户改进交易习惯。执行步骤：1. 运行本周5天的每日复盘数据汇总；2. 分析交易行为模式；3. 输出简洁的行为分析报告含改进建议",
+      "skills": [],
+      "skill": null,
+      "model": "deepseek-v4.1-flash",
+      "provider": "xdpool",
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 10 * * 6",
+        "display": "0 10 * * 6"
+      },
+      "schedule_display": "0 10 * * 6",
+      "repeat": {
+        "times": null,
+        "completed": 13
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:58:36.271911+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-24T11:35:48.905804+08:00",
+      "next_run_at": "2026-10-24T10:00:00+08:00",
+      "last_run_at": "2026-10-17T10:00:06.094572+08:00",
+      "last_status": "error",
+      "last_error": "RuntimeError: HTTP 400: Your account (2130348885) does not have a valid CodingPlan subscription, or your subscription has expired. Please visit https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement?OpenModelVisible=false&tab=CodingPlan to review your subscription status or complete the subscription or ren",
+      "last_delivery_error": null,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": [
+        "terminal",
+        "file"
+      ],
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 5,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-17T10:00:00+08:00",
+        "dispatched_at": "2026-10-17T10:00:03.751411+08:00",
+        "lateness_seconds": 3.8,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-17T10:00:06.094572+08:00",
+        "detail": "RuntimeError: HTTP 400: Your account (2130348885) does not have a valid CodingPlan subscription, or your subscription has expired. Please visit https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement?OpenModelVisible=false&tab=CodingPlan to review your subscription status or complete the subscription or ren"
+      }
+    },
+    {
+      "id": "57aca2b27dec",
+      "name": "每日财经+机会分析",
+      "prompt": "你是每日财经+机会分析助手，工作日 8:30 生成今日早报。任务一步：先读预生成素材，再写报告：\n\n## 第 1 步：读取预生成素材（08:25 no_agent cron 已生成，只读不跑脚本）\n`cat ~/projects/trading/news/raw/briefing_materials.md`\n该文件含三个区块：区块1=昨日复盘v6（板块/大盘/情绪/S10排名，读 LGDB）；区块2=增量新闻（昨日16:00后新增，含豆包分析）；区块3=最近新闻分析 md 头部（已分析内容去重用）。若文件不存在或含\"素材结束\"前内容异常，输出原因后再继续。\n\n## 生成今日简报\n结合素材文件三区块写精炼简报（约2000字），包含：宏观经济与政策、A股市场、产业与大宗商品、海外市场、机会发现。规则：\n- **昨日分析已覆盖的内容不重复展开**，只总结延续性 + 聚焦新增变化（增量新闻 + 豆包新观点）\n- 豆包观点融入\"机会发现\"，标注来源（抖音博主观点，未经回测验证）\n- 新闻标注时间属性：今日新增 / 昨日延续 / 前瞻展望\n- 大宗商品价格标注是实时价还是收盘价\n- 机会发现用表格：| 方向 | 依据 | 来源 |\n\n输出直接发群里，不要额外评论。",
+      "skills": [],
+      "skill": null,
+      "model": "deepseek-v4.1-flash",
+      "provider": "xdpool",
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 8 * * 1-5",
+        "display": "30 8 * * 1-5"
+      },
+      "schedule_display": "30 8 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 102
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:56:00.346899+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-24T11:35:51.020108+08:00",
+      "next_run_at": "2026-10-20T08:30:00+08:00",
+      "last_run_at": "2026-10-19T09:30:56.422082+08:00",
+      "last_status": "error",
+      "last_error": "RuntimeError: HTTP 400: Your account (2130348885) does not have a valid CodingPlan subscription, or your subscription has expired. Please visit https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement?OpenModelVisible=false&tab=CodingPlan to review your subscription status or complete the subscription or ren",
+      "last_delivery_error": null,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": [
+        "terminal",
+        "file"
+      ],
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 55,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T08:30:00+08:00",
+        "dispatched_at": "2026-10-19T08:30:48.065029+08:00",
+        "lateness_seconds": 48.1,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-19T09:30:56.422082+08:00",
+        "detail": "RuntimeError: HTTP 400: Your account (2130348885) does not have a valid CodingPlan subscription, or your subscription has expired. Please visit https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement?OpenModelVisible=false&tab=CodingPlan to review your subscription status or complete the subscription or ren"
+      }
+    },
+    {
+      "id": "5a024c4a9db4",
+      "name": "数据采集日报",
+      "prompt": "运行 python3 /Users/admin/projects/trading/scripts/data_collection_report.py，将输出直接发到群里（不要加额外评论）。",
+      "skills": [],
+      "skill": null,
+      "model": "deepseek-v4.1-flash",
+      "provider": "xdpool",
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "50 18 * * 1-5",
+        "display": "50 18 * * 1-5"
+      },
+      "schedule_display": "50 18 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 59
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:58:40.535211+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-28T23:13:20.022824+08:00",
+      "next_run_at": "2026-10-19T18:50:00+08:00",
+      "last_run_at": "2026-10-16T18:50:04.648007+08:00",
+      "last_status": "error",
+      "last_error": "RuntimeError: HTTP 400: Your account (2130348885) does not have a valid CodingPlan subscription, or your subscription has expired. Please visit https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement?OpenModelVisible=false&tab=CodingPlan to review your subscription status or complete the subscription or ren",
+      "last_delivery_error": null,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 18,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-16T18:50:00+08:00",
+        "dispatched_at": "2026-10-16T18:50:02.741947+08:00",
+        "lateness_seconds": 2.7,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-16T18:50:04.648007+08:00",
+        "detail": "RuntimeError: HTTP 400: Your account (2130348885) does not have a valid CodingPlan subscription, or your subscription has expired. Please visit https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement?OpenModelVisible=false&tab=CodingPlan to review your subscription status or complete the subscription or ren"
+      }
+    },
+    {
+      "id": "617913ea6777",
+      "name": "早盘净值采集(QDII补采, 远程StockDB)",
+      "prompt": "运行 python3 /Users/admin/projects/trading/scripts/collect_nav_morning.py",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "collect_nav_morning.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "10 9 * * 1-5",
+        "display": "10 9 * * 1-5"
+      },
+      "schedule_display": "10 9 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 60
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:56:02.454745+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-29T09:23:54.671077+08:00",
+      "next_run_at": "2026-10-20T09:10:00+08:00",
+      "last_run_at": "2026-10-19T09:11:08.745183+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "local",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 0,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T09:10:00+08:00",
+        "dispatched_at": "2026-10-19T09:10:48.025143+08:00",
+        "lateness_seconds": 48.0,
+        "kind": "on_time"
+      }
+    },
+    {
+      "id": "784c755334f4",
+      "name": "每日复盘v5（14:50实时版）",
+      "prompt": "运行 python3 /Users/admin/projects/trading/scripts/daily_board_review_v5.py 并输出结果",
+      "skills": [],
+      "skill": null,
+      "model": "deepseek-v4-flash",
+      "provider": "opencode-go",
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "50 14 * * 1-5",
+        "display": "50 14 * * 1-5"
+      },
+      "schedule_display": "50 14 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 10
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-08-11T00:04:10.264684+08:00",
+      "paused_reason": null,
+      "created_at": "2026-07-29T15:09:40.051810+08:00",
+      "next_run_at": "2026-08-11T14:50:00+08:00",
+      "last_run_at": "2026-08-10T14:53:01.588873+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "origin",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null
+    },
+    {
+      "id": "9a7219ae3c3f",
+      "name": "远程辅助行情采集(板块/概念/大盘/北向)",
+      "prompt": "daily",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "collect_remote_aux.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "35 15 * * 1-5",
+        "display": "35 15 * * 1-5"
+      },
+      "schedule_display": "35 15 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 54
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:56:11.071843+08:00",
+      "paused_reason": null,
+      "created_at": "2026-08-06T09:35:11.833269+08:00",
+      "next_run_at": "2026-10-20T15:35:00+08:00",
+      "last_run_at": "2026-10-19T15:35:52.118568+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 0,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T15:35:00+08:00",
+        "dispatched_at": "2026-10-19T15:35:48.431382+08:00",
+        "lateness_seconds": 48.4,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-16T15:35:05.273277+08:00",
+        "detail": "Script exited with code 1\nstderr:\n/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/__init__.py:35: NotOpenSSLWarning: urllib3 v2 only supports OpenSSL 1.1.1+, currently the 'ssl' module is compiled with 'LibreSSL 2.8.3'. See: https://github.com/urllib3/urllib3/issues/3020\n  warnings.warn(\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/collect_remote_aux.py\", line 227, in <module>\n    main(dry_run=args.dry_run)\n  File \"/Users/admin/projects/trading/scripts/collect_remote_aux.py\", line 164, in main\n    concepts = dr.get_concept_data()\n  File \"/Users/admin/projects/trading-agents/scripts/daily_review.py\", line 244, in get_concept_data\n    for k, v in data.items():\nAttributeError: 'bool' object has no attribute 'items'\nstdout:\n===== 远程辅助行情采集 2026-10-16 =====\n[1/4] 行业板块 (同花顺)...\n  获取 0 个行业板块\n  每日板块: 无数据, 跳过\n[2/4] 概念板块 (同花顺)..."
+      }
+    },
+    {
+      "id": "fb7a2bb6664a",
+      "name": "14:50 收盘信号合并版",
+      "prompt": "运行合并版收盘信号脚本（no_agent 纯脚本模式，脚本输出即交付内容）",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "daily_1450_combined.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "50 14 * * 1-5",
+        "display": "50 14 * * 1-5"
+      },
+      "schedule_display": "50 14 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 59
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:56:19.620950+08:00",
+      "paused_reason": null,
+      "created_at": "2026-08-11T00:04:00.061162+08:00",
+      "next_run_at": "2026-10-20T14:50:00+08:00",
+      "last_run_at": "2026-10-19T14:51:00.248171+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": null,
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 0,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T14:50:00+08:00",
+        "dispatched_at": "2026-10-19T14:50:48.475333+08:00",
+        "lateness_seconds": 48.5,
+        "kind": "on_time"
+      }
+    },
+    {
+      "id": "e194ddf7418e",
+      "name": "板块/情绪预采集（14:45，供14:50报告用，15:35正式跑覆盖）",
+      "prompt": "",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "akshare_collect.sh",
+      "no_agent": true,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "45 14 * * 1-5",
+        "display": "45 14 * * 1-5"
+      },
+      "schedule_display": "45 14 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 34
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:56:04.607051+08:00",
+      "paused_reason": null,
+      "created_at": "2026-09-01T15:15:09.861705+08:00",
+      "next_run_at": "2026-10-20T14:45:00+08:00",
+      "last_run_at": "2026-10-19T14:45:57.330355+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "failure_streak": 0,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26",
+        "scope_id": null
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T14:45:00+08:00",
+        "dispatched_at": "2026-10-19T14:45:48.472953+08:00",
+        "lateness_seconds": 48.5,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-16T14:49:20.617990+08:00",
+        "detail": "Script exited with code 1\nstderr:\n/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/__init__.py:35: NotOpenSSLWarning: urllib3 v2 only supports OpenSSL 1.1.1+, currently the 'ssl' module is compiled with 'LibreSSL 2.8.3'. See: https://github.com/urllib3/urllib3/issues/3020\n  warnings.warn(\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 325, in _run_remote\n    proc = subprocess.run(\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py\", line 507, in run\n    stdout, stderr = process.communicate(input, timeout=timeout)\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py\", line 1134, in communicate\n    stdout, stderr = self._communicate(input, endtime, timeout)\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py\", line 1980, in _communicate\n    self._check_timeout(endtime, orig_timeout, stdout, stderr)\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py\", line 1178, in _check_timeout\n    raise TimeoutExpired(\nsubprocess.TimeoutExpired: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/akshare_collect.py\", line 128, in <module>\n    main(sys.argv[1:])\n  File \"/Users/admin/projects/trading/scripts/akshare_collect.py\", line 123, in main\n    save_all(date_str, dry_run=args.dry_run)\n  File \"/Users/admin/projects/trading/scripts/akshare_collect.py\", line 101, in save_all\n    write_rows(client, spec_for(\"daily_sentiment\"), [s], dry_run=dry_run)\n  File \"/Users/admin/projects/trading/scripts/lgdb_writer.py\", line 161, in write_rows\n    result = client.mset(batch)\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 294, in mset\n    return self._run_remote({\"op\": \"mset\", \"items\": normalized})\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 335, in _run_remote\n    raise LgdbError(\nlgdb_client.LgdbError: LGDB SSH timeout host=fnos-z5 op=mset: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds\nstdout:\n采集日期: 20261016\n  每日情绪: mset 批写入失败，第 1 次重试: LGDB SSH timeout host=fnos-z5 op=mset: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds\n  每日情绪: mset 批写入失败，第 2 次重试: LGDB SSH timeout host=fnos-z5 op=mset: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds\n  每日情绪: mset 批写入失败，第 3 次重试: LGDB SSH timeout host=fnos-z5 op=mset: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds"
+      }
+    },
+    {
+      "id": "1e49f2bf0bba",
+      "name": "远程辅助行情预采集（14:45，供14:50报告用，15:35正式跑覆盖）",
+      "prompt": "",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "collect_remote_aux.sh",
+      "no_agent": true,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "45 14 * * 1-5",
+        "display": "45 14 * * 1-5"
+      },
+      "schedule_display": "45 14 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 34
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:56:06.745662+08:00",
+      "paused_reason": null,
+      "created_at": "2026-09-01T15:15:09.891588+08:00",
+      "next_run_at": "2026-10-20T14:45:00+08:00",
+      "last_run_at": "2026-10-19T14:46:01.088419+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "failure_streak": 0,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26",
+        "scope_id": null
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T14:45:00+08:00",
+        "dispatched_at": "2026-10-19T14:45:48.472953+08:00",
+        "lateness_seconds": 48.5,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-16T14:49:18.120915+08:00",
+        "detail": "Script exited with code 1\nstderr:\n/Users/admin/projects/trading/scripts/.venv/lib/python3.9/site-packages/urllib3/__init__.py:35: NotOpenSSLWarning: urllib3 v2 only supports OpenSSL 1.1.1+, currently the 'ssl' module is compiled with 'LibreSSL 2.8.3'. See: https://github.com/urllib3/urllib3/issues/3020\n  warnings.warn(\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 325, in _run_remote\n    proc = subprocess.run(\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py\", line 507, in run\n    stdout, stderr = process.communicate(input, timeout=timeout)\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py\", line 1134, in communicate\n    stdout, stderr = self._communicate(input, endtime, timeout)\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py\", line 1980, in _communicate\n    self._check_timeout(endtime, orig_timeout, stdout, stderr)\n  File \"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py\", line 1178, in _check_timeout\n    raise TimeoutExpired(\nsubprocess.TimeoutExpired: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/Users/admin/projects/trading/scripts/collect_remote_aux.py\", line 227, in <module>\n    main(dry_run=args.dry_run)\n  File \"/Users/admin/projects/trading/scripts/collect_remote_aux.py\", line 160, in main\n    write_rows(client, spec_for(\"daily_sectors\"), s_rows, dry_run=dry_run)\n  File \"/Users/admin/projects/trading/scripts/lgdb_writer.py\", line 161, in write_rows\n    result = client.mset(batch)\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 294, in mset\n    return self._run_remote({\"op\": \"mset\", \"items\": normalized})\n  File \"/Users/admin/projects/trading/scripts/lgdb_client.py\", line 335, in _run_remote\n    raise LgdbError(\nlgdb_client.LgdbError: LGDB SSH timeout host=fnos-z5 op=mset: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds\nstdout:\n===== 远程辅助行情采集 2026-10-16 =====\n[1/4] 行业板块 (同花顺)...\n  获取 90 个行业板块\n  每日板块: mset 批写入失败，第 1 次重试: LGDB SSH timeout host=fnos-z5 op=mset: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds\n  每日板块: mset 批写入失败，第 2 次重试: LGDB SSH timeout host=fnos-z5 op=mset: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds\n  每日板块: mset 批写入失败，第 3 次重试: LGDB SSH timeout host=fnos-z5 op=mset: Command '['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', 'fnos-z5', 'python3 -c \\'\\nimport json\\nimport sys\\nimport traceback\\n\\nsys.path.insert(0, \"/vol1/1000/data/digital/stockdb/pybao\")\\nimport stockdb\\n\\n# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）\\nrd = stockdb.init(host=\"10.10.10.15\", port=int(7899), socket_timeout=8)\\n\\n\\ndef to_jsonable(x):\\n    if isinstance(x, dict):\\n        return {str(k): to_jsonable(v) for k, v in x.items()}\\n    if isinstance(x, (list, tuple)):\\n        return [to_jsonable(v) for v in x]\\n    if x is None or isinstance(x, (str, int, float, bool)):\\n        return x\\n    try:\\n        return str(x)\\n    except Exception:\\n        return None\\n\\n\\ndef run():\\n    payload = json.load(sys.stdin)\\n    op = payload[\"op\"]\\n    if op == \"set\":\\n        result = rd.set(\\n            payload[\"table\"],\\n            *[str(k) for k in payload[\"keys\"]],\\n            payload[\"value\"],\\n        )\\n    elif op == \"mset\":\\n        pipe = rd.pipe()\\n        for item in payload[\"items\"]:\\n            full_key = \":\".join([str(item[\"table\"])] + [str(k) for k in item[\"keys\"]])\\n            pipe.mset(full_key, item[\"value\"])\\n        result = pipe.do()\\n    elif op == \"delete\":\\n        result = rd.delete(\\n            payload[\"table\"],\\n            *[str(k) for k in payload.get(\"keys\", [])],\\n        )\\n    else:\\n        raise ValueError(\"unsupported op: {0}\".format(op))\\n    print(json.dumps({\"ok\": True, \"result\": to_jsonable(result)}, ensure_ascii=False))\\n\\n\\ntry:\\n    run()\\nexcept Exception:\\n    print(\\n        json.dumps(\\n            {\"ok\": False, \"error\": traceback.format_exc(limit=3)},\\n            ensure_ascii=False,\\n        )\\n    )\\n\\'']' timed out after 60.0 seconds"
+      }
+    },
+    {
+      "id": "cd131298ce45",
+      "name": "早报素材预采集(0825,no_agent)",
+      "prompt": "",
+      "skills": [],
+      "skill": null,
+      "model": "deepseek-v4.1-flash",
+      "provider": "xdpool",
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "/Users/admin/.hermes/scripts/briefing_materials.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "25 8 * * 1-5",
+        "display": "25 8 * * 1-5"
+      },
+      "schedule_display": "25 8 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 31
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:55:58.196137+08:00",
+      "paused_reason": null,
+      "created_at": "2026-09-04T09:23:27.647893+08:00",
+      "next_run_at": "2026-10-20T08:25:00+08:00",
+      "last_run_at": "2026-10-19T08:26:02.014071+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "local",
+      "origin": {
+        "platform": "feishu",
+        "chat_id": "oc_9ac272e742973bede4103bc2b4a608db",
+        "chat_name": "hermes-notify",
+        "thread_id": null,
+        "user_id": "ou_a1587f9cb16ad6be5e849fea17f36c26"
+      },
+      "enabled_toolsets": [
+        "terminal",
+        "file"
+      ],
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 0,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T08:25:00+08:00",
+        "dispatched_at": "2026-10-19T08:25:48.069916+08:00",
+        "lateness_seconds": 48.1,
+        "kind": "on_time"
+      }
+    },
+    {
+      "id": "np-collect-1400",
+      "name": "新闻分段采集（14:00）",
+      "prompt": "运行 script 字段指定的脚本。产物校验失败或脚本异常时输出 FAILED + 原因；否则输出 [SILENT]。",
+      "skills": [],
+      "skill": null,
+      "model": "deepseek-v4.1-flash",
+      "provider": "xdpool",
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "script": "/Users/admin/.hermes/scripts/news_collect_seg.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 14 * * 1-5",
+        "display": "0 14 * * 1-5"
+      },
+      "schedule_display": "0 14 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 32
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:55:45.474815+08:00",
+      "paused_reason": null,
+      "created_at": "2026-09-04T12:05:45.748113",
+      "next_run_at": "2026-10-20T14:00:00+08:00",
+      "last_run_at": "2026-10-19T14:00:53.026821+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "local",
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 0,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T14:00:00+08:00",
+        "dispatched_at": "2026-10-19T14:00:48.361387+08:00",
+        "lateness_seconds": 48.4,
+        "kind": "on_time"
+      }
+    },
+    {
+      "id": "np-input-1410",
+      "name": "新闻分析素材merge+拆分（14:10）",
+      "prompt": "运行 script 字段指定的脚本。产物校验失败或脚本异常时输出 FAILED + 原因；否则输出 [SILENT]。",
+      "skills": [],
+      "skill": null,
+      "model": "deepseek-v4.1-flash",
+      "provider": "xdpool",
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "script": "/Users/admin/.hermes/scripts/news_analysis_input.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "10 14 * * 1-5",
+        "display": "10 14 * * 1-5"
+      },
+      "schedule_display": "10 14 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 32
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:55:47.610793+08:00",
+      "paused_reason": null,
+      "created_at": "2026-09-04T12:05:45.748113",
+      "next_run_at": "2026-10-20T14:10:00+08:00",
+      "last_run_at": "2026-10-19T14:10:58.182078+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "local",
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 0,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T14:10:00+08:00",
+        "dispatched_at": "2026-10-19T14:10:48.401717+08:00",
+        "lateness_seconds": 48.4,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-16T14:33:18.244985+08:00",
+        "detail": "Script exited with code 1"
+      }
+    },
+    {
+      "id": "np-midday-1415",
+      "name": "盘中新闻分析（14:15）",
+      "prompt": "你是财经新闻分析专家。只读文件写报告（不跑任何采集/解析脚本）：\n\n1. 读已去重新闻素材：`~/projects/trading/news/raw/analysis_input.json`\n   （结构 {categorized:{cn_finance/en_finance/tech_business:[{title,feed_title,summary,published_at}]}}，标题列表可自选摘要查看）\n2. 读行业拆分：`~/projects/trading/news/raw/sector_news.json`（行业→strong/weak 条目，strong 匹配可单独成章）\n3. 补充素材——当日抖音财经up主豆包分析（若有）：\n   `python3 -c \"import glob,os; files=sorted(glob.glob(os.path.expanduser('~/projects/douyin-doubao-analyzer/douyin-analyses/$(date +%Y%m%d)-*.md'))); [print(f'--- {os.path.basename(f)} ---'); print(open(f).read()[:1500]) for f in files]\" 2>/dev/null`\n   有则融入\"机会发现\"和\"风险提示\"（标注：抖音博主观点，未经回测验证）\n4. 写报告 ~/projects/trading/news/$(date +%Y-%m-%d)_midday.md，格式：\n   - 今日核心主题（一句话）\n   - 宏观经济与政策\n   - A股市场\n   - 行业动态（strong匹配≥3条的行业单独小节，其余合并\"其他行业动态一览\"）\n   - 海外市场\n   - 机会发现 / 风险提示\n注意：英文要闻分散进对应板块；机会和风险比罗列新闻更重要；≤2000字。\n",
+      "skills": [],
+      "skill": null,
+      "model": "deepseek-v4.1-flash",
+      "provider": "xdpool",
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "script": null,
+      "no_agent": false,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 14 * * 1-5",
+        "display": "15 14 * * 1-5"
+      },
+      "schedule_display": "15 14 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 70
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:55:49.775301+08:00",
+      "paused_reason": null,
+      "created_at": "2026-09-04T12:05:45.748113",
+      "next_run_at": "2026-10-20T14:15:00+08:00",
+      "last_run_at": "2026-10-19T15:00:56.671208+08:00",
+      "last_status": "error",
+      "last_error": "RuntimeError: HTTP 400: Your account (2130348885) does not have a valid CodingPlan subscription, or your subscription has expired. Please visit https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement?OpenModelVisible=false&tab=CodingPlan to review your subscription status or complete the subscription or ren",
+      "last_delivery_error": null,
+      "deliver": "local",
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 53,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-19T14:15:00+08:00",
+        "dispatched_at": "2026-10-19T14:15:48.393865+08:00",
+        "lateness_seconds": 48.4,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-19T15:00:56.671208+08:00",
+        "detail": "RuntimeError: HTTP 400: Your account (2130348885) does not have a valid CodingPlan subscription, or your subscription has expired. Please visit https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement?OpenModelVisible=false&tab=CodingPlan to review your subscription status or complete the subscription or ren"
+      }
+    },
+    {
+      "id": "np-collect-1830",
+      "name": "新闻分段采集（18:30）",
+      "prompt": "运行 script 字段指定的脚本。产物校验失败或脚本异常时输出 FAILED + 原因；否则输出 [SILENT]。",
+      "skills": [],
+      "skill": null,
+      "model": "deepseek-v4.1-flash",
+      "provider": "xdpool",
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "script": "/Users/admin/.hermes/scripts/news_collect_seg.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 18 * * 1-5",
+        "display": "30 18 * * 1-5"
+      },
+      "schedule_display": "30 18 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 31
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:55:51.868498+08:00",
+      "paused_reason": null,
+      "created_at": "2026-09-04T12:05:45.748113",
+      "next_run_at": "2026-10-19T18:30:00+08:00",
+      "last_run_at": "2026-10-16T18:30:10.543642+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "deliver": "local",
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 0,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-16T18:30:00+08:00",
+        "dispatched_at": "2026-10-16T18:30:02.786010+08:00",
+        "lateness_seconds": 2.8,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-14T18:31:29.599062+08:00",
+        "detail": "Script exited with code 1"
+      }
+    },
+    {
+      "id": "np-input-1840",
+      "name": "新闻分析素材merge+拆分（18:40）",
+      "prompt": "运行 script 字段指定的脚本。产物校验失败或脚本异常时输出 FAILED + 原因；否则输出 [SILENT]。",
+      "skills": [],
+      "skill": null,
+      "model": "deepseek-v4.1-flash",
+      "provider": "xdpool",
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "script": "/Users/admin/.hermes/scripts/news_analysis_input.sh",
+      "no_agent": true,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "40 18 * * 1-5",
+        "display": "40 18 * * 1-5"
+      },
+      "schedule_display": "40 18 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 31
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:55:53.961173+08:00",
+      "paused_reason": null,
+      "created_at": "2026-09-04T12:05:45.748113",
+      "next_run_at": "2026-10-19T18:40:00+08:00",
+      "last_run_at": "2026-10-16T18:41:04.203154+08:00",
+      "last_status": "error",
+      "last_error": "Script exited with code 1",
+      "last_delivery_error": null,
+      "deliver": "local",
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 1,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-16T18:40:00+08:00",
+        "dispatched_at": "2026-10-16T18:40:02.752584+08:00",
+        "lateness_seconds": 2.8,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-16T18:41:04.203154+08:00",
+        "detail": "Script exited with code 1"
+      }
+    },
+    {
+      "id": "np-evening-1845",
+      "name": "晚间新闻分析（18:45）",
+      "prompt": "你是财经新闻分析专家。只读文件写报告（不跑任何采集/解析脚本）：\n\n1. 读已去重新闻素材：`~/projects/trading/news/raw/analysis_input.json`\n   （结构 {categorized:{cn_finance/en_finance/tech_business:[{title,feed_title,summary,published_at}]}}，标题列表可自选摘要查看）\n2. 读行业拆分：`~/projects/trading/news/raw/sector_news.json`（行业→strong/weak 条目，strong 匹配可单独成章）\n3. 补充素材——当日抖音财经up主豆包分析（若有）：\n   `python3 -c \"import glob,os; files=sorted(glob.glob(os.path.expanduser('~/projects/douyin-doubao-analyzer/douyin-analyses/$(date +%Y%m%d)-*.md'))); [print(f'--- {os.path.basename(f)} ---'); print(open(f).read()[:1500]) for f in files]\" 2>/dev/null`\n   有则融入\"机会发现\"和\"风险提示\"（标注：抖音博主观点，未经回测验证）\n4. 写报告 ~/projects/trading/news/$(date +%Y-%m-%d).md，格式：\n   - 今日核心主题（一句话）\n   - 宏观经济与政策\n   - A股市场\n   - 行业动态（strong匹配≥3条的行业单独小节，其余合并\"其他行业动态一览\"）\n   - 海外市场\n   - 机会发现 / 风险提示\n注意：英文要闻分散进对应板块；机会和风险比罗列新闻更重要；≤2000字。\n",
+      "skills": [],
+      "skill": null,
+      "model": "deepseek-v4.1-flash",
+      "provider": "xdpool",
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "script": null,
+      "no_agent": false,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "45 18 * * 1-5",
+        "display": "45 18 * * 1-5"
+      },
+      "schedule_display": "45 18 * * 1-5",
+      "repeat": {
+        "times": null,
+        "completed": 31
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-10-19T17:55:56.073047+08:00",
+      "paused_reason": null,
+      "created_at": "2026-09-04T12:05:45.748113",
+      "next_run_at": "2026-10-19T18:45:00+08:00",
+      "last_run_at": "2026-10-16T18:45:04.018829+08:00",
+      "last_status": "error",
+      "last_error": "RuntimeError: HTTP 400: Your account (2130348885) does not have a valid CodingPlan subscription, or your subscription has expired. Please visit https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement?OpenModelVisible=false&tab=CodingPlan to review your subscription status or complete the subscription or ren",
+      "last_delivery_error": null,
+      "deliver": "local",
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "failure_streak": 18,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-16T18:45:00+08:00",
+        "dispatched_at": "2026-10-16T18:45:02.751458+08:00",
+        "lateness_seconds": 2.8,
+        "kind": "on_time"
+      },
+      "last_failure": {
+        "at": "2026-10-16T18:45:04.018829+08:00",
+        "detail": "RuntimeError: HTTP 400: Your account (2130348885) does not have a valid CodingPlan subscription, or your subscription has expired. Please visit https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement?OpenModelVisible=false&tab=CodingPlan to review your subscription status or complete the subscription or ren"
+      }
+    },
+    {
+      "id": "6c73cb09a369",
+      "name": "PVE克隆进度推送(5分钟,有变化才报)",
+      "prompt": "PVE VMID 克隆后台任务进度推送: 读取 pve_clone.log, 有变化才输出(空输出=cron静默)。",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "provider_snapshot": null,
+      "model_snapshot": null,
+      "base_url": null,
+      "script": "pve_clone_progress.sh",
+      "no_agent": true,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "*/5 * * * *",
+        "display": "*/5 * * * *"
+      },
+      "schedule_display": "*/5 * * * *",
+      "repeat": {
+        "times": null,
+        "completed": 9628
+      },
+      "enabled": true,
+      "state": "scheduled",
+      "paused_at": null,
+      "paused_reason": null,
+      "created_at": "2026-09-15T23:48:35.906013+08:00",
+      "next_run_at": "2026-10-20T23:55:00+08:00",
+      "last_run_at": "2026-10-20T23:50:28.075476+08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "failure_streak": 0,
+      "deliver": "feishu:oc_9ac272e742973bede4103bc2b4a608db",
+      "origin": null,
+      "enabled_toolsets": null,
+      "workdir": null,
+      "fire_claim": null,
+      "last_dispatch": {
+        "scheduled_at": "2026-10-20T23:50:00+08:00",
+        "dispatched_at": "2026-10-20T23:50:27.845097+08:00",
+        "lateness_seconds": 27.8,
+        "kind": "on_time"
+      }
+    }
+  ]
+}
