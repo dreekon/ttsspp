@@ -166,7 +166,73 @@ python3 scripts/upgrade_check.py <目标Tag或分支>
 
 ## 8. 待办
 
-- [ ] 修 §6.1 的 `s10_push.py` 层次倒挂（唯一红灯）
+- [x] ~~修 §6.1 的 `s10_push.py` 层次倒挂（唯一红灯）~~ → v0.3.9 收敛后 backend 测试 2969 passed / 0 failed，已消失
 - [ ] 决定 25 个种子策略的去留：保留→直接可用；不保留→删 `data/strategies/custom/*.py` 但**保留** `.seeded_v1`（否则重启复活）
 - [ ] `test_no_year_partition_in_repo_data` 等既有 skip 项按需补
 - [ ] 上游 GH #473/#475/#480 已自行修复 → A4/A9 类通用改进仍可提上游 PR（需定远端流程）
+
+---
+
+## 8. v0.3.9 升级记录（2026-10-20）
+
+| 项 | 值 |
+| --- | --- |
+| 升级前 | 外挂基线 `5bca776`（tag `pre-v0.3.9-fork`） |
+| 升级后 | `043f3ac`（merge 上游 `v0.3.9` / `a85edf2`） |
+| 升级基点 | 上游 `v0.3.8` = `8f9251c` |
+| 方式 | git 三方合并（`git merge v0.3.9`），非 `git apply --3way` |
+| 上游规模 | 16 commits / 77 files / +4805 −930，**零文件删除** |
+| 冲突文件 | **2 个**：`api/screener.py`、`api/watchlist.py`（其余 7 个交集文件自动合并） |
+| 回滚点 | tag `pre-v0.3.9-fork`（外挂基线）、`pre-v0.3.9-upgrade-20261020`（快照） |
+
+### 8.1 先决问题：`~/tsp` 原本没有 git
+
+从 NAS 迁移到本机时打包排除了 `.git`，导致台账此前登记的 `port/nas-a-tier` 分支、
+`pre-v0.3.8-upgrade-20261017` / `v0.3.8-nas-synced` tag **在本机全部不存在**，
+`scripts/upgrade_check.py`（依赖 `git merge-tree`）也跑不了。
+
+本次已重建：`git init` → 以上游 `v0.3.8` 为基 → 外挂改动单独提交 → `upstream` 远端指向
+`https://github.com/shy3130/tick-stock-panel.git`。**今后 `~/tsp` 是带 git 的路径。**
+
+### 8.2 关键决策：core 读取层按「官方架构」收敛（方案 A）
+
+冲突的真因不是功能打架，而是**同一批 ext 读取原语放哪**：
+
+- 二开（v0.3.8 时期）把 `_load_ext_value_maps` / `_parse_ext_columns` / `_read_ext_dataframe` 等
+  12 个符号上移到 `services/ext_read.py`，用于消灭 `quote_service` 的反向 import；
+- 上游 v0.3.9 **没有采纳该方向**，把 `_load_ext_value_maps` / `_parse_ext_columns` 连同新的
+  「日内多盘选盘 `@HH:MM`」语义继续留在 API 层，且 v0.3.9 自身仍有 4 处 service→api 反向 import
+  （`data_integrity`→`api.data`、`extend_history`→`api.data`、`quote_service`→`api.overview` /
+  `api.screener`）。
+
+**决策：跟随官方架构，撤回 `ext_read.py`**，白拿官方的日内多盘能力，换取后续升级零适配。
+
+| 改动 | 内容 |
+| --- | --- |
+| 删除 | `backend/app/services/ext_read.py` |
+| 采用官方版 | `api/ext_data.py`（7 个原语回归）、`api/screener.py`、`api/watchlist.py` |
+| import 改回官方写法 | `quote_service`、`api/alerts`、`api/abnormal`、`api/kline`、`custom/assistant/tools` |
+| 测试放宽 | `test_layering_no_service_to_api.py` 重写为「只禁止**新增**倒挂」棘轮，白名单含官方自带 4 处；删去 4 组以 `ext_read` 存在为前提的定点断言 |
+| 测试修正 | `test_kline_hot_path_memory.py` monkeypatch 目标改指向 `api.screener` |
+
+> **代价（已知并接受）**：`quote_service` 等服务文件会反向 import `app.api.screener`，
+> 分层不再干净；但这是**官方自身的设计**，棘轮只防我们在此基础上再加乱。
+
+### 8.3 验证结果
+
+| 项 | 结果 |
+| --- | --- |
+| backend pytest | **2969 passed** / 8 skipped / 1 xfailed / **0 failed** |
+| 对比升级前基线 | 2884 passed / **1 failed** → 历史遗留的 `s10_push` 层次倒挂红灯**一并消失** |
+| `import app.main` | OK |
+| frontend `tsc --noEmit` | **0 error** |
+| frontend `pnpm build` | 通过（19.69s） |
+| frontend vitest | 176 passed（2 个已知 `node:test` 写法 FAIL，见 §6.1） |
+| 外挂端点冒烟 | `/api/wb/tasks`、`/api/s10/premium`、`/api/s10/history`、`/api/moneyflow/daily`、`/api/intraday/status`、`/api/kline/minute-range`、`/api/strategies`、`/api/settings/plugins` 全部 **200** |
+| 官方新功能 | `/api/ext-data/{id}/series` 已注册；`collapse_ext_rows_at` 在 screener/watchlist 生效 |
+| 服务 | launchd `com.tickflow.tsp` 重启正常，`VERSION`/`pyproject`/`package.json` 三处均 v0.3.9 |
+
+### 8.4 数据源无关性说明
+
+本次升级**不涉及** `data/` 布局（仍是纯 `date=YYYY-MM-DD/`，未引入 `partition_layout.py`），
+也不改变数据源路由（日K/实时/除权/财务 ← fuyao，分钟 ← LGDB）。迁移到 `.3` 后的运行环境不变。
