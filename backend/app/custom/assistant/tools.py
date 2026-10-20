@@ -1024,7 +1024,7 @@ def _query_ext_table(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
     from app.api.ext_data import _apply_row_filters, _apply_row_sort
     from app.services.ext_data import ExtConfigStore
-    from app.services.ext_read import _read_ext_dataframe
+    from app.api.ext_data import _read_ext_dataframe
 
     table = str(args.get("table") or "").strip()
     if not table:

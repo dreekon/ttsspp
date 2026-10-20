@@ -2,58 +2,28 @@
 from __future__ import annotations
 
 import contextlib
+import glob as _glob
 import logging
 import math
+import os
 import re
 import time
 from dataclasses import asdict, replace
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from app.config import settings
-from app.db_safe import quote_ident
+from app.db_safe import is_valid_ext_ident, quote_ident
 from app.services import strategy_cache, strategy_run_queue
-
-# 兼容 re-export：实现已迁至 app.services.ext_read（消除 service→api 倒挂）。
-# 保留本名字供既有测试/第三方导入；勿在本模块内重新定义。
-from app.services.ext_read import (  # noqa: F401
-    _ext_value_map_cache,
-    _load_ext_value_maps,
-    _parse_ext_columns,
-)
 from app.services.screener import ScreenerService
 from app.strategy import config as strategy_config
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/screener", tags=["screener"])
-
-
-def _ext_maps_for_dates(
-    repo, ext_columns: Optional[str], dates
-) -> dict[Optional[str], dict[str, dict[str, Any]]]:
-    """按日期集合构建多份 ext 投影映射 (缓存 payload 的结果/今日曾命中可能跨日)。
-
-    无 ext_columns 时返回 {} (调用方视为"无投影")。None 键 = 无日期结果, 取最新分区。
-
-    取值为本模块 re-export 的 ``_load_ext_value_maps`` (与 app.services.ext_read
-    对象同一): 走模块全局名调用, 保证既有 monkeypatch ``screener._load_ext_value_maps``
-    仍能拦截 (与迁移前的 patch 语义一致)。
-    """
-    if not ext_columns:
-        return {}
-    keys = {str(d) if d else None for d in dates}
-    return {k: _load_ext_value_maps(repo, ext_columns, as_of=k) for k in keys}
-
-
-def _maps_for_date(
-    maps_by_date: dict[Optional[str], dict[str, dict[str, Any]]], date
-) -> dict[str, dict[str, Any]]:
-    key = str(date) if date else None
-    return maps_by_date.get(key) or maps_by_date.get(None) or {}
 
 
 class CustomRequest(BaseModel):
@@ -123,7 +93,136 @@ def _one_word_limit_expr(status_main: str, columns: list[str]) -> Any:
     ).fill_null(False)
 
 
+def _safe_ext_value(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return value
+
+
 # 标识符安全原语 (转义 + 白名单) 集中在 app.db_safe, 见 Issue #150 注入防护。
+
+
+# ── 扩展列 value_map 缓存 ────────────────────────────────────────────
+# 每次请求 _load_ext_value_maps 都会重新从磁盘读 ext parquet 并重建 {symbol: value}。
+# 用底层 parquet 文件的 (路径, mtime) 签名做 memoize: 文件未变则复用上次的 map,
+# parquet 被重写 (mtime 变化) 时自动失效重算。仅缓存基于 config 的快照/时序路径,
+# 无 config 的 DuckDB view 回退路径不缓存 (少见)。
+# 键含目标日期: 同一扩展列的「结果日分区」与「最新分区」是两个独立映射, 不可混用。
+_ext_value_map_cache: dict[tuple[str, str, str], tuple[Any, dict[str, Any]]] = {}
+
+
+def _ext_parquet_signature(cfg, data_dir) -> Optional[tuple]:
+    """该扩展配置底层 parquet 文件的 (路径, mtime) 签名; 出错返回 None (禁用缓存)。"""
+    try:
+        from app.api.ext_data import _parquet_glob
+        pattern = _parquet_glob(cfg, data_dir)
+        files = sorted(_glob.glob(pattern, recursive=True))
+        if not files:
+            return None
+        return tuple((f, os.path.getmtime(f)) for f in files)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _load_ext_value_maps(
+    repo, ext_columns: Optional[str], as_of: Optional[str] = None
+) -> dict[str, dict[str, Any]]:
+    """按请求加载扩展列，返回 {输出列名: {symbol: value}}。
+
+    策略结果缓存是共享文件，不能被不同 ext_columns 组合污染；因此扩展列只在
+    返回前通过该投影映射追加到结果副本中。
+
+    as_of 给定时, timeseries 扩展表按该日期的分区取值 —— 与策略结果同日,
+    保证「结果里展示的扩展值(如人气)」与「策略过滤时实际使用的值」同一口径;
+    该日期无分区 (扩展表上线前的历史日期等) 时回退最新分区。
+    as_of=None 维持"当前值"语义 (自选/个股详情/告警等实时场景), 取最新分区。
+
+    基于 config 的路径按 parquet 文件 mtime 签名 memoize, 文件未变时跳过磁盘重读。
+    """
+    ext_specs = _parse_ext_columns(ext_columns) if ext_columns else []
+    if not ext_specs:
+        return {}
+
+    import polars as pl
+
+    from app.api.ext_data import _read_ext_dataframe
+    from app.services.ext_data import ExtConfigStore, collapse_ext_rows_at
+
+    db = repo.store.db
+    data_dir = repo.store.data_dir
+    ext_store = ExtConfigStore(data_dir)
+    configs = {c.id: c for c in ext_store.load_all()}
+    value_maps: dict[str, dict[str, Any]] = {}
+    want_date = str(as_of) if as_of else None
+
+    for config_id, field_name, at in ext_specs:
+        out_col = f"{config_id}__{field_name}"
+        cfg = configs.get(config_id)
+        cache_key = (config_id, field_name, want_date or "", at or "")
+        sig = _ext_parquet_signature(cfg, data_dir) if cfg else None
+        try:
+            if cfg:
+                # 命中缓存 (文件签名一致) → 复用, 免去磁盘重读
+                cached = _ext_value_map_cache.get(cache_key)
+                if cached is not None and sig is not None and cached[0] == sig:
+                    value_maps[out_col] = cached[1]
+                    continue
+                if want_date and cfg.mode == "timeseries":
+                    # 与结果同日的历史分区: 展示口径 == 过滤口径
+                    ext_df, _ = _read_ext_dataframe(cfg, data_dir, snapshot_date=want_date)
+                    if ext_df.is_empty():
+                        # 该日期无分区 → 回退最新, 避免整列空白
+                        ext_df, _ = _read_ext_dataframe(cfg, data_dir)
+                else:
+                    # 时序扩展表默认只取最新分区，避免历史分区把同一 symbol JOIN 放大。
+                    ext_df, _ = _read_ext_dataframe(cfg, data_dir)
+            else:
+                view_name = f"ext_{config_id}"
+                ext_df = pl.from_arrow(db.query(
+                    f"SELECT symbol, {quote_ident(field_name)} FROM {view_name}"
+                ).arrow())
+
+            if ext_df.is_empty() or "symbol" not in ext_df.columns or field_name not in ext_df.columns:
+                continue
+
+            # 日内多盘: @时刻 → 该时刻或之前最近一盘; 缺省 → 末盘。
+            # 收敛须在 select 之前 — 时间列被裁掉后 collapse 检测不到会静默回退末行
+            time_field = cfg.pull.time_field if cfg and cfg.pull else None
+            ext_df = collapse_ext_rows_at(ext_df, at, time_field).select(["symbol", field_name])
+            vmap = {
+                str(row["symbol"]): _safe_ext_value(row.get(field_name))
+                for row in ext_df.to_dicts()
+                if row.get("symbol")
+            }
+            value_maps[out_col] = vmap
+            if cfg and sig is not None:
+                _ext_value_map_cache[cache_key] = (sig, vmap)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("screener ext column join skipped for %s.%s: %s", config_id, field_name, e)
+
+    return value_maps
+
+
+def _ext_maps_for_dates(
+    repo, ext_columns: Optional[str], dates
+) -> dict[Optional[str], dict[str, dict[str, Any]]]:
+    """按日期集合构建多份 ext 投影映射 (缓存 payload 的结果/今日曾命中可能跨日)。
+
+    无 ext_columns 时返回 {} (调用方视为"无投影")。None 键 = 无日期结果, 取最新分区。
+    """
+    if not ext_columns:
+        return {}
+    keys = {str(d) if d else None for d in dates}
+    return {k: _load_ext_value_maps(repo, ext_columns, as_of=k) for k in keys}
+
+
+def _maps_for_date(
+    maps_by_date: dict[Optional[str], dict[str, dict[str, Any]]], date
+) -> dict[str, dict[str, Any]]:
+    key = str(date) if date else None
+    return maps_by_date.get(key) or maps_by_date.get(None) or {}
 
 
 def _row_with_ext(row: dict, ext_values: dict[str, dict[str, Any]], symbol: Optional[str] = None) -> dict:
@@ -188,7 +287,9 @@ def _update_cache_strategy(data_dir, as_of: str, strategy_id: str, safe_data: di
     from app.services import strategy_cache
     cached = strategy_cache.read_cache(data_dir)
     if cached and cached.get("as_of") == as_of:
-        results = cached.get("results", {})
+        # read_cache 返回进程内共享镜像, 先拷贝再改 (write_cache 的 read-merge-write
+        # 以这份拷贝为准, 不污染镜像)
+        results = dict(cached.get("results") or {})
         results[strategy_id] = {
             "total": safe_data.get("total", 0),
             "as_of": as_of,
@@ -402,11 +503,23 @@ def get_cached_summary(request: Request):
             if isinstance(row, dict) and row.get("symbol")
         }
         ever_counts[sid] = len(set((ever_rows.get(sid) or {}).keys()) | current_symbols)
+
+    # 分钟策略结果不落 strategy_cache (日线语义), 渐进式转后台算完后在这里
+    # 以 handle 快照合入 (仅 as_of 与日线缓存同日的), 前端轮询本端点点亮卡片。
+    minute_pending: list[str] = []
+    for m in strategy_run_queue.MANAGER.minute_summaries():
+        if m.get("as_of") != cached_as_of:
+            continue
+        for sid, item in (m.get("results") or {}).items():
+            summary[sid] = item
+        minute_pending.extend(m.get("pending") or [])
+
     return {
         "as_of": cached_as_of,
         "results": summary,
         "today_ever_counts": ever_counts,
         "updated_at": cached.get("updated_at"),
+        "minute_pending": minute_pending,
     }
 
 
@@ -593,14 +706,16 @@ def _run_all_progressive(
                     payload["warnings"] = w
             all_results[sid] = payload
             elapsed_map[sid] = (time.perf_counter() - t0) * 1000
-            # 逐策略增量落盘 (write_cache 同日按 sid 合并), 前端轮询即可逐个看到
-            try:
-                strategy_cache.write_cache(data_dir, str(as_of), {sid: payload})
-            except Exception:
-                logger.warning("run_all 渐进写入缓存失败: %s", sid, exc_info=True)
+            # 逐策略增量落盘 (write_cache 同日按 sid 合并), 前端轮询即可逐个看到。
+            # 分钟结果不落盘 (strategy_cache 为日线语义), 改经 handle 快照合入 summary
+            if timeframe == "1d":
+                try:
+                    strategy_cache.write_cache(data_dir, str(as_of), {sid: payload})
+                except Exception:
+                    logger.warning("run_all 渐进写入缓存失败: %s", sid, exc_info=True)
             handle.complete(sid, {k: v for k, v in payload.items() if k != "rows"})
-        # 收尾: 与旧版口径一致的整体重写 + 耗时落盘供下次排序
-        if all_results:
+        # 收尾: 与旧版口径一致的整体重写 + 耗时落盘供下次排序 (分钟不落盘)
+        if all_results and timeframe == "1d":
             with contextlib.suppress(Exception):
                 strategy_cache.write_cache(data_dir, str(as_of), all_results)
         strategy_run_queue.record_run_timings(data_dir, elapsed_map)
@@ -710,9 +825,10 @@ def run_all(request: Request, body: Optional[dict] = None):
 
     # 渐进式返回 (页面首屏路径): 按历史耗时升序执行, 首返时限内算完的随响应
     # 返回, 慢策略转后台继续算并逐个写入策略缓存, 前端轮询 cached-summary 点亮。
-    # 仅日线 + summary_only (策略页卡片) 启用; 分钟/明细请求保持整段阻塞。
+    # 日线与分钟都启用: 分钟策略结果不落盘, 后台算完经 handle 快照合入
+    # cached-summary (见 get_cached_summary) — 请求不再整段占用线程等计算。
     first_return_s = settings.strategy_run_all_first_return_s
-    if body.get("summary_only") and timeframe == "1d" and first_return_s > 0:
+    if body.get("summary_only") and first_return_s > 0:
         progressive = _run_all_progressive(
             repo=repo,
             engine=engine,
@@ -973,24 +1089,28 @@ def limit_ladder(
     if ext_specs:
         db = repo.store.db
         data_dir = repo.store.data_dir
-        from app.services.ext_data import ExtConfigStore
-        from app.services.ext_read import _read_ext_dataframe
+        from app.api.ext_data import _read_ext_dataframe
+        from app.services.ext_data import ExtConfigStore, collapse_ext_rows_at
 
         ext_store = ExtConfigStore(data_dir)
         configs = {c.id: c for c in ext_store.load_all()}
 
-        def _dedup_ext(frame: pl.DataFrame, field: str, out_col: str) -> pl.DataFrame | None:
-            """(symbol, 字段) 两列并按 symbol 去重; 缺列时返回 None。"""
+        def _dedup_ext(
+            frame: pl.DataFrame, field: str, out_col: str,
+            at: str | None, time_field: str | None,
+        ) -> pl.DataFrame | None:
+            """(symbol, 字段) 两列收敛为每标的一行; @时刻取该时刻或之前最近一盘
+            (与 _load_ext_value_maps 同口径), 缺列时返回 None。"""
             if frame.is_empty() or "symbol" not in frame.columns or field not in frame.columns:
                 return None
+            # 收敛在 select 之前: 时间列被裁掉后 collapse 会静默回退末行
             return (
-                frame
+                collapse_ext_rows_at(frame, at, time_field)
                 .select(["symbol", field])
-                .unique(subset=["symbol"], keep="last")
                 .rename({field: out_col})
             )
 
-        for config_id, field_name in ext_specs:
+        for config_id, field_name, at in ext_specs:
             view_name = f"ext_{config_id}"
             ext_col_name = f"{config_id}__{field_name}"
             try:
@@ -1003,7 +1123,8 @@ def limit_ladder(
                     ext_df = pl.from_arrow(db.query(
                         f"SELECT symbol, {quote_ident(field_name)} FROM {view_name}"
                     ).arrow())
-                joined = _dedup_ext(ext_df, field_name, ext_col_name)
+                time_field = cfg.pull.time_field if cfg and cfg.pull else None
+                joined = _dedup_ext(ext_df, field_name, ext_col_name, at, time_field)
                 if joined is not None:
                     df = df.join(joined, on="symbol", how="left")
                     ext_col_names.append(ext_col_name)
@@ -1012,7 +1133,8 @@ def limit_ladder(
                 if cfg:
                     try:
                         ext_df, _ = _read_ext_dataframe(cfg, data_dir)
-                        joined = _dedup_ext(ext_df, field_name, ext_col_name)
+                        time_field = cfg.pull.time_field if cfg.pull else None
+                        joined = _dedup_ext(ext_df, field_name, ext_col_name, at, time_field)
                         if joined is not None:
                             df = df.join(joined, on="symbol", how="left")
                             ext_col_names.append(ext_col_name)
@@ -1060,3 +1182,34 @@ def limit_ladder(
         "sealed_counts_up": sealed_counts_up,
         "sealed_counts_down": sealed_counts_down,
     }
+
+
+def _parse_ext_columns(ext_columns: str) -> list[tuple[str, str, str | None]]:
+    """解析 'config_id1.field1@09:20,config_id2.field2' 为 [(config_id, field_name, at), ...]。
+
+    可选 "@HH:MM[:SS]" 后缀: 日内多盘表取「该时刻或之前最近一盘」的值;
+    时刻非法时整条 spec 丢弃 (fail-closed, 不静默回退末盘造成口径混淆)。
+    """
+    from app.services.ext_data import norm_ext_snapshot_at
+
+    result = []
+    for part in ext_columns.split(","):
+        part = part.strip()
+        if "." not in part:
+            continue
+        config_id, field_name = part.split(".", 1)
+        at: str | None = None
+        if "@" in field_name:
+            field_name, at_raw = field_name.rsplit("@", 1)
+            try:
+                at = norm_ext_snapshot_at(at_raw)
+            except ValueError:
+                continue
+        config_id = config_id.strip()
+        field_name = field_name.strip()
+        if not config_id or not field_name:
+            continue
+        if not is_valid_ext_ident(config_id) or "\x00" in field_name:
+            continue
+        result.append((config_id, field_name, at))
+    return result

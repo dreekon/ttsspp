@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import polars as pl
 
 from app.api.kline import _attach_ext, _get_stock_info
-from app.services import ext_read
+from app.api import screener as ext_read
 from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField
 
 

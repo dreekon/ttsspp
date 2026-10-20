@@ -508,7 +508,7 @@ def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> di
         return resp
 
     try:
-        from app.services.ext_read import _load_ext_value_maps
+        from app.api.screener import _load_ext_value_maps
         value_maps = _load_ext_value_maps(repo, ext_columns)
     except Exception:  # noqa: BLE001
         value_maps = {}

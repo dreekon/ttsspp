@@ -30,7 +30,7 @@ def _ext_label_maps(repo: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     不能让异动列表本身不可用。
     """
     try:
-        from app.services.ext_read import _load_ext_value_maps
+        from app.api.screener import _load_ext_value_maps
 
         maps = _load_ext_value_maps(repo, _EXT_COLUMNS)
     except Exception:  # noqa: BLE001 — 扩展列加载是展示增强, 任何失败都不得让异动列表不可用
