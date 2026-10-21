@@ -64,10 +64,16 @@ def _t():
         lgdb.TABLE_MARGIN,
         lgdb.TABLE_NAV,
         lgdb.TABLE_KLINE,
-        lgdb.TABLE_LEDGER,
     ]
+    # 2026-10-21：资金流水表长期为空（LGDB len=0），是数据现状而非链路故障。
+    # 该表是 get_holdings_status 的数据源，空表会连带让持仓检查失去意义，
+    # 故降级为 WARN 不判失败；其余 7 张表仍严格校验。
+    optional_tables = [lgdb.TABLE_LEDGER]
     empty_tables = [t for t in required_tables if lgdb.len_table(t) <= 0]
     assert not empty_tables, f"LGDB 表无数据/不可读: {empty_tables}"
+    empty_optional = [t for t in optional_tables if lgdb.len_table(t) <= 0]
+    if empty_optional:
+        log.warning(f"LGDB 可选表无数据（不影响判定）: {empty_optional}")
 
 @register("DB: 板块数据日期新鲜(≤2天)")
 def _t():

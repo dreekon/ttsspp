@@ -13,5 +13,15 @@ if [ -z "${TSP_HOME:-}" ]; then
   unset _tsp_src _tsp_d
 fi
 export TSP_HOME
-# 系统健康检查 - 调用trading-agents venv
+# --- 解释器选择（2026-10-21）---
+# macOS 15 本地网络隐私会按「责任进程归属」拦截未使用 Apple 签名的第三方二进制，
+# 导致 uv 装的 .venv/bin/python3 在 Hermes gateway 上下文里连不上内网 LGDB
+# (10.10.10.15:7899)，报 [Errno 65] No route to host。
+# .venv-apple 基于 /usr/bin/python3 (CommandLineTools, Identifier=com.apple.python3,
+# TeamIdentifier=59GAB85EFG) 建立，保留 Apple 签名，因而在受限上下文里也能连通私网。
+# 优先用 .venv-apple，不存在则回退到原 .venv。
+_APPLE_PY="${TSP_HOME}/scripts/trading/.venv-apple/bin/python3"
+if [ -x "$_APPLE_PY" ]; then
+  exec "$_APPLE_PY" ${TSP_HOME}/scripts/trading/scripts/system_health_check.py "$@"
+fi
 ${TSP_HOME}/scripts/trading/.venv/bin/python3 ${TSP_HOME}/scripts/trading/scripts/system_health_check.py "$@"
