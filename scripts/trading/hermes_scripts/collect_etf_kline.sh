@@ -43,7 +43,17 @@ python3 -c "
 import sqlite3, urllib.request, time
 from datetime import datetime
 
-db = '/Users/admin/projects/data/trading_data.db'
+# 2026-10-22：原 '/Users/admin/projects/data/trading_data.db' 已不存在（DB 迁远程 StockDB）。
+# 本脚本依赖本地 sqlite3 + INSERT OR REPLACE 写 etf_klines，无法直接写远程 DuckDB。
+# 故显式失败并给出指引，避免 sqlite3.connect('') 静默开空库后崩在 no such table。
+import os, sys as _sys
+db = os.environ.get('TRADING_DB_PATH', '')
+if not db or not os.path.exists(db):
+    _sys.stderr.write('[collect_etf_kline] 未配置可用的本地 SQLite 路径，已跳过采集。\n')
+    _sys.stderr.write('  原因: DB 已迁移到远程 StockDB(http://10.10.10.10:8000, DuckDB)。\n')
+    _sys.stderr.write('  处理: 该脚本为旧 SQLite 时代产物；ETF 日K 现由 TSP 的 ETF 数据源同步。\n')
+    _sys.stderr.write('        若确需本地回退，export TRADING_DB_PATH=/path/to/x.db\n')
+    _sys.exit(0)
 conn = sqlite3.connect(db, timeout=30)
 
 # S8 ETF

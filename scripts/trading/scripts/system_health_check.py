@@ -5,6 +5,8 @@
 """
 import argparse
 import os
+import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, date
@@ -15,6 +17,11 @@ from config import setup_logging, settings
 
 log = logging.getLogger(__name__)
 LOG_DIR = os.path.expanduser("~/doc/audit")
+
+
+def _is_remote_mode():
+    """DB 是否走远程 StockDB（与 db.py 的 USE_REMOTE 同判定）。"""
+    return os.environ.get("REMOTE_DB", "1") != "0"
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 PYTHON = sys.executable
 
@@ -50,9 +57,21 @@ def register(name):
 
 
 # ── 1. 数据库完整性 ──
-@register("DB: SQLite文件存在")
+@register("DB: 数据源可达")
 def _t():
-    assert os.path.exists(settings.DB_PATH), f"找不到 {settings.DB_PATH}"
+    # 2026-10-22：原检查断言本地 SQLite 文件存在。DB 已于迁移中改为
+    # DuckDB + 远程 StockDB(10.10.10.10:8000)，本地不再保留数据文件，
+    # 该断言必然失败且无意义。改为校验当前生效的数据源真的可连。
+    if _is_remote_mode():
+        from remote_conn import STOCKDB_URL
+        import urllib.request
+        try:
+            with urllib.request.urlopen(STOCKDB_URL, timeout=8) as r:
+                assert r.status < 500, f"{STOCKDB_URL} 返回 {r.status}"
+        except Exception as e:
+            raise AssertionError(f"远程 StockDB {STOCKDB_URL} 不可达: {e}")
+    else:
+        assert os.path.exists(settings.DB_PATH), f"本地模式但找不到 {settings.DB_PATH}"
 
 @register("DB: 关键表都存在")
 def _t():
@@ -108,8 +127,9 @@ def _t():
 # ── 2. 脚本文件与语法 ──
 SCRIPTS_TO_CHECK = ['trading_common.py', 'opening_call_report.py', 'midday_scan.py',
                     'preclose_decision.py', 'akshare_collect.py',
-                    'rebuild_holdings.py', 'holdings_manager.py', 'daily_board_report.py',
-                    'weekly_vacuum.py']
+                    'rebuild_holdings.py', 'holdings_manager.py', 'daily_board_report.py']
+# 2026-10-22：weekly_vacuum.py 已移除。DB 转远程 DuckDB 后本地无文件可 VACUUM，
+# 脚本本身已归档至 scripts/.archive/（旧 SQLite 时代的产物）。
 
 for s in SCRIPTS_TO_CHECK:
     @register(f"语法: {s}")
@@ -143,10 +163,23 @@ def _t():
 
 
 # ── 4. Cron任务 ──
-@register("系统: crontab 或 hermes cron 任务存在")
+@register("系统: hermes cron 任务存在")
 def _t():
-    r = subprocess.run(['hermes', 'cron', 'list'], capture_output=True, text=True, timeout=5)
-    assert '09:30' in r.stdout or 'opening' in r.stdout.lower() or '竞价' in r.stdout, "找不到竞价任务"
+    # 2026-10-22：两处修正。
+    # ① 'hermes' 不在 PATH（真实入口 ~/.hermes/hermes-agent/venv/bin/hermes），
+    #    原写法必然 FileNotFoundError，属检查自身缺陷。
+    # ② 判据里的「竞价/opening/09:30 任务」早已随 cron 重构不存在，
+    #    在健康系统上也会误报。改为：能列出任务且至少 1 个启用即可。
+    hermes = os.path.expanduser("~/.hermes/hermes-agent/venv/bin/hermes")
+    if not os.path.exists(hermes):
+        hermes = shutil.which("hermes")
+    assert hermes, "找不到 hermes 可执行文件（PATH 与默认安装位置都没有）"
+    r = subprocess.run([hermes, 'cron', 'list'],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, f"hermes cron list 失败: {(r.stderr or r.stdout)[:300]}"
+    out = r.stdout
+    assert out.strip(), "hermes cron list 无输出"
+    assert re.search(r'\bON\b|enabled|启用', out, re.I), "没有任何启用的 cron 任务"
 
 
 
@@ -218,6 +251,10 @@ def check_disk_space():
 
 @register("系统: DB文件大小")
 def check_db_size():
+    # 2026-10-22：远程模式本地无 DB 文件，跳过（原写法必 FileNotFoundError）。
+    if _is_remote_mode():
+        log.info("DB文件大小: 远程模式，本地无数据文件，跳过")
+        return
     size_mb = os.path.getsize(settings.DB_PATH) / (1024**2)
     log.info(f"DB文件大小: {size_mb:.2f} MB")
 

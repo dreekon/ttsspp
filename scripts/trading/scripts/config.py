@@ -15,9 +15,13 @@ logger = logging.getLogger(__name__)
 @dataclass
 class Settings:
     # ─── 数据库 ───
+    # 2026-10-22 修正：原默认 ~/projects/data/trading_data.db 早已不存在。
+    # DB 已从本地 SQLite 迁到远程 StockDB(10.10.10.10:8000, DuckDB)，本地不留文件。
+    # 该值现在只作为「本地回退路径」，仅在 REMOTE_DB=0 调试时才有意义；
+    # 依赖它的检查须先看 is_remote_mode()。
     DB_PATH: str = field(default_factory=lambda: os.environ.get(
         "TRADING_DB_PATH",
-        os.path.expanduser("~/projects/data/trading_data.db"),
+        os.path.expanduser("~/projects/tsp/scripts/trading/data/trading_data.duckdb"),
     ))
 
     # ─── ETF 策略池（28只，M3动量轮动最终版） ───
