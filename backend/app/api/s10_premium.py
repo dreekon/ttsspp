@@ -104,6 +104,33 @@ def _load_navs() -> dict[str, dict]:
     return _NAV_CACHE
 
 
+def _lgdb_latest_daily(client: httpx.Client, code: str) -> dict | None:
+    """LGDB 日k 最新一根 → {date, close, prev_close}。取不到返回 None。
+
+    用途: ①LOF 兜底现价时一并带上昨收; ②ETF enriched 缺 prev_close 时补昨收。
+    LGDB 同一根日K自带的 pre_close 即交易所口径, 优先于本地推导。
+    """
+    try:
+        ks = _lgdb_keys(client, f"日k:{code}")
+        if not isinstance(ks, list) or not ks:
+            return None
+        r = client.get(LGDB_URL, params={"cmd": "get", "t": sorted(ks)[-1], "json": "1"}, timeout=10.0)
+        v = r.json()
+        if not isinstance(v, dict) or v.get("close") is None:
+            return None
+        day = str(v.get("date") or "")
+        if len(day) == 8:  # LGDB 日期是 20261019 形态
+            day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+        return {
+            "date": day,
+            "close": float(v["close"]),
+            "prev_close": float(v["pre_close"]) if v.get("pre_close") is not None else None,
+        }
+    except Exception as e:  # noqa: BLE001
+        logger.warning("LGDB 日k %s failed: %s", code, e)
+        return None
+
+
 def _pick_nav(info: dict | None, today: date) -> tuple[dict | None, str | None]:
     """校验单只 ETF 的最新净值 (_load_navs 已按 symbol 取最新)。
     返回 (nav_info, stale_reason)。"""
@@ -159,13 +186,20 @@ def s10_premium(request: Request):
                         r2 = dict(r)
                         r2["last_price"] = r.get("close")
                         quote_by_symbol[sym] = r2
+                    # 今日涨跌: 实时通道未给昨收时, 用 ETF enriched 的 prev_close/change_pct 补
+                    elif sym in quote_by_symbol:
+                        cur = quote_by_symbol[sym]
+                        if cur.get("prev_close") is None and r.get("prev_close") is not None:
+                            cur["prev_close"] = r.get("prev_close")
+                        if cur.get("change_pct") is None and r.get("change_pct") is not None:
+                            cur["change_pct"] = r.get("change_pct")
     except Exception as e:  # noqa: BLE001
         logger.warning("etf enriched quotes failed: %s", e)
 
     cfg = _s10_config()
 
     # LOF 兜底 (160723/501225 等场外 ETF-enriched 覆盖不到的): LGDB 日k 最新 close
-    # 放在 items 计算前, 保证循环内可取到
+    # 放在 items 计算前, 保证循环内可取到。昨收同表带出, 供「今日涨跌」列使用。
     try:
         with httpx.Client() as c:
             for code in sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"])):
@@ -173,16 +207,49 @@ def s10_premium(request: Request):
                 symbol = f"{code}.{ex.upper()}"
                 if symbol in quote_by_symbol:
                     continue
-                ks = _lgdb_keys(c, f"日k:{code}")
-                if not ks:
-                    continue
-                latest_key = sorted(ks)[-1]
-                r = c.get(LGDB_URL, params={"cmd": "get", "t": latest_key, "json": "1"}, timeout=10.0)
-                v = r.json()
-                if isinstance(v, dict) and v.get("close") is not None:
-                    quote_by_symbol.setdefault(symbol, {"symbol": symbol, "last_price": float(v["close"]), "close": float(v["close"]), "name": v.get("name"), "src": "lgdb_daily"})
+                d = _lgdb_latest_daily(c, code)
+                if d:
+                    quote_by_symbol.setdefault(symbol, {
+                        "symbol": symbol, "last_price": d["close"], "close": d["close"],
+                        "prev_close": d["prev_close"], "quote_date": d["date"],
+                        "src": "lgdb_daily",
+                    })
     except Exception as e:  # noqa: BLE001
         logger.warning("LOF lgdb fallback failed: %s", e)
+
+    # LOF 名称: LGDB 行里有, 单独补 (下面 LOF 走一遍只取名称, 避免重复拉整根)
+    try:
+        with httpx.Client() as c:
+            for code in sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"])):
+                ex = "sh" if code[0] in "569" else ("bj" if code.startswith(("920", "43", "83", "87")) else "sz")
+                symbol = f"{code}.{ex.upper()}"
+                q = quote_by_symbol.get(symbol)
+                if isinstance(q, dict) and not q.get("name"):
+                    r = c.get(LGDB_URL, params={"cmd": "get", "t": f"日k:{code}:{date.today().strftime('%Y%m%d')}", "json": "1"}, timeout=5.0)
+                    v = r.json()
+                    if isinstance(v, dict) and v.get("name"):
+                        q["name"] = v["name"]
+    except Exception as e:  # noqa: BLE001
+        logger.debug("LOF name fill skipped: %s", e)
+
+    # 昨收缺失的标的 (如 ETF enriched 窄表无 prev_close): 向 LGDB 日k 补
+    try:
+        missing = []
+        for code in cfg["pool"]:
+            sym = f"{code}.SZ" if code[0] in "0123" else f"{code}.SH"
+            q = quote_by_symbol.get(sym)
+            if isinstance(q, dict) and q.get("prev_close") is None:
+                missing.append((code, sym))
+        if missing:
+            with httpx.Client() as c:
+                for code, sym in missing:
+                    d = _lgdb_latest_daily(c, code)
+                    if d and d["prev_close"] is not None:
+                        q = quote_by_symbol.get(sym)
+                        q["prev_close"] = d["prev_close"]
+                        q.setdefault("quote_date", d["date"])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("prev_close lgdb fill failed: %s", e)
 
     threshold = cfg["threshold"]
     items = []
@@ -211,6 +278,24 @@ def s10_premium(request: Request):
         if last is not None and nav:
             premium_pct = round((last - nav) / nav * 100, 2)
 
+        # 今日涨跌: 现价 vs 昨收。口径 = 交易所 pct_chg (LGDB 日k 的 pre_close),
+        # 因此 LOF 的现价已是当日价、昨收是前一日收, 比例对得上。
+        # 优先级: 实时通道给的 prev_close > LGDB 补的 prev_close;
+        # 只有「日线日期≠今天」时才算 (避免把旧收盘当今日涨跌幅)。
+        prev_close = q.get("prev_close") if isinstance(q, dict) else None
+        change_pct = None
+        today_str = date.today().isoformat()
+        quote_date = q.get("quote_date") if isinstance(q, dict) else None
+        fresh = quote_date is None or quote_date == today_str
+        raw_cp = q.get("change_pct") if isinstance(q, dict) else None
+        if fresh and raw_cp is not None:
+            # 行情通道口径是小数制 (0.0366 = 3.66%), 统一成百分数
+            change_pct = round(float(raw_cp) * 100, 2)
+        elif fresh and last is not None and prev_close:
+            change_pct = round((last / float(prev_close) - 1) * 100, 2)
+        if prev_close is not None:
+            prev_close = float(prev_close)
+
         if premium_pct is None:
             status = "stale" if stale else "no_data"
         elif code in cfg["warn"] and premium_pct > threshold:
@@ -225,6 +310,9 @@ def s10_premium(request: Request):
             "code": code,
             "name": name_by_symbol.get(symbol) or (q.get("name") if isinstance(q, dict) and q.get("name") else None),
             "last": last,
+            "prev_close": prev_close,
+            "change_pct": change_pct,
+            "quote_date": q.get("quote_date") if isinstance(q, dict) else None,
             "nav": nav,
             "nav_date": nav_info["date"] if nav_info else None,
             "premium_pct": premium_pct,

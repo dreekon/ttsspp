@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""LGDB 日K 扩展字段回补 -> TSP kline_daily_ext (新表, 不改动 kline_daily)。
+
+背景
+----
+TSP 的 kline_daily 只有 symbol/date/open/high/low/close/volume/amount/quote_ts，
+而 LGDB 日k 有 20 个字段。本脚本把 TSP **原本没有** 的 12 个字段单独落到新表
+`kline_daily_ext`，关联键 (symbol, date)，与 kline_daily 完全一致：
+    SELECT ... FROM kline_daily d
+    LEFT JOIN kline_daily_ext e USING (symbol, date)
+原表结构零改动，官方升级不会冲突。
+
+单位契约 (实测确认, 2026-10-21)
+-------------------------------
+LGDB volume 单位=股, TSP kline_daily/kline_minute 单位=手, 恒定相差 100x。
+LGDB amount 与 TSP amount 一致。
+本表额外给出 volume_hand = LGDB volume/100，与 kline_daily.volume 同口径，
+避免使用者误用。
+
+用法
+----
+    python lgdb_daily_ext_backfill.py 2026-10-21                # 单日
+    python lgdb_daily_ext_backfill.py 2000-01-04 2026-10-21     # 区间
+    python lgdb_daily_ext_backfill.py --dates 2026-10-20,2026-10-21
+    python lgdb_daily_ext_backfill.py 2026-10-21 --limit 50     # 冒烟
+    python lgdb_daily_ext_backfill.py 2026-10-21 --dry-run
+
+幂等: 按 (symbol, date) 去重，重跑覆盖同分区，不会产生重复行。
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, timedelta
+from pathlib import Path
+
+import httpx
+import polars as pl
+import threading
+
+LGDB_URL = "http://10.10.10.15:7899"
+TABLE = "kline_daily_ext"          # 股票（与 kline_daily 对齐）
+ETF_TABLE = "kline_etf_daily_ext"  # ETF（与 kline_etf_daily 对齐）
+FUND_TABLE = "kline_fund_daily_ext"  # LOF/封闭基金（TSP 无对应日K表）
+WORKERS = 12
+
+# LGDB 有、TSP kline_daily 没有的字段（date/code/name/open/high/low/close/
+# volume/amount 原表已有；name 走 instruments 维表不重复存）
+EXT_FIELDS = [
+    "pre_close",
+    "turnover",
+    "pct_chg",
+    "amplitude",
+    "is_st",
+    "vol_ratio",
+    "total_share",
+    "float_share",
+    "total_mv",
+    "float_mv",
+    "pe_ttm",
+    "pb",
+]
+
+SCHEMA = {
+    "symbol": pl.Utf8,        # 与 kline_daily.symbol 完全一致 (000001.SZ)
+    "date": pl.Date,          # 与 kline_daily.date 一致
+    "pre_close": pl.Float64,  # 昨收(元)
+    "turnover": pl.Float64,   # 换手率(%)
+    "pct_chg": pl.Float64,    # 涨跌幅(%)
+    "amplitude": pl.Float64,  # 振幅(%)
+    "is_st": pl.Boolean,      # 是否 ST
+    "vol_ratio": pl.Float64,  # 量比
+    "total_share": pl.Int64,  # 总股本(股)
+    "float_share": pl.Int64,  # 流通股本(股)
+    "total_mv": pl.Int64,     # 总市值(元)
+    "float_mv": pl.Int64,     # 流通市值(元)
+    "pe_ttm": pl.Float64,     # 市盈率TTM
+    "pb": pl.Float64,         # 市净率
+    "volume_hand": pl.Float64,  # = LGDB volume/100，与 kline_daily.volume 同口径
+    "source": pl.Utf8,        # 来源标记 lgdb
+}
+
+INT_FIELDS = ("total_share", "float_share", "total_mv", "float_mv")
+
+_TLS = threading.local()
+
+
+def _client() -> httpx.Client:
+    """线程本地 httpx client。
+
+    httpx.Client 的连接池不是线程安全的：多线程共用同一个 Client 会抛
+    `[Errno 9] Bad file descriptor`（本脚本实测踩到）。每个线程持有自己的
+    Client，避免竞争。
+    """
+    c = getattr(_TLS, "client", None)
+    if c is None:
+        c = httpx.Client(
+            timeout=httpx.Timeout(15.0, read=120.0),
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=8),
+        )
+        _TLS.client = c
+    return c
+
+
+def resolve_data_dir() -> Path:
+    """定位 TSP data 目录。"""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from app.config import settings  # type: ignore
+
+        return Path(settings.data_dir)
+    except Exception:  # noqa: BLE001
+        here = Path(__file__).resolve()
+        for up in here.parents:
+            cand = up / "data"
+            if (cand / "kline_daily").is_dir():
+                return cand
+        raise SystemExit("找不到 TSP data 目录，请检查运行位置")
+
+
+def load_symbol_sets(data_dir: Path) -> tuple[set[str], set[str]]:
+    """读 TSP 股票/ETF 的 symbol 全集，用于把 LGDB 的记录分流。
+
+    LGDB 的 `日k` 表把股票、ETF、LOF 混在一起（同一天 7584 条里，
+    股票仅 ~5567），必须按 TSP 已有表归类，不能凭代码段猜。
+    """
+    def _all_symbols(sub: str) -> set[str]:
+        root = data_dir / sub
+        out: set[str] = set()
+        if not root.is_dir():
+            return out
+        for part in root.glob("date=*/part.parquet"):
+            try:
+                out.update(
+                    pl.read_parquet(part, columns=["symbol"])["symbol"].to_list()
+                )
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+
+    return _all_symbols("kline_daily"), _all_symbols("kline_etf_daily")
+
+
+def classify(symbol: str, stocks: set[str], etfs: set[str]) -> str:
+    """返回 'stock' / 'etf' / 'fund'。"""
+    if symbol in stocks:
+        return "stock"
+    if symbol in etfs:
+        return "etf"
+    return "fund"
+
+
+def bare_to_symbol(code: str) -> str:
+    """裸码 -> TSP symbol。北交所 920*/43*/83*/87*/88* -> BJ。"""
+    c = str(code).strip()
+    if "." in c:
+        return c
+    if c.startswith(("920", "43", "83", "87", "88")):
+        return f"{c}.BJ"
+    if c.startswith(("6", "5", "9")):
+        return f"{c}.SH"
+    if c.startswith(("0", "1", "2", "3")):
+        return f"{c}.SZ"
+    return f"{c}.SZ"
+
+
+def lgdb_vals(key: str) -> list[dict]:
+    r = _client().get(LGDB_URL, params={"cmd": "vals", "t": key, "json": "1"})
+    r.raise_for_status()
+    data = r.json()
+    return data if isinstance(data, list) else [data]
+
+
+def fetch_symbol_day(symbol_bare: str, ymd: str) -> list[dict]:
+    """取某股某日(LGDB 键为 yyyymmdd)的扩展字段。"""
+    try:
+        rows = lgdb_vals(f"日k:{symbol_bare}:{ymd}")
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    sym = bare_to_symbol(symbol_bare)
+    for v in rows:
+        if not isinstance(v, dict):
+            continue
+        d = str(v.get("date") or "")
+        if len(d) != 8:
+            continue
+        rec: dict = {
+            "symbol": sym,
+            "date": f"{d[0:4]}-{d[4:6]}-{d[6:8]}",
+            # LGDB volume 单位=股；TSP 用"手"且为整数。用 round 而非截断，
+            # 避免 151781 股 -> 151780 手 这类 ±1 手误差。
+            "volume_hand": round(float(v.get("volume") or 0) / 100.0),
+            "source": "lgdb",
+        }
+        for f in EXT_FIELDS:
+            val = v.get(f)
+            if f in INT_FIELDS:
+                rec[f] = int(val) if val is not None else None
+            elif f == "is_st":
+                rec[f] = bool(val) if val is not None else None
+            else:
+                rec[f] = float(val) if val is not None else None
+        out.append(rec)
+    return out
+
+
+def symbols_for_day(ymd: str, limit: int | None = None) -> list[str]:
+    """从 LGDB 日k 全表 keys 解析某日所有代码（单次请求，约 2000 万键）。
+
+    全表 keys 拉一次约 14s，因此结果按项目根缓存到 data/.cache 下，
+    批量回补时只付一次代价。
+    """
+    idx = _load_daily_index()
+    codes = idx.get(ymd, [])
+    return codes[:limit] if limit else codes
+
+
+_DAILY_INDEX: dict[str, list[str]] | None = None
+
+
+def _load_daily_index() -> dict[str, list[str]]:
+    """date(YYYYMMDD) -> [code, ...]，优先读磁盘缓存。"""
+    global _DAILY_INDEX
+    if _DAILY_INDEX is not None:
+        return _DAILY_INDEX
+
+    cache = _index_cache_path()
+    if cache.is_file():
+        try:
+            import json as _json
+
+            with cache.open(encoding="utf-8") as f:
+                _DAILY_INDEX = _json.load(f)
+            print(f"  复用日期索引缓存: {cache} ({len(_DAILY_INDEX)} 天)")
+            return _DAILY_INDEX
+        except Exception:  # noqa: BLE001
+            pass
+
+    print("  拉取 LGDB 日k 全表 keys 构建日期索引（约 14s）...")
+    r = _client().get(
+        LGDB_URL, params={"cmd": "keys", "t": "日k", "json": "1"}, timeout=600.0
+    )
+    r.raise_for_status()
+    idx: dict[str, list[str]] = {}
+    for k in r.json():
+        if not isinstance(k, str):
+            continue
+        parts = k.split(":")
+        if len(parts) >= 3:
+            idx.setdefault(parts[2], []).append(parts[1])
+
+    _DAILY_INDEX = idx
+    try:
+        import json as _json
+
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with cache.open("w", encoding="utf-8") as f:
+            _json.dump(idx, f)
+    except Exception as e:  # noqa: BLE001
+        print(f"  索引缓存写入失败(不影响运行): {e}")
+    return idx
+
+
+def _index_cache_path() -> Path:
+    here = Path(__file__).resolve()
+    for up in here.parents:
+        if (up / "data").is_dir():
+            return up / "data" / ".cache" / "lgdb_daily_index.json"
+    return Path("/tmp/lgdb_daily_index.json")
+
+
+def write_partition(df: pl.DataFrame, out_dir: Path, d: str) -> int:
+    """写 date=YYYY-MM-DD/part.parquet；已存在则合并并按 (symbol,date) 去重。"""
+    part = out_dir / f"date={d}"
+    part.mkdir(parents=True, exist_ok=True)
+    target = part / "part.parquet"
+    df = df.with_columns(pl.col("date").str.to_date("%Y-%m-%d"))
+
+    def _normalize(frame: pl.DataFrame) -> pl.DataFrame:
+        """强制列集合与顺序对齐 SCHEMA，缺失列补 null。"""
+        for col, dtype in SCHEMA.items():
+            if col not in frame.columns:
+                frame = frame.with_columns(pl.lit(None, dtype=dtype).alias(col))
+        frame = frame.select(list(SCHEMA.keys()))
+        return frame.cast(SCHEMA)
+
+    df = _normalize(df)
+    if target.exists():
+        old = _normalize(pl.read_parquet(target))
+        df = pl.concat([old, df], how="vertical_relaxed")
+    df = df.unique(subset=["symbol", "date"], keep="last")
+    df = df.sort("symbol")
+    df.write_parquet(target)
+    return df.height
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("start", nargs="?", help="起始日期 YYYY-MM-DD")
+    ap.add_argument("end", nargs="?", help="结束日期 YYYY-MM-DD")
+    ap.add_argument("--dates", help="逗号分隔的具体日期")
+    ap.add_argument("--limit", type=int, default=None, help="每期只取前 N 只(冒烟)")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--workers", type=int, default=WORKERS, help="每天内 symbol 并发")
+    ap.add_argument("--day-workers", type=int, default=6, help="日期级并发数")
+    args = ap.parse_args()
+
+    data_dir = resolve_data_dir()
+    out_dir = data_dir / TABLE
+    stock_set, etf_set = load_symbol_sets(data_dir)
+    print(f"data_dir = {data_dir}")
+    print(f"out      = {out_dir} (股票) / {ETF_TABLE} (ETF) / {FUND_TABLE} (LOF基金)")
+    print(f"TSP 股票 {len(stock_set)} 只, ETF {len(etf_set)} 只")
+
+    dates: list[str] = []
+    if args.dates:
+        dates = [d.strip() for d in args.dates.split(",") if d.strip()]
+    elif args.start:
+        d0 = date.fromisoformat(args.start)
+        d1 = date.fromisoformat(args.end) if args.end else d0
+        cur = d0
+        while cur <= d1:
+            if cur.weekday() < 5:
+                dates.append(cur.strftime("%Y-%m-%d"))
+            cur += timedelta(days=1)
+    else:
+        dates = [date.today().strftime("%Y-%m-%d")]
+
+    print(f"dates = {len(dates)} 个: {dates[:3]}{'...' if len(dates) > 3 else ''}")
+
+    grand = 0
+
+    def _process_day(d: str) -> tuple[str, int, int, dict]:
+        """处理一天，返回 (day, total, fails, {kind: written})。"""
+        ymd = d.replace("-", "")
+        codes = symbols_for_day(ymd, args.limit)
+        if not codes:
+            return d, 0, 0, {}
+        rows: list[dict] = []
+        fails = 0
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            futs = [pool.submit(fetch_symbol_day, c, ymd) for c in codes]
+            for fut in as_completed(futs):
+                try:
+                    rows.extend(fut.result())
+                except Exception:  # noqa: BLE001
+                    fails += 1
+        if not rows:
+            return d, 0, fails, {}
+
+        df = pl.DataFrame(rows)
+        if args.dry_run:
+            cls = [classify(s, stock_set, etf_set) for s in df["symbol"].to_list()]
+            dist = {k: cls.count(k) for k in ("stock", "etf", "fund")}
+            return d, df.height, fails, dist
+
+        cls_map = {s: classify(s, stock_set, etf_set) for s in df["symbol"].unique()}
+        written = {"stock": 0, "etf": 0, "fund": 0}
+        for kind, tbl in (("stock", TABLE), ("etf", ETF_TABLE), ("fund", FUND_TABLE)):
+            syms = [s for s, k in cls_map.items() if k == kind]
+            if not syms:
+                continue
+            sub = df.filter(pl.col("symbol").is_in(syms))
+            written[kind] = write_partition(sub, data_dir / tbl, d)
+        return d, df.height, fails, written
+
+    # 日期级并发：每天内部仍是 symbol 级并发，两者相乘可打满 LGDB。
+    # 写盘按天独立分区，互不冲突，因此可以安全并发。
+    day_workers = max(1, min(8, args.day_workers))
+    print(f"并发: {day_workers} 天 x {args.workers} 只")
+    t_start = time.time()
+    n_done = 0
+    with ThreadPoolExecutor(max_workers=day_workers) as dpool:
+        futs = {dpool.submit(_process_day, d): d for d in dates}
+        for fut in as_completed(futs):
+            d = futs[fut]
+            try:
+                d_, total, fails, info = fut.result()
+            except Exception as e:  # noqa: BLE001
+                print(f"{d}: FAILED {e!r}")
+                continue
+            n_done += 1
+            if total == 0:
+                print(f"{d}: 无数据", flush=True)
+                continue
+            grand += info.get("stock", 0)
+            elapsed = time.time() - t_start
+            eta = (len(dates) - n_done) / max(n_done / elapsed, 1e-9) / 60
+            print(
+                f"[{n_done}/{len(dates)}] {d}: total={total} fails={fails} "
+                f"{info} | {elapsed/60:.1f}min ETA {eta:.0f}min",
+                flush=True,
+            )
+
+    if not args.dry_run:
+        print(f"完成，股票扩展表累计写入 {grand} 行")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
