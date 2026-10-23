@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -142,6 +143,167 @@ def _memory_audit():
         logger.warning("memory_audit failed: %s", e)
 
 
+def _memory_sync():
+    """用户级记忆跨端体检 (每天 07:30)。
+
+    背景：用户级长期记忆存在两份且互不共享 ——
+      ~/.deepseek-harness/MEMORY.md（dsh-memory-palace 注入给 agent）
+      ~/.workbuddy/MEMORY.md（WorkBuddy 桌面版读取）
+    写在 A 里的偏好 B 侧 agent 看不到（2026-10-23 实测：两份零重复、完全互补，
+    「少用图表/语气正式/小鹤双拼」只在 WB 侧，导致 agent 输出形式长期靠猜）。
+
+    本任务只读：扫两份文件，报缺失主题/矛盾/陈旧/体积。**绝不修改任何文件** ——
+    与 memory_audit.py 同一红线，合并动作留给人或上层 agent。
+    报告落 scripts/trading/logs/memory_sync_<date>.log，有 FAIL 时推 wb_tasks 看板。
+    """
+    repo = os.path.dirname(os.path.dirname(BASE))
+    script = os.path.join(repo, "scripts", "ops", "memory_sync.py")
+    py = os.path.join(repo, "backend", ".venv", "bin", "python")
+    if not (os.path.isfile(script) and os.path.isfile(py)):
+        logger.warning("memory_sync 跳过: 脚本或解释器不存在 (%s)", script)
+        return
+    os.makedirs(LOGS, exist_ok=True)
+    day = datetime.now().strftime("%Y-%m-%d")
+    log_file = os.path.join(LOGS, "memory_sync_" + day + ".log")
+    env = dict(os.environ)
+    # launchd 托管的进程 HOME/PATH 不完整，expanduser 会展开到错误位置
+    env.setdefault("HOME", os.path.dirname(os.path.dirname(repo)))
+    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:" + env.get("PATH", "")
+    try:
+        proc = subprocess.run(
+            [py, script], cwd=repo, capture_output=True, text=True, timeout=300, env=env
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+        with open(log_file, "w", encoding="utf-8") as f:
+            f.write(out)
+        if proc.returncode == 0:
+            logger.info("memory_sync ok -> %s", log_file)
+            return
+        tail = "\n".join(out.strip().splitlines()[-30:])
+        logger.warning("memory_sync FAIL:\n%s", tail)
+        try:
+            from app.services.news_analysis import _push_wb
+
+            _push_wb(
+                "用户级记忆跨端体检 " + day,
+                "两份用户级记忆存在分歧/风险，详见 scripts/trading/logs/memory_sync_%s.log\n\n```\n%s\n```" % (day, tail),
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("memory_sync 推送失败: %s", e)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("memory_sync failed: %s", e)
+
+
+def _memory_review():
+    """记忆语义复核 L2 (每周一 08:00，接 L1 07:30 的报告)。
+
+    照 Hermes 的 L1(机械) + L2(智能) 双层：L1 脚本只能查「结构性」问题
+    （体积/失效路径/自称废弃），查不出「已过期但没自认废」的语义过时 ——
+    那需要读上下文判断，只能交给 LLM。
+
+    **节流（用户对 token 极敏感）**：
+      1. 只在 L1 有 P1/P2 或 WARN 时才调 LLM，全绿直接跳过；
+      2. 单次上限 max_tokens=1500，报告截断喂入；
+      3. 每周一次，不随会话触发。
+    **只出清单不改文件** —— 与 L1/L2 共同红线，落笔需人工确认。
+    """
+    repo = os.path.dirname(os.path.dirname(BASE))
+    log_dir = LOGS
+    today = datetime.now().strftime("%Y-%m-%d")
+    os.makedirs(log_dir, exist_ok=True)
+
+    # 1) 先跑 L1 拿机器可读结果
+    script = os.path.join(repo, "scripts", "ops", "memory_sync.py")
+    py = os.path.join(repo, "backend", ".venv", "bin", "python")
+    if not (os.path.isfile(script) and os.path.isfile(py)):
+        logger.warning("memory_review 跳过: L1 脚本或解释器不存在")
+        return
+    env = dict(os.environ)
+    env.setdefault("HOME", os.path.dirname(os.path.dirname(repo)))
+    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:" + env.get("PATH", "")
+    try:
+        proc = subprocess.run(
+            [py, script, "--json"], cwd=repo, capture_output=True, text=True, timeout=300, env=env
+        )
+        l1 = json.loads(proc.stdout or "{}")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("memory_review: L1 执行/解析失败，跳过 LLM: %s", e)
+        return
+
+    # 2) 节流闸门：全绿不调 LLM
+    l1_items = l1.get("l1") or []
+    p12 = [x for x in l1_items if x.get("level") in ("P1", "P2")]
+    warns = [x for x in l1.get("issues", []) if x.get("level") == "WARN"]
+    if not p12 and not warns:
+        logger.info("memory_review: L1 全绿 (P3=%d)，不调 LLM", len(l1_items))
+        return
+
+    # 3) 组 prompt（只喂摘要，不喂全文，控 token）
+    summary = {
+        "L1_P1P2": p12[:10],
+        "WARN": [w.get("detail") for w in warns][:10],
+        "主题缺口": {k: v for k, v in (l1.get("topics") or {}).items() if len(v) == 1},
+    }
+    prompt = (
+        "你是 TSP 项目的记忆治理员。下面是机械层(L1)扫出的问题清单，请做它做不了的"
+        "**语义判定**，输出 Markdown 待办清单：\n"
+        "1. 只挑「确实过期/会误导未来 agent」的条目，最多 5 条；\n"
+        "2. 每条格式：`文件:行号 → 问题 → 建议改法`；\n"
+        "3. 讲历史坑（含「曾/历史/已作废」等词）的条目**不要报**，它们在正确表达过去；\n"
+        "4. 没有真问题时直接输出 `无实质问题`，不要凑数。\n\n"
+        f"记忆文件位置：{repo}/AGENTS.md、{repo}/.workbuddy/memory/MEMORY.md\n\n"
+        f"L1 清单：\n```json\n{json.dumps(summary, ensure_ascii=False)[:4000]}\n```"
+    )
+
+    # 4) 调 LLM（复用面板「AI 设置」的 provider；未配置或失败则只落 L1）
+    #
+    # ⚠️ 必须用 stream_ai_text，不要用 generate_ai_text（2026-10-23 实测）。
+    # 当前 AI 网关 http://10.10.10.12:8326/v1 对**非流式**请求也强制返回
+    # content-type: text/event-stream（即使不传 stream 参数），OpenAI SDK 因此拿到
+    # 原始字符串而非 response 对象 → generate_ai_text 内部 `if not resp.choices`
+    # 抛 AttributeError: 'str' object has no attribute 'choices'。
+    # 这是网关与 SDK 的兼容差异，不是配置错误（ai_base_url / ai_api_key 均已正确）。
+    # 流式路径正常：实测 3.7s / 85 字，内容正确。
+    out_text = ""
+    try:
+        import asyncio
+
+        from app.services.ai_provider import ai_configured, stream_ai_text
+
+        if not ai_configured():
+            logger.info("memory_review: AI 未配置，跳过 L2（只落 L1 结果）")
+        else:
+            async def _collect() -> str:
+                parts: list[str] = []
+                async for piece in stream_ai_text(
+                    [{"role": "user", "content": prompt}],
+                    temperature=0.2,
+                    max_tokens=1500,
+                    timeout=180.0,
+                ):
+                    parts.append(piece)
+                return "".join(parts)
+
+            out_text = (asyncio.run(_collect()) or "").strip()
+    except Exception as e:  # noqa: BLE001
+        logger.info("memory_review: LLM 调用失败 (%s)，仅落 L1 结果", type(e).__name__)
+
+    log_file = os.path.join(log_dir, f"memory_review_{today}.log")
+    with open(log_file, "w", encoding="utf-8") as f:
+        f.write(f"# L2 语义复核 {today}\n\n## L1 摘要\n")
+        f.write(f"P1/P2 {len(p12)} 条, WARN {len(warns)} 条\n\n## L2 判定\n")
+        f.write(out_text or "(LLM 未启用或调用失败，仅 L1 结果)")
+    logger.info("memory_review -> %s", log_file)
+
+    if out_text and "无实质问题" not in out_text:
+        try:
+            from app.services.news_analysis import _push_wb
+
+            _push_wb(f"记忆语义复核 {today}", out_text[:3000])
+        except Exception as e:  # noqa: BLE001
+            logger.warning("memory_review 推送失败: %s", e)
+
+
 COLLECT_REPORT_PY = "/usr/bin/python3"
 
 
@@ -223,6 +385,10 @@ def register_trading_jobs(scheduler) -> None:
         ("tb_week_review", "sat", 10, 0, _week_review),
         # Agent 记忆/技能体检 (每周一 07:30，只读)
         ("tb_memory_audit", "mon", 7, 30, _memory_audit),
+        # 用户级记忆跨端体检 L1 (每天 07:30，只读；与 tb_memory_audit 不同日错开)
+        ("tb_memory_sync", "*", 7, 30, _memory_sync),
+        # 记忆语义复核 L2 (每周一 08:00，接 L1 报告；全绿不调 LLM 以省 token)
+        ("tb_memory_review", "mon", 8, 0, _memory_review),
     ]
     for jid, day, h, m, fn in jobs:
         scheduler.add_job(

@@ -97,3 +97,64 @@ cd ~/projects/tsp
 | `~/.hermes/skills` 18 个技能 | 引用了不存在的绝对路径（WARN，多为历史产物路径） | 低优先，随下次瘦身一起清理 |
 
 TSP 自身已归零：MEMORY.md 19.6 KB → 4.9 KB，陈旧引用 0，事实探活 11/11 通过。
+
+---
+
+## 七、用户级记忆跨端体检（2026-10-23 新增）
+
+### 7.1 问题：用户级记忆存在两份，互不共享
+
+| 文件 | 读者 | 体积（2026-10-23） |
+|---|---|---|
+| `~/.deepseek-harness/MEMORY.md` | dsh-memory-palace → 注入给 DSH agent | 1388 B / 6 条 |
+| `~/.workbuddy/MEMORY.md` | WorkBuddy 桌面版 | 4682 B / 21 条 |
+
+插件设计上把两者**刻意解耦**（`lib/index.js` 注释：「与 WorkBuddy 的 .workbuddy 解耦」）：
+`buddyWorkspaceMemoryDirs` 只桥接**项目级**目录（`.workbuddy/memory`），**用户级只认
+`userMemoryPath` 单值**。后果是写在 A 里的偏好，B 侧 agent 看不到。
+
+实测两份**零重复、完全互补**：DSH 6 条讲「怎么做事」，WB 15 条讲「环境与偏好」。
+其中「少用图表/语气正式/小鹤双拼/本机硬件」只在 WB 侧 → agent 输出形式长期靠猜，
+每次新会话都要用户重申，这正是「反复强调环境」痛点的根因之一。
+
+### 7.2 检查器：`scripts/ops/memory_sync.py`（只读）
+
+与 `memory_audit.py` 同一红线：**绝不修改任何记忆文件**，修复动作留给人或上层 agent。
+
+四类检查：
+
+1. **主题覆盖矩阵** —— 10 个主题 × 2 份文件，标出「仅某侧」的缺口；
+2. **体积** —— DSH 侧超 `userBudgetChars`（默认 8000B）即 FAIL，因为超出部分会被
+   「E 投影」静默截断 = 尾部记忆直接失效；≥85% 报 WARN；
+3. **陈旧标记** —— 高置信模式：上游示例端口 3018、NAS 旧路径 `/vol1/1000/appdata`、
+   已删的 `projects/trading`、已下线的 WorkBuddy 定时任务；
+4. **文件缺失/无条目**。
+
+```bash
+backend/.venv/bin/python scripts/ops/memory_sync.py          # 人类可读
+backend/.venv/bin/python scripts/ops/memory_sync.py --json   # 机器可读
+backend/.venv/bin/python scripts/ops/memory_sync.py --strict # 有 FAIL 退出码 1
+```
+
+### 7.3 调度
+
+| job id | 时点 | 说明 |
+|---|---|---|
+| `tb_memory_sync` | **每天 07:30** | 跨端体检；报告落 `scripts/trading/logs/memory_sync_<date>.log` |
+| `tb_memory_audit` | 每周一 07:30 | 既有：事实探活 + 陈旧引用 + 技能失效（不同日错开） |
+
+有 FAIL 时经 `_push_wb` 推 wb_tasks 看板。launchd 托管进程的 HOME/PATH 不完整，
+任务内已显式补齐（`expanduser` 否则会展开到错误位置）。
+
+### 7.4 为什么不做自动同步
+
+三方理由：
+
+1. `memory_audit.py` / `memory_sync.py` 的设计红线就是只读 —— 自动改写是治理事故；
+2. 插件对用户级记忆**明确禁止全量重整**（`memory_reorganize` 只适用于项目级，
+   且需「超预算 + 冷却 7 天」双门禁）；
+3. 两份文件都是用户手写，格式不同（WB 有 `##` 章节、DSH 是扁平条目），
+   自动合并的冲突策略难定，出错会覆盖真实内容。
+
+**当前策略：只报不改。** 需要合并时由人确认，或由上层 agent 用 `memory_note_user` 增补。
+若要升级为「单向补齐（WB → DSH，只追写不删改）」，须显式改本约定并留回滚备份。
