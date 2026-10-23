@@ -58,6 +58,10 @@ def _capture_minute_window(monkeypatch, tmp_path, local_dt: datetime, **kwargs) 
         captured.update(call_kwargs)
         return pl.DataFrame()
 
+    # 2026-10-23 上游 v0.3.13 (#494) 新增 _selected_minute_provider_name():
+    # 它对比 preferences.load() 的原始值与 getter 值来识别"静默回退"的失效源。
+    # 只 mock getter 会让 load() 读真实配置文件 → 误判 unavailable → 直接 return 0。
+    monkeypatch.setattr(kline_sync.preferences, "load", lambda: {"minute_data_provider": "tickflow"})
     monkeypatch.setattr(kline_sync.preferences, "get_minute_data_provider", lambda: "tickflow")
     monkeypatch.setattr(kline_sync.preferences, "get_minute_sync_segment_days", lambda: 20)
     monkeypatch.setattr(kline_sync, "_cleanup_null_datetime_minute", lambda repo, **kw: None)

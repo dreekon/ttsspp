@@ -151,6 +151,9 @@ def test_detail_kline_responses_use_configured_gzip(
 def test_free_tier_skips_tickflow_minute_fallback(monkeypatch, live):
     get_client = MagicMock(side_effect=AssertionError("must not call TickFlow"))
     monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
+    # 2026-10-23 上游 v0.3.13 (#494): _selected_minute_provider_name() 会对比
+    # preferences.load() 原值, 只 mock getter 会被误判为 unavailable。
+    monkeypatch.setattr("app.services.preferences.load", lambda: {"minute_data_provider": "tickflow"})
     monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
 
     response = _client(_DetailRepo(pl.DataFrame())).get(
@@ -165,6 +168,7 @@ def test_free_tier_skips_tickflow_minute_fallback(monkeypatch, live):
 
 def test_custom_minute_source_remains_available_without_tickflow_capability(monkeypatch):
     provider = MagicMock()
+    provider.config.datasets = {"minute": object()}
     provider.get_minute.return_value = _minute_rows(1)
     monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "custom")
     monkeypatch.setattr(
@@ -187,6 +191,7 @@ def test_custom_minute_source_remains_available_without_tickflow_capability(monk
 
 def test_failed_custom_source_does_not_fall_back_to_unsupported_tickflow(monkeypatch):
     provider = MagicMock()
+    provider.config.datasets = {"minute": object()}
     provider.get_minute.side_effect = RuntimeError("custom source unavailable")
     monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "custom")
     monkeypatch.setattr(
@@ -262,6 +267,9 @@ def test_pro_tier_keeps_tickflow_minute_fallback(monkeypatch):
     tickflow.klines.batch.side_effect = RuntimeError("upstream unavailable")
     get_client = MagicMock(return_value=tickflow)
     monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
+    # 2026-10-23 上游 v0.3.13 (#494): _selected_minute_provider_name() 会对比
+    # preferences.load() 原值, 只 mock getter 会被误判为 unavailable。
+    monkeypatch.setattr("app.services.preferences.load", lambda: {"minute_data_provider": "tickflow"})
     monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
 
     response = _client(_DetailRepo(pl.DataFrame()), capset).get(
@@ -277,6 +285,9 @@ def test_pro_tier_keeps_tickflow_minute_fallback(monkeypatch):
 def test_free_tier_skips_tickflow_index_minute_fallback(monkeypatch):
     get_client = MagicMock(side_effect=AssertionError("must not call TickFlow"))
     monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
+    # 2026-10-23 上游 v0.3.13 (#494): _selected_minute_provider_name() 会对比
+    # preferences.load() 原值, 只 mock getter 会被误判为 unavailable。
+    monkeypatch.setattr("app.services.preferences.load", lambda: {"minute_data_provider": "tickflow"})
     monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
 
     response = _client(_IndexRepo()).get(

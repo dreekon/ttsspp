@@ -39,10 +39,17 @@ def _minute_df(symbol: str = "600519.SH") -> pl.DataFrame:
 
 
 def _setup_custom_minute(monkeypatch, provider: object) -> None:
-    """统一 mock 自定义分钟源路由: preferences + provider_has_dataset + get_provider。"""
+    """统一 mock 自定义分钟源路由: preferences + provider_has_dataset + get_provider。
+
+    2026-10-23 上游 v0.3.13 (#494) 改了 provider 解析: `_resolve_minute_provider`
+    不再用 `provider_has_dataset()`，改为直读 `provider.config.datasets` 并 fail-closed
+    (自定义源缺 minute dataset 时报错而非静默回退 TickFlow)。故 mock provider 必须
+    提供 `config.datasets`，否则被判定为「未配置 minute 数据」而 written=0。
+    """
     monkeypatch.setattr(kline_sync.preferences, "get_minute_data_provider", lambda: "mock_src")
     monkeypatch.setattr("app.data_providers.custom.provider_has_dataset", lambda name, ds: True)
     monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: provider)
+    provider.config.datasets = {"daily", "minute", "full_minute"}
 
 
 def _run_sync(monkeypatch, data_dir: Path, asset_type: str, df: pl.DataFrame):

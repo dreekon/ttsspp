@@ -150,6 +150,10 @@ def test_intraday_rule_rejects_non_symbol_scope():
 
 def test_intraday_support_uses_capability_limits(monkeypatch):
     monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
+    # 2026-10-23 上游 v0.3.13 (#494): 新增 _selected_minute_provider_name(),
+    # 对比 preferences.load() 原值与 getter 值识别"静默回退"。只 mock getter 会让
+    # load() 读真实配置 → 误判为 unavailable → 能力判定失败。
+    monkeypatch.setattr("app.services.preferences.load", lambda: {"minute_data_provider": "tickflow"})
     capset = CapabilitySet({Cap.KLINE_MINUTE_BATCH: CapabilityLimits(batch=25, rpm=30)})
     support = intraday_monitor_support(capset)
     assert support["available"] is True
@@ -161,6 +165,10 @@ def test_intraday_support_uses_capability_limits(monkeypatch):
 
 
 def test_intraday_batch_provider_is_normalized_without_network(monkeypatch):
+    # 2026-10-23 上游 v0.3.13 (#494): 新增 _selected_minute_provider_name(),
+    # 对比 preferences.load() 原值与 getter 值识别"静默回退"。只 mock getter 会让
+    # load() 读真实配置 → 误判为 unavailable → 能力判定失败。
+    monkeypatch.setattr("app.services.preferences.load", lambda: {"minute_data_provider": "tickflow"})
     monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
 
     class FakeKlines:
