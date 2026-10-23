@@ -55,33 +55,154 @@ WIN_RATE_NOTE = {
 
 LGDB_URL = "http://10.10.10.15:7899"
 _NAV_TABLE = "基金净值"
-_NAV_CACHE: dict[str, dict] = {}   # {symbol(6位): {date, nav, acc_nav}}
+# 本地净值表 (首选数据源, 由采集脚本双写维护; LGDB 仅作回退)
+_NAV_LOCAL_PATH = Path(__file__).resolve().parents[3] / "data" / "fund_nav" / "part.parquet"
+_NAV_CACHE: dict[str, dict] = {}   # {code: {date, nav, acc_nav, src}}
 _NAV_CACHE_TS = 0.0
 _NAV_TTL = 600.0  # 净值日内不变, 10 分钟缓存足够
 
+# ── gtimg 实时行情 (ETF/LOF 盘中价) ─────────────────────────────
+# 背景 (2026-10-23 实测): fuyao snapshot_all 只返股票 (5578 条全是
+# 300/002/600/688/920 段), TickFlow 为 Free 档不支持实时行情 —
+# 两者都拿不到 ETF/LOF 盘中价。gtimg (qt.gtimg.cn) 可批量按代码返回
+# ETF/LOF 实时快照, 且自带交易所口径昨收, 正好补齐 S10 的现价与涨跌幅。
+_GTIMG_URL = "https://qt.gtimg.cn/q="
+_GTIMG_TTL = 3.0   # 盘中 3s 缓存: 页面轮询 30s, 多标签页共享一次请求
+_GTIMG_CACHE: dict[str, tuple[float, dict]] = {}   # {gtcode: (ts, {...})}
 
-def _lgdb_keys(client: httpx.Client, table: str) -> list | None:
-    try:
-        r = client.get(LGDB_URL, params={"cmd": "keys", "t": table, "json": "1"}, timeout=10.0)
-        r.raise_for_status()
-        return r.json()
-    except Exception as e:  # noqa: BLE001
-        logger.warning("LGDB keys %s failed: %s", table, e)
-        return None
 
+def _gtimg_fetch(gtcodes: list[str]) -> dict[str, dict]:
+    """批量拉 gtimg 实时快照 → {gtcode: {name,last,prev_close,change_pct,quote_ts,volume}}。
 
-def _load_navs() -> dict[str, dict]:
-    """LGDB 基金净值表 → {symbol(6位): {date, nav, acc_nav}}。进程内缓存 10min。"""
-    global _NAV_CACHE, _NAV_CACHE_TS
+    gtimg 响应用 GBK 编码 (中文名), 字段以 ~ 分隔; 关键下标:
+      [1]=名称 [3]=现价 [4]=昨收 [6]=成交量(手) [30]=时间戳(YYYYMMDDHHMMSS)
+      [31]=涨跌额 [32]=涨跌幅%。
+    失败返回 {} — 调用方据此保留其他数据源的现价, 不静默污染。
+    """
     now = time.time()
-    if _NAV_CACHE and now - _NAV_CACHE_TS < _NAV_TTL:
-        return _NAV_CACHE
+    out: dict[str, dict] = {}
+    need: list[str] = []
+    for g in gtcodes:
+        hit = _GTIMG_CACHE.get(g)
+        if hit and now - hit[0] < _GTIMG_TTL:
+            out[g] = hit[1]
+        else:
+            need.append(g)
+    if not need:
+        return out
+    try:
+        r = httpx.get(f"{_GTIMG_URL}{','.join(need)}", timeout=6.0,
+                      headers={"User-Agent": "Mozilla/5.0 (tsp-addon)"})
+        r.raise_for_status()
+        text = r.content.decode("gbk", errors="replace")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("gtimg 实时行情拉取失败: %s", e)
+        return out
+    for line in text.splitlines():
+        if '="' not in line:
+            continue
+        try:
+            head, body = line.split('="', 1)
+            g = head.split("v_")[-1].strip()
+            f = body.rstrip('";').split("~")
+            if len(f) < 33:
+                continue
+            last = float(f[3]) if f[3] else None
+            prev = float(f[4]) if f[4] else None
+            # 停牌/未开盘时 gtimg 现价可能为 0 或等于昨收且成交量为 0 —
+            # 仍返回真实值, 由调用方决定是否采信 (不在此处猜)
+            rec = {
+                "name": f[1] or None,
+                "last": last,
+                "prev_close": prev,
+                "change_pct": float(f[32]) if f[32] else None,
+                "quote_ts": f[30] or None,
+                "volume": float(f[6]) if f[6] else 0.0,
+            }
+            _GTIMG_CACHE[g] = (now, rec)
+            out[g] = rec
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+def _gtimg_code_for(code: str) -> str | None:
+    """6 位基金代码 → gtimg 代码。S10 全是场内 ETF/LOF。
+
+    交易所推断沿用本文件既有规则 (前导 5/6→沪, 0/1/2/3→深), 与页面其余口径一致。
+    """
+    from app.services.gtimg_minute import tsp_symbol_to_gtimg
+
+    return tsp_symbol_to_gtimg(code)
+
+
+def _lgdb_keys(client: httpx.Client, table: str, *, attempts: int = 3) -> list | None:
+    """LGDB keys 查询, 带重试。
+
+    10.10.10.15:7899 的 LGDB 桥会**间歇性返回空 body** (同一请求连发几次, 结果
+    在 68KB 正常 JSON 与 0 字节之间随机跳)。单次失败曾导致 S10 溢价页部分标的
+    拿不到昨收 → 「今日涨跌」列整列 null (10 只里 4 只), 且每轮轮询缺的还不是
+    同一批, 表现为涨跌幅忽有忽无。
+    """
+    last: Exception | None = None
+    for i in range(attempts):
+        try:
+            r = client.get(LGDB_URL, params={"cmd": "keys", "t": table, "json": "1"}, timeout=10.0)
+            r.raise_for_status()
+            if not r.text.strip():
+                last = ValueError("empty body")
+                continue
+            v = r.json()
+            if isinstance(v, list) and v:
+                return v
+            last = ValueError(f"unexpected payload: {str(v)[:60]}")
+        except Exception as e:  # noqa: BLE001
+            last = e
+        if i + 1 < attempts:
+            time.sleep(0.12 * (i + 1))
+    logger.warning("LGDB keys %s failed after %d attempts: %s", table, attempts, last)
+    return None
+
+
+def _load_navs_local() -> dict[str, dict]:
+    """本地净值表 data/fund_nav/part.parquet → {code: {date, nav, acc_nav, src}}。
+
+    只取每只代码的最新一条。文件不存在/为空返回 {} (调用方据此回退 LGDB)。
+    """
+    import polars as pl
+
+    p = _NAV_LOCAL_PATH
+    if not p.exists():
+        return {}
+    try:
+        df = pl.read_parquet(p)
+        if df.is_empty() or "code" not in df.columns:
+            return {}
+        df = (df.filter(pl.col("nav").is_not_null())
+                .sort(["code", "date"])
+                .unique(subset=["code"], keep="last"))
+        out: dict[str, dict] = {}
+        for r in df.to_dicts():
+            out[str(r["code"])] = {
+                "date": str(r["date"]),
+                "nav": float(r["nav"]),
+                "acc_nav": r.get("acc_nav"),
+                "src": r.get("source"),
+            }
+        return out
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取本地净值表失败 (%s): %s", p, e)
+        return {}
+
+
+def _load_navs_lgdb() -> dict[str, dict]:
+    """LGDB 基金净值表 → {code: {date, nav, acc_nav, src}} (回退路径)。"""
     out: dict[str, dict] = {}
     try:
         with httpx.Client() as c:
             keys = _lgdb_keys(c, _NAV_TABLE)
             if not isinstance(keys, list):
-                return _NAV_CACHE
+                return out
             # keys: ["基金净值:159915:2026-10-15", ...] — 每只取最新
             latest: dict[str, str] = {}
             for k in keys:
@@ -92,16 +213,74 @@ def _load_navs() -> dict[str, dict]:
                 if sym not in latest or day > latest[sym]:
                     latest[sym] = day
             for sym, day in latest.items():
-                r = c.get(LGDB_URL, params={"cmd": "get", "t": f"{_NAV_TABLE}:{sym}:{day}", "json": "1"}, timeout=10.0)
-                v = r.json()
+                # 净值是全池依赖 (缺一只整行溢价就空), 必须扛住桥的间歇返空
+                v = _lgdb_get(c, f"{_NAV_TABLE}:{sym}:{day}")
                 if isinstance(v, dict) and v.get("nav") is not None:
                     out[sym] = {"date": day, "nav": float(v["nav"]), "acc_nav": v.get("acc_nav"), "src": v.get("source")}
     except Exception as e:  # noqa: BLE001
-        logger.warning("load NAVs failed: %s", e)
+        logger.warning("load NAVs from LGDB failed: %s", e)
+    return out
+
+
+def _load_navs() -> dict[str, dict]:
+    """净值表 → {code: {date, nav, acc_nav, src}}。**本地优先, LGDB 回退**。
+
+    本地: data/fund_nav/part.parquet (由采集脚本双写维护), 读盘 <10ms。
+    LGDB: 10.10.10.15:7899「基金净值」表 — 降级为回退, 仅在本地缺失/为空时兜底。
+    进程内缓存 _NAV_TTL (净值日内不变)。
+    """
+    global _NAV_CACHE, _NAV_CACHE_TS
+    now = time.time()
+    if _NAV_CACHE and now - _NAV_CACHE_TS < _NAV_TTL:
+        return _NAV_CACHE
+
+    out = _load_navs_local()
+    src = "local"
+    if not out:
+        out = _load_navs_lgdb()
+        src = "lgdb"
+        if out:
+            logger.warning("本地净值表缺失/为空, 已回退 LGDB (共 %d 只)", len(out))
     if out:
         _NAV_CACHE = out
         _NAV_CACHE_TS = now
+        logger.debug("净值表加载完成 (source=%s, %d 只)", src, len(out))
     return _NAV_CACHE
+
+
+def _lgdb_get(client: httpx.Client, table: str, *, attempts: int = 3) -> dict | None:
+    """LGDB get 单键, 带重试 (桥会间歇性返空 body, 见 _lgdb_keys 注释)。"""
+    last: Exception | None = None
+    for i in range(attempts):
+        try:
+            r = client.get(LGDB_URL, params={"cmd": "get", "t": table, "json": "1"}, timeout=10.0)
+            r.raise_for_status()
+            if not r.text.strip():
+                last = ValueError("empty body")
+                continue
+            v = r.json()
+            if isinstance(v, dict) and v:
+                return v
+            last = ValueError(f"unexpected payload: {str(v)[:60]}")
+        except Exception as e:  # noqa: BLE001
+            last = e
+        if i + 1 < attempts:
+            time.sleep(0.12 * (i + 1))
+    logger.warning("LGDB get %s failed after %d attempts: %s", table, attempts, last)
+    return None
+
+
+def _lgdb_latest_row(client: httpx.Client, code: str) -> dict | None:
+    """LGDB「日k:{code}」字典序最后一根 = 最新交易日整行。取不到返回 None。
+
+    单独抽出共用: 名称回填只关心 name, 昨收回填关心 close/pre_close, 但两者都需要
+    「最新一根」这个动作 (先 keys 再取末键), 避免各自重复实现踩同一坑。
+    """
+    ks = _lgdb_keys(client, f"日k:{code}")
+    if not isinstance(ks, list) or not ks:
+        return None
+    v = _lgdb_get(client, sorted(ks)[-1])
+    return v if isinstance(v, dict) else None
 
 
 def _lgdb_latest_daily(client: httpx.Client, code: str) -> dict | None:
@@ -110,25 +289,17 @@ def _lgdb_latest_daily(client: httpx.Client, code: str) -> dict | None:
     用途: ①LOF 兜底现价时一并带上昨收; ②ETF enriched 缺 prev_close 时补昨收。
     LGDB 同一根日K自带的 pre_close 即交易所口径, 优先于本地推导。
     """
-    try:
-        ks = _lgdb_keys(client, f"日k:{code}")
-        if not isinstance(ks, list) or not ks:
-            return None
-        r = client.get(LGDB_URL, params={"cmd": "get", "t": sorted(ks)[-1], "json": "1"}, timeout=10.0)
-        v = r.json()
-        if not isinstance(v, dict) or v.get("close") is None:
-            return None
-        day = str(v.get("date") or "")
-        if len(day) == 8:  # LGDB 日期是 20261019 形态
-            day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
-        return {
-            "date": day,
-            "close": float(v["close"]),
-            "prev_close": float(v["pre_close"]) if v.get("pre_close") is not None else None,
-        }
-    except Exception as e:  # noqa: BLE001
-        logger.warning("LGDB 日k %s failed: %s", code, e)
+    v = _lgdb_latest_row(client, code)
+    if not isinstance(v, dict) or v.get("close") is None:
         return None
+    day = str(v.get("date") or "")
+    if len(day) == 8:  # LGDB 日期是 20261019 形态
+        day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    return {
+        "date": day,
+        "close": float(v["close"]),
+        "prev_close": float(v["pre_close"]) if v.get("pre_close") is not None else None,
+    }
 
 
 def _pick_nav(info: dict | None, today: date) -> tuple[dict | None, str | None]:
@@ -198,6 +369,44 @@ def s10_premium(request: Request):
 
     cfg = _s10_config()
 
+    # ── gtimg 实时快照: S10 唯一的 ETF/LOF 盘中价来源 ──────────────
+    # 必须放在 LOF 兜底与 LGDB 回填之前: gtimg 给的是盘中真价 + 交易所口径昨收,
+    # 优先级高于「昨日 enriched 收盘价」。拿不到的标的保持原状, 由后续 LGDB 兜底。
+    _gtimg_map: dict[str, dict] = {}
+    try:
+        _pool_codes = sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"]))
+        _code_to_gt = {c: _gtimg_code_for(c) for c in _pool_codes}
+        _gt_codes = [g for g in _code_to_gt.values() if g]
+        if _gt_codes:
+            _gtimg_map = _gtimg_fetch(_gt_codes)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("gtimg 快照整合失败 (保留其他源现价): %s", e)
+
+    for _code in sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"])):
+        _gt = _gtimg_code_for(_code) or None
+        _rec = _gtimg_map.get(_gt) if _gt else None
+        if not _rec or _rec.get("last") is None:
+            continue
+        _ex = "sh" if _code[0] in "569" else ("bj" if _code.startswith(("920", "43", "83", "87")) else "sz")
+        _sym = f"{_code}.{_ex.upper()}"
+        _q = quote_by_symbol.setdefault(_sym, {"symbol": _sym})
+        if isinstance(_q, dict):
+            # gtimg 覆盖现价/昨收/涨跌幅 — 这是盘中真实口径, 优先级最高
+            _q["last_price"] = _rec["last"]
+            _q["close"] = _rec["last"]
+            if _rec.get("prev_close"):
+                _q["prev_close"] = _rec["prev_close"]
+            if _rec.get("change_pct") is not None:
+                # gtimg 的 pct 已是百分数 (如 -1.12), 但下游按「小数制×100」处理,
+                # 故这里转成小数制, 与 fuyao 通道口径保持一致。
+                _q["change_pct"] = _rec["change_pct"] / 100.0
+            if _rec.get("name") and not _q.get("name"):
+                _q["name"] = _rec["name"]
+            # quote_date 标记为今天: 让下游 fresh 判定成立, 否则「今日涨跌」会被判过期而置空
+            _ts = str(_rec.get("quote_ts") or "")
+            if len(_ts) >= 8:
+                _q["quote_date"] = f"{_ts[:4]}-{_ts[4:6]}-{_ts[6:8]}"
+
     # LOF 兜底 (160723/501225 等场外 ETF-enriched 覆盖不到的): LGDB 日k 最新 close
     # 放在 items 计算前, 保证循环内可取到。昨收同表带出, 供「今日涨跌」列使用。
     try:
@@ -217,39 +426,50 @@ def s10_premium(request: Request):
     except Exception as e:  # noqa: BLE001
         logger.warning("LOF lgdb fallback failed: %s", e)
 
-    # LOF 名称: LGDB 行里有, 单独补 (下面 LOF 走一遍只取名称, 避免重复拉整根)
-    try:
-        with httpx.Client() as c:
-            for code in sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"])):
-                ex = "sh" if code[0] in "569" else ("bj" if code.startswith(("920", "43", "83", "87")) else "sz")
-                symbol = f"{code}.{ex.upper()}"
-                q = quote_by_symbol.get(symbol)
-                if isinstance(q, dict) and not q.get("name"):
-                    r = c.get(LGDB_URL, params={"cmd": "get", "t": f"日k:{code}:{date.today().strftime('%Y%m%d')}", "json": "1"}, timeout=5.0)
-                    v = r.json()
-                    if isinstance(v, dict) and v.get("name"):
-                        q["name"] = v["name"]
-    except Exception as e:  # noqa: BLE001
-        logger.debug("LOF name fill skipped: %s", e)
-
-    # 昨收缺失的标的 (如 ETF enriched 窄表无 prev_close): 向 LGDB 日k 补
-    try:
-        missing = []
-        for code in cfg["pool"]:
-            sym = f"{code}.SZ" if code[0] in "0123" else f"{code}.SH"
-            q = quote_by_symbol.get(sym)
-            if isinstance(q, dict) and q.get("prev_close") is None:
-                missing.append((code, sym))
-        if missing:
+    # ── LGDB 日k「最新一根」按代码取一次, 名称与昨收回填共用 ──────────
+    # 两处都需要最新一根, 却曾各自查一遍 keys (日k 表每只 3600+ 键 ≈ 200KB),
+    # 且名称回填曾用 f"日k:{code}:{今天}" 硬拼当日键 —— LGDB 是历史库, 当日键
+    # 必然不存在, 返回 [] 被 _lgdb_get 判失败并重试 3 次(含退避), 单只白烧 ~0.5s。
+    # 这里一次取齐, 两边都从 _latest_rows 里读。
+    _latest_rows: dict[str, dict] = {}
+    _need_codes: set[str] = set()
+    for code in sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"])):
+        ex = "sh" if code[0] in "569" else ("bj" if code.startswith(("920", "43", "83", "87")) else "sz")
+        q = quote_by_symbol.get(f"{code}.{ex.upper()}")
+        if not isinstance(q, dict):
+            continue
+        # 只补真正缺的: 名称或昨收任一为空才去查 (多数标的 enriched 已齐, 不该白查)
+        if not q.get("name") or (code in cfg["pool"] and q.get("prev_close") is None):
+            _need_codes.add(code)
+    if _need_codes:
+        try:
             with httpx.Client() as c:
-                for code, sym in missing:
-                    d = _lgdb_latest_daily(c, code)
-                    if d and d["prev_close"] is not None:
-                        q = quote_by_symbol.get(sym)
-                        q["prev_close"] = d["prev_close"]
-                        q.setdefault("quote_date", d["date"])
-    except Exception as e:  # noqa: BLE001
-        logger.warning("prev_close lgdb fill failed: %s", e)
+                for code in sorted(_need_codes):
+                    row = _lgdb_latest_row(c, code)
+                    if isinstance(row, dict):
+                        _latest_rows[code] = row
+        except Exception as e:  # noqa: BLE001
+            logger.debug("LGDB latest row batch skipped: %s", e)
+
+    # LOF 名称回填 (LGDB 日k 行自带 name)
+    for code, row in _latest_rows.items():
+        ex = "sh" if code[0] in "569" else ("bj" if code.startswith(("920", "43", "83", "87")) else "sz")
+        q = quote_by_symbol.get(f"{code}.{ex.upper()}")
+        if isinstance(q, dict) and not q.get("name") and row.get("name"):
+            q["name"] = row["name"]
+
+    # 昨收回填 (ETF enriched 窄表可能缺 prev_close; LGDB 同一根的 pre_close 即交易所口径)
+    for code in cfg["pool"]:
+        sym = f"{code}.SZ" if code[0] in "0123" else f"{code}.SH"
+        q = quote_by_symbol.get(sym)
+        row = _latest_rows.get(code)
+        if isinstance(q, dict) and q.get("prev_close") is None and isinstance(row, dict):
+            if row.get("pre_close") is not None:
+                q["prev_close"] = float(row["pre_close"])
+                day = str(row.get("date") or "")
+                if len(day) == 8:
+                    day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+                q.setdefault("quote_date", day)
 
     threshold = cfg["threshold"]
     items = []

@@ -66,6 +66,11 @@ def test_required_scope_mapping():
     assert f("GET", "/api/backtest/candidates") == "read:analysis"
     assert f("POST", "/api/backtest/run") == "run:backtest"
     assert f("POST", "/api/backtest/strategy/run") == "run:backtest"
+    # 二开: S10 溢价快照归行情读面; 池配置(/config)属管理面, 不得被前缀规则连带命中
+    assert f("GET", "/api/s10/premium") == "read:market"
+    assert f("GET", "/api/s10/config") is None
+    assert f("POST", "/api/s10/config") is None
+    assert f("GET", "/api/s10/history") is None
     assert f("GET", "/api/paper/overview") == "paper:trade"
     assert f("POST", "/api/paper/orders") == "paper:trade"
     assert f("GET", "/api/settings/api-tokens") is None          # Token 管理本身不开放

@@ -83,6 +83,9 @@ EXPECTED_OPEN_ENDPOINTS: set[str] = {
     "POST /api/screener/run_preset",
     # 二开扩展 (app/custom/wb_tasks.py): WorkBuddy 定时任务报告推送, scope=push:wb
     "POST /api/wb/tasks",
+    # 二开扩展 (app/api/s10_premium.py): S10 溢价快照, scope=read:market。
+    # 只开 /premium; /api/s10/config 属管理面 (池阈值/强弱档名单) 刻意不开放。
+    "GET /api/s10/premium",
     "GET /api/screener/strategies",
     "GET /api/strategies",
     "GET /api/strategies/ai/status",

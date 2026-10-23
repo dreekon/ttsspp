@@ -255,7 +255,7 @@ APScheduler 默认 15:35 CST 自动:拉日 K → 重算 enriched 表 → 跑监�
 
 | scope | 能力 |
 | :--- | :--- |
-| `read:market` | 标的搜索 / 日K / 分时 / 指数 / 市场快照 (默认勾选) |
+| `read:market` | 标的搜索 / 日K / 分时 / 指数 / 市场快照 / S10 溢价快照 (默认勾选) |
 | `read:ext` | 扩展表 rows / values / schema 查询 |
 | `write:ext` | 向**已配置的**扩展表程序化写入行数据 (`POST /api/ext-data/{id}/ingest`) |
 | `read:analysis` | 策略清单与结果 / 回测报告 / 市场环境 / 告警 |

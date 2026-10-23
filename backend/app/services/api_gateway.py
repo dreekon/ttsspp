@@ -33,6 +33,12 @@ _RULES: list[tuple[str, str, str]] = [
     ("GET", "/api/index/minute", "read:market"),
     ("GET", "/api/overview/market", "read:market"),
     ("GET", "/api/screener/market-snapshot", "read:market"),
+    # 二开扩展 (app/api/s10_premium.py): S10 ETF/LOF 溢价快照 = 现价聚合 + 净值派生,
+    # 纯行情读语义, 故归 read:market。
+    # 刻意只开 /premium 全路径, 不开 /api/s10 前缀: /config 的 GET(池配置回显) 与
+    # POST(改 preferences) 属管理面, 不能让行情 Token 触及。前缀匹配语义是
+    # path == prefix or path.startswith(prefix + "/"), 故本条不会连带命中 /api/s10/config。
+    ("GET", "/api/s10/premium", "read:market"),
     # read:ext — 扩展数据读取 (Key 状态子路径除外, 属管理面)
     ("GET", "/api/ext-data/schema-all", "read:ext"),
     ("GET", "/api/ext-data/schema/", "read:ext"),

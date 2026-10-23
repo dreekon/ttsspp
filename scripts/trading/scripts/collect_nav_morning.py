@@ -104,8 +104,45 @@ def collect_nav(client, dry_run=False):
         time.sleep(1)  # 礼貌间隔
 
     write_rows(client, spec_for("etf_nav"), rows, dry_run=dry_run)
+    # 双写本地 parquet: S10 溢价页读本地 (读盘 ~2ms), LGDB 降级为回退 (2026-10-23)
+    if rows and not dry_run:
+        try:
+            _write_local_nav(rows)
+            log.info(f"本地净值表已更新: {len(rows)} 行")
+        except Exception as e:
+            log.warning(f"本地净值写入失败 (LGDB 已写, 回退可用): {e}")
     log.info(f"净值采集完成: {n}/{len(S8_CODES)} 只更新")
     return n
+
+
+def _write_local_nav(rows: list[dict]) -> None:
+    """把本次采集行并入本地 data/fund_nav/part.parquet (按 code+date 去重保最新)。
+
+    与 LGDB 表保持同一份内容, 只是把唯一存储变成「本地主 + LGDB 备」。
+    读侧 (app/api/s10_premium.py::_load_navs) 本地优先, 本地空才回退 LGDB。
+    """
+    import polars as pl
+    from pathlib import Path
+
+    p = Path(TSP_HOME) / "data" / "fund_nav" / "part.parquet"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    new = pl.DataFrame(rows, schema_overrides={
+        "code": pl.Utf8, "date": pl.Utf8, "nav": pl.Float64,
+        "acc_nav": pl.Float64, "source": pl.Utf8, "created_at": pl.Utf8,
+    }).with_columns(pl.col("date").str.to_date("%Y-%m-%d"))
+
+    if p.exists():
+        old = pl.read_parquet(p)
+        if "date" in old.columns and old.schema["date"] != pl.Date:
+            old = old.with_columns(pl.col("date").cast(pl.Utf8).str.to_date("%Y-%m-%d"))
+        merged = pl.concat([old, new], how="diagonal_relaxed")
+    else:
+        merged = new
+    merged = merged.sort(["code", "date"]).unique(subset=["code", "date"], keep="last")
+
+    tmp = p.with_suffix(".parquet.tmp")
+    merged.write_parquet(tmp)
+    tmp.replace(p)  # 原子替换, 避免读侧读到半个文件
 
 
 def main(dry_run=False):
