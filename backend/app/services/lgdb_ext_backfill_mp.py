@@ -116,10 +116,11 @@ def worker(args_tuple):
             strict=False,
         )
         cls_map = {s: base.classify(s, stock_set, etf_set) for s in df["symbol"].unique()}
+        # 2026-10-23: kline_fund_daily_ext 已废弃, base.classify 不再返回 "fund",
+        # LOF/封闭基金统一进 kline_etf_daily_ext (与主体 kline_etf_daily 对齐)。
         for kind, tbl in (
             ("stock", base.TABLE),
             ("etf", base.ETF_TABLE),
-            ("fund", base.FUND_TABLE),
         ):
             syms = [s for s, k in cls_map.items() if k == kind]
             if not syms:

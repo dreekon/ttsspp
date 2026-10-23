@@ -4,7 +4,7 @@
 
 问题（2026-10-22 实测）
 -----------------------
-`kline_etf_daily_ext` / `kline_fund_daily_ext` 的 symbol 分类依据是 TSP 现有
+`kline_etf_daily_ext` 的 symbol 分类依据是 TSP 现有
 `kline_daily`（股票）与 `kline_etf_daily`（ETF）的 symbol 全集。但：
 
   - `kline_etf_daily` 只有 2025-09-11 起的 264 个分区，
@@ -12,9 +12,6 @@
   - 加上部分早期 ETF 确实被 TSP 混收进过 `kline_daily`，
 
 结果：
-  * 2000-2013 年的 `kline_fund_daily_ext` **100% 与 kline_daily 重叠**
-    （即整段其实都是股票，被错打进了基金表）
-  * 2014 年 24.8% 重叠，2015 年后归零
   * `kline_etf_daily_ext` 抽样 3.6% 与 kline_daily 重叠
 
 处理原则
@@ -42,7 +39,8 @@ from pathlib import Path
 import polars as pl
 
 STOCK = "kline_daily"
-TARGETS = ["kline_etf_daily_ext", "kline_fund_daily_ext"]
+# 2026-10-23: kline_fund_daily_ext 已废弃, LOF 并入 kline_etf_daily_ext
+TARGETS = ["kline_etf_daily_ext"]
 
 
 def resolve_data_dir() -> Path:

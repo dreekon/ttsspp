@@ -2,25 +2,16 @@
 # -*- coding: utf-8 -*-
 """从 LGDB 补建 LOF 日K（写入 kline_daily）与 ETF 历史日K（写入 kline_etf_daily）。
 
-为什么 LOF 进 kline_daily 而不是 kline_etf_daily
+LOF 现在也进 kline_etf_daily（2026-10-23 变更）
 ------------------------------------------------
-TSP 的资产分流在 `tickflow/repository.py::resolve_asset_type`：
+原先 LOF 写 kline_daily，因为 `instruments_etf` 只有纯 ETF，LOF 被判为 "stock"。
+**2026-10-23 起 383 只 LOF 已并入 `instruments_etf`**（`asset_type="etf"`），
+`resolve_asset_type` 对 LOF 返回 "etf"，主体日K 已迁到 `kline_etf_daily`，
+扩展字段统一到 `kline_etf_daily_ext`。
 
-    if symbol in get_etf_symbol_set():   return "etf"     # 来自 instruments_etf
-    if symbol in get_index_symbol_set(): return "index"
-    return "stock"
-
-`instruments_etf` 维表只有 1754 只纯 ETF（前缀 158/159/510-589），
-**LOF（160xxx/501xxx 等）不在其中**，因此 LOF 一律被判为 "stock"，
-读取走 `get_daily()` → `kline_daily`。
-
-后果：即便把 LOF 写进 `kline_etf_daily`，读取路径也不会去那儿，数据等于不可见。
-（当前 `s10_premium.py` 之所以要对 LOF 做 LGDB 实时兜底，根因就是 TSP 没有
- LOF 的原生数据路径。）
-
-所以：
-    290 只 LOF   -> 写入 kline_daily（不改任何代码即可被读到）
-    ETF 2005-2025 -> 写入 kline_etf_daily（ETF 本来就能正确识别为 etf）
+故 LOF 与 ETF 现在同表：
+    LOF + ETF 2005-至今 -> 写入 kline_etf_daily
+    两者的 ext           -> 写入 kline_etf_daily_ext
 
 写入口径（与两表既有分区逐字对齐）
 --------------------------------
@@ -53,9 +44,10 @@ import httpx
 import polars as pl
 
 LGDB_URL = "http://10.10.10.15:7899"
-STOCK_T = "kline_daily"
-ETF_T = "kline_etf_daily"
-FUND_EXT = "kline_fund_daily_ext"
+STOCK_T = "kline_daily"   # 股票
+ETF_T = "kline_etf_daily"   # ETF + LOF (2026-10-23 起)
+# 2026-10-23: kline_fund_daily_ext 已废弃, LOF 并入 instruments_etf 后
+# 其扩展字段统一走 kline_etf_daily_ext (与主体 kline_etf_daily 对齐)
 ETF_EXT = "kline_etf_daily_ext"
 
 SCHEMA = {
@@ -177,9 +169,11 @@ def write_into(data_dir: Path, table: str, by_day: dict[str, list[dict]],
 
 def run(data_dir: Path, kind: str, dry_run: bool) -> None:
     idx = load_index()
+    # 2026-10-23: LOF 已并入 etf 维表, 主体与 ext 都走 ETF 表 → 与 etf 分支同表。
+    # symbol 来源: LOF 的 ext 已在 kline_etf_daily_ext, 故两分支都从 ETF_EXT 取。
     if kind == "lof":
-        syms = symbols_from_ext(data_dir, FUND_EXT)
-        table = STOCK_T
+        syms = symbols_from_ext(data_dir, ETF_EXT)
+        table = ETF_T
     else:
         syms = symbols_from_ext(data_dir, ETF_EXT)
         table = ETF_T

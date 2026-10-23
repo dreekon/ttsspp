@@ -42,7 +42,8 @@ KEEP = [
 ]
 DROP = ["volume_hand", "turnover", "source"]
 
-TABLES = ["kline_daily_ext", "kline_etf_daily_ext", "kline_fund_daily_ext"]
+# 2026-10-23: kline_fund_daily_ext 已废弃, LOF 并入 kline_etf_daily_ext
+TABLES = ["kline_daily_ext", "kline_etf_daily_ext"]
 
 
 def resolve_data_dir() -> Path:

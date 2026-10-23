@@ -151,8 +151,8 @@ data/
 ├── kline_daily_ext/          股票日K扩展字段 (pre_close/pct_chg/pe_ttm/pb/total_mv…)
 ├── kline_etf_daily/          ETF 日K原始 (LGDB 回补, 2005 起 5264 分区)
 ├── kline_etf_enriched/       ETF 日K含指标
-├── kline_etf_daily_ext/      ETF 扩展字段
-├── kline_fund_daily_ext/     基金扩展字段 (3097 分区, 2014 起) — LOF 主体已迁至 kline_etf_*
+├── kline_etf_daily_ext/      ETF/LOF 扩展字段 (3099 分区, 2014 起, 2084 只)
+├── ~~kline_fund_daily_ext/~~  已废弃 2026-10-23 → 数据并入 kline_etf_daily_ext
 ├── kline_index_daily/        指数日K
 ├── kline_index_enriched/     指数日K含指标
 ├── kline_minute/             分钟K (symbol/datetime/OHLC/volume/amount/source)
@@ -174,9 +174,12 @@ data/
 - S10 池里 `501225`（全球芯片LOF）/ `160723`（嘉实原油LOF）是 **LOF 不是 ETF**。
   **2026-10-23 已并入 `instruments_etf`**（383 只 LOF，`asset_type="etf"`），名称取自 LGDB 日K 行的 `name` 字段（该字段只有直连 `.15:7899` 的 `cmd=get` 才返回，走桥 `3021` 不返回）。
   并入后 `resolve_asset_type` 对 LOF 返回 `"etf"`，故 **LOF 的日K/分钟K 走 ETF 链路**（`kline_etf_daily` / `kline_etf_enriched` / `kline_etf_minute`），读取端点无需改。
-- **`kline_fund_daily_ext` 仍与主体分离**（2026-10-23：ext 3097 分区 / 2014 起 / 最新 290 行）。
-  LOF 主体数据已按官方口径迁到 `kline_etf_daily` + `kline_etf_enriched`（3100 分区 / 581,060 行），并已从 `kline_daily` 清除以免双写。
-  剩余的 `kline_fund_daily_ext` 尚未并入 ETF ext 链路，`kline_etf_daily_ext` 里也没有 LOF。
+- **`kline_fund_daily_ext` 已废弃**（2026-10-23）：LOF 并入 `instruments_etf` 后，主体日K/enriched/分钟K
+  全部走 ETF 链路，扩展字段也随之统一到 `kline_etf_daily_ext`（3097 分区 / 586,363 行已迁入，含 383 只 LOF
+  + 8 只只在 fund 表里的分级基金/北交所）。相关脚本的 `fund` 分支已删除或改指 etf 表。
+  备份：`data/.backup/kline_{fund,etf}_daily_ext-20261023.tgz`。
+- 遗留 8 只标的（`560000/560650/560890` 分级基金、`832317/833874/833994/920305/920680` 北交所）
+  **不在任何维表、也没有主体日K**，其 ext 数据实际不可达；未加入维表以免页面出现空行标的。
 - `kline_etf_minute/` **2026-10-23 已有数据**（8 个分区：10-14~10-23，1759 只 ETF/LOF，约 40 万行/日，source=gtimg）。
   此前为空的原因是 `intraday_buffer` 源码写死「只累积股票」、`quote_service` 只传 `stock_records`，ETF 从未进过分钟链路；
   现由 `intraday_persist.py` 单独建 ETF 标的池（`repo.get_etf_instruments()`），并按上游原生分表写入 `kline_etf_minute`。

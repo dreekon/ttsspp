@@ -44,7 +44,8 @@ import threading
 LGDB_URL = "http://10.10.10.15:7899"
 TABLE = "kline_daily_ext"          # 股票（与 kline_daily 对齐）
 ETF_TABLE = "kline_etf_daily_ext"  # ETF（与 kline_etf_daily 对齐）
-FUND_TABLE = "kline_fund_daily_ext"  # LOF/封闭基金（TSP 无对应日K表）
+# 2026-10-23: kline_fund_daily_ext 已废弃, LOF/封闭基金并入 kline_etf_daily_ext
+FUND_TABLE = "kline_etf_daily_ext"  # 保留别名兼容旧调用, 实为 ETF 表
 WORKERS = 12
 
 # LGDB 有、TSP kline_daily 没有的字段（date/code/name/open/high/low/close/
@@ -145,12 +146,15 @@ def load_symbol_sets(data_dir: Path) -> tuple[set[str], set[str]]:
 
 
 def classify(symbol: str, stocks: set[str], etfs: set[str]) -> str:
-    """返回 'stock' / 'etf' / 'fund'。"""
+    """返回 'stock' / 'etf'。
+
+    2026-10-23: 原来还有第三类 'fund'（LOF/封闭基金 → kline_fund_daily_ext）。
+    该表已废弃 —— LOF 并入 instruments_etf 后, 主体日K 在 kline_etf_daily,
+    扩展字段也随之统一到 kline_etf_daily_ext。故 'fund' 类现在并入 'etf'。
+    """
     if symbol in stocks:
         return "stock"
-    if symbol in etfs:
-        return "etf"
-    return "fund"
+    return "etf"
 
 
 def bare_to_symbol(code: str) -> str:
@@ -313,7 +317,7 @@ def main() -> int:
     out_dir = data_dir / TABLE
     stock_set, etf_set = load_symbol_sets(data_dir)
     print(f"data_dir = {data_dir}")
-    print(f"out      = {out_dir} (股票) / {ETF_TABLE} (ETF) / {FUND_TABLE} (LOF基金)")
+    print(f"out      = {out_dir} (股票) / {ETF_TABLE} (ETF+LOF)")
     print(f"TSP 股票 {len(stock_set)} 只, ETF {len(etf_set)} 只")
 
     dates: list[str] = []
@@ -355,12 +359,12 @@ def main() -> int:
         df = pl.DataFrame(rows)
         if args.dry_run:
             cls = [classify(s, stock_set, etf_set) for s in df["symbol"].to_list()]
-            dist = {k: cls.count(k) for k in ("stock", "etf", "fund")}
+            dist = {k: cls.count(k) for k in ("stock", "etf")}
             return d, df.height, fails, dist
 
         cls_map = {s: classify(s, stock_set, etf_set) for s in df["symbol"].unique()}
-        written = {"stock": 0, "etf": 0, "fund": 0}
-        for kind, tbl in (("stock", TABLE), ("etf", ETF_TABLE), ("fund", FUND_TABLE)):
+        written = {"stock": 0, "etf": 0}
+        for kind, tbl in (("stock", TABLE), ("etf", ETF_TABLE)):
             syms = [s for s, k in cls_map.items() if k == kind]
             if not syms:
                 continue

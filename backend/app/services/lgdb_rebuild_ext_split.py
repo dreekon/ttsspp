@@ -6,7 +6,7 @@
 ----------
 之前的分类依据是「kline_daily 或 kline_etf_daily 里出现过的 symbol」，
 这是**猜测**而非 TSP 的实际判定逻辑，导致：
-  * 2000-2013 的 fund 表 100% 是股票
+  * 已废弃的 fund 表（2026-10-23 并入 etf 表）2000-2013 年段 100% 是股票
   * 2014 年后 fund 表仍混入约 7.2 万条股票
   * etf 表混入 560650.SH 等少量非 ETF
 
@@ -22,7 +22,7 @@ TSP 的权威判定在 `tickflow/repository.py::resolve_asset_type`：
     stock  -> kline_daily_ext      (与 kline_daily 对齐)
     etf    -> kline_etf_daily_ext  (与 kline_etf_daily 对齐)
     index  -> 丢弃（TSP 指数日K走 kline_index_daily，扩展字段另行处理）
-    其它   -> kline_fund_daily_ext (LOF/封闭基金：三张维表都没有的真实基金)
+    其它   -> kline_etf_daily_ext (LOF/封闭基金：三张维表都没有的真实基金)
 
 用法
 ----
@@ -40,7 +40,8 @@ import polars as pl
 
 STOCK_T = "kline_daily_ext"
 ETF_T = "kline_etf_daily_ext"
-FUND_T = "kline_fund_daily_ext"
+# 2026-10-23: kline_fund_daily_ext 已废弃, LOF/封闭基金并入 kline_etf_daily_ext。
+# 故本脚本只需处理 stock / etf 两张表, 分类也只剩两类。
 
 
 def resolve_data_dir() -> Path:
@@ -52,7 +53,7 @@ def resolve_data_dir() -> Path:
 
 
 def load_kind_map(data_dir: Path) -> dict[str, str]:
-    """symbol -> 'stock' | 'etf' | 'index' | 'fund'。
+    """symbol -> 'stock' | 'etf' | 'index'。
 
     严格照 TSP `resolve_asset_type` 的判定顺序，但**默认分支必须是 stock**：
         if in etf_set:   etf
@@ -63,7 +64,7 @@ def load_kind_map(data_dir: Path) -> dict[str, str]:
     被整批错分进基金表。
 
     另外补一条事实依据：凡在 kline_daily 里出现过的 symbol 一律按股票处理。
-    fund 仅收「三张维表都没有、且从未出现在 kline_daily」的真实 LOF/封闭基金。
+    2026-10-23 起无 fund 类 —— LOF/封闭基金统一进 etf 表（主体日K也在 kline_etf_daily）。
     """
     def syms(sub: str) -> list[str]:
         out: list[str] = []
@@ -106,10 +107,10 @@ def main() -> int:
 
     print(f"维表分类: {Counter(kind.values())}")
 
-    # 必须合并**三张原表**的数据再分类：ETF/基金的扩展行只存在于各自的表里，
+    # 必须合并**两张原表**的数据再分类：ETF/LOF 的扩展行只存在于 etf 表里,
     # 只看 kline_daily_ext 会把 ETF 数据整批丢掉（实测 etf 归零）。
     by_day: dict[str, list[Path]] = {}
-    for tbl in (STOCK_T, ETF_T, FUND_T):
+    for tbl in (STOCK_T, ETF_T):
         for p in (data_dir / tbl).glob("date=*/part.parquet"):
             by_day.setdefault(p.parent.name, []).append(p)
     parts = [min(v) for _, v in sorted(by_day.items())]
@@ -119,7 +120,7 @@ def main() -> int:
     tmp = data_dir / ".ext_rebuild_tmp"
     if tmp.exists():
         shutil.rmtree(tmp)
-    for t in (STOCK_T, ETF_T, FUND_T):
+    for t in (STOCK_T, ETF_T):
         (tmp / t).mkdir(parents=True, exist_ok=True)
 
     counts = Counter()
@@ -154,10 +155,10 @@ def main() -> int:
         if "date" in t.columns and t.schema["date"] == pl.Utf8:
             t = t.with_columns(pl.col("date").str.to_date("%Y-%m-%d"))
         kinds = pl.Series(
-            [kind.get(s, "fund") for s in t["symbol"].to_list()], dtype=pl.Utf8
+            [kind.get(s, "etf") for s in t["symbol"].to_list()], dtype=pl.Utf8
         )
         t = t.with_columns(kinds.alias("_kind"))
-        for k, tbl in (("stock", STOCK_T), ("etf", ETF_T), ("fund", FUND_T)):
+        for k, tbl in (("stock", STOCK_T), ("etf", ETF_T)):
             sub = t.filter(pl.col("_kind") == k).drop("_kind")
             if sub.height == 0:
                 continue
@@ -178,7 +179,7 @@ def main() -> int:
         return 0
 
     # 备份 + 替换
-    for tbl in (STOCK_T, ETF_T, FUND_T):
+    for tbl in (STOCK_T, ETF_T):
         old = data_dir / tbl
         bak = data_dir / f".{tbl}.bak_rebuild"
         if bak.exists():
