@@ -38,7 +38,18 @@
 
 **真实来源**：`services/lgdb_backfill_lof_etf.py` 一次性回补（`--what etf`）。这是**脚本写入**，不走日常 `daily_data_provider` 路由 —— 所以看 `daily_data_provider=fuyao` 无法推出 ETF 日K 的来源，必须查数据本身。
 
-**仍缺的**：当日盘中 ETF 日K（回补只到昨日）。若需要，只能靠分钟聚合或实时快照派生。
+**当日盘中 ETF 日K（2026-10-23 已补）**：由 `services/intraday_persist.py` 在分钟落盘后聚合
+（`_aggregate_minute_to_daily` → `append_etf_daily` + `_build_etf_enriched_daily` → `append_etf_enriched`），
+`source="gtimg_agg"`。读取端点扫的是 **`kline_etf_enriched`**（`_scan_etf_daily_symbol`），故 raw 与 enriched 必须同时写。
+
+- 口径（2026-10-22 与官方日K 对照 1699 只）：`close` **100% 完全一致**；
+  `open` 99.3% / `high` 98.6% / `low` 99.9% / `volume` 99.9% 在 0.5% 误差内。
+  差异来源：官方日K 含 09:25 集合竞价极值，分钟根从 09:30 起。
+- 覆盖策略：次日 15:35 `daily_pipeline` 的 `sync_and_persist_etf_daily` 重拉一年窗口，
+  以 `keep="last"` 覆盖为官方口径（`_optimistic_upsert_partition`）。故 `gtimg_agg` 是
+  「盘中可用、收盘近似、次日转正」。
+- `source` 列取值：`gtimg_agg`（当日分钟聚合）/ `lgdb_backfill`（历史回补）。
+  历史 5265 分区已回填，全表统一 9 列。
 
 ---
 
@@ -149,7 +160,7 @@ data/
 ├── kline_daily/              股票日K原始       date=YYYY-MM-DD/part.parquet
 ├── kline_daily_enriched/     股票日K含约60指标  ← 页面/策略主要读这个
 ├── kline_daily_ext/          股票日K扩展字段 (pre_close/pct_chg/pe_ttm/pb/total_mv…)
-├── kline_etf_daily/          ETF 日K原始 (LGDB 回补, 2005 起 5264 分区)
+├── kline_etf_daily/          ETF 日K原始 (2005 起 5265 分区; 9 列含 source)
 ├── kline_etf_enriched/       ETF 日K含指标
 ├── kline_etf_daily_ext/      ETF/LOF 扩展字段 (3099 分区, 2014 起, 2084 只)
 ├── ~~kline_fund_daily_ext/~~  已废弃 2026-10-23 → 数据并入 kline_etf_daily_ext
