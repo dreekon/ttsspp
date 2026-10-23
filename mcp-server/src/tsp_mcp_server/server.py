@@ -68,19 +68,33 @@ if _has("read:market"):
         return _call("GET", "/api/kline/instruments/search", params={"q": query, "limit": limit})
 
     @mcp.tool()
-    def get_kline(symbol: str, limit: int = 30) -> str:
-        """标的日K (前复权): date/open/high/low/close/volume/amount, 最新在后。"""
-        return _call("GET", "/api/kline/daily", params={"symbol": symbol, "limit": limit})
+    def get_kline(symbol: str, days: int = 20) -> str:
+        """标的日K (前复权), 最新在后。
+
+        days = 自然日窗口 (不是根数): 20≈14 根, 30≈22 根。每根约 60 个指标字段,
+        单根近 2KB, 故窗口宜小; 只要最近几根时 days=10。<=10 会被后端抬到 10。
+        """
+        return _call("GET", "/api/kline/daily", params={"symbol": symbol, "days": days})
 
     @mcp.tool()
     def get_index_kline(symbol: str = "000001.SH", days: int = 60) -> str:
-        """指数日K, 如 000001.SH 上证指数 / 399006.SZ 创业板指。"""
+        """指数日K, 如 000001.SH 上证指数 / 399006.SZ 创业板指。days = 自然日窗口。"""
         return _call("GET", "/api/index/daily", params={"symbol": symbol, "days": days})
 
     @mcp.tool()
     def get_market_overview() -> str:
         """市场总览: 快照日期、涨跌家数、成交额、涨停/连板统计、情绪指标、行情源状态。"""
         return _call("GET", "/api/overview/market")
+
+    @mcp.tool()
+    def get_s10_premium() -> str:
+        """S10 池 ETF/LOF 溢价快照 (按溢价降序)。
+
+        每项含 code/name/last/nav/premium_pct/status。status: warn=越阈值关注,
+        strong=强势档, ok=正常, stale/no_data=净值缺失或过期。
+        溢价 = (现价 - T-1 净值) / 净值; 高溢价意味着一级申赎套利空间或风险溢价。
+        """
+        return _call("GET", "/api/s10/premium")
 
 
 # ── read:analysis 策略/环境/告警 ───────────────────────
