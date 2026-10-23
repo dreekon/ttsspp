@@ -18,6 +18,9 @@ interface S10Item {
   code: string
   name?: string | null
   last: number | null
+  prev_close?: number | null
+  /** 今日涨跌幅 (%), 后端按「现价 vs 昨收」计算; 行情非当日时为 null */
+  change_pct?: number | null
   nav: number | null
   nav_date: string | null
   premium_pct: number | null
@@ -33,7 +36,7 @@ interface S10Resp {
   server_time: string
 }
 
-type SortKey = 'premium_pct' | 'code' | 'last' | 'nav'
+type SortKey = 'premium_pct' | 'code' | 'last' | 'nav' | 'change_pct'
 
 const STATUS_META: Record<S10Item['status'], { label: string; cls: string }> = {
   warn:    { label: '⚠️ 溢价超限', cls: 'text-warning bg-warning/10' },
@@ -199,7 +202,8 @@ export function S10Premium() {
           <thead>
             <tr className="border-b border-border bg-elevated/40 text-muted">
               {([
-                ['code', '代码'], ['name', '名称'], ['last', '现价'], ['nav', 'T-1净值'], ['premium_pct', '溢价%'],
+                ['code', '代码'], ['name', '名称'], ['last', '现价'], ['change_pct', '今涨跌'],
+                ['nav', 'T-1净值'], ['premium_pct', '溢价%'],
               ] as [SortKey | 'name', string][]).map(([k, label]) => (
                 <th
                   key={k}
@@ -240,6 +244,9 @@ export function S10Premium() {
                   <td className="px-2 py-1.5 font-mono text-foreground">{it.code}</td>
                   <td className="px-2 py-1.5 text-foreground">{it.name ?? '—'}</td>
                   <td className="px-2 py-1.5 font-mono text-foreground">{it.last != null ? it.last.toFixed(3) : '—'}</td>
+                  <td className={cn('px-2 py-1.5 font-mono font-medium', premCls(it.change_pct))}>
+                    {fmtPct(it.change_pct)}
+                  </td>
                   <td className="px-2 py-1.5 font-mono text-secondary">{it.nav != null ? it.nav.toFixed(4) : '—'}</td>
                   <td className={cn('px-2 py-1.5 font-mono font-medium', premCls(it.premium_pct))}>
                     {fmtPct(it.premium_pct)}

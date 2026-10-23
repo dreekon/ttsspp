@@ -11,6 +11,8 @@ interface S10Item {
   symbol: string
   code: string
   last: number | null
+  /** 今日涨跌幅 (%), 后端按「现价 vs 昨收」计算; 行情非当日时为 null */
+  change_pct?: number | null
   nav: number | null
   premium_pct: number | null
   status: 'ok' | 'warn' | 'strong' | 'stale' | 'no_data'
@@ -22,11 +24,11 @@ interface S10Resp {
   nav_date: string | null
 }
 
-function fmtPct(v: number | null): string {
+function fmtPct(v: number | null | undefined): string {
   if (v == null) return '—'
   return (v > 0 ? '+' : '') + v.toFixed(2) + '%'
 }
-function premCls(v: number | null): string {
+function premCls(v: number | null | undefined): string {
   if (v == null) return 'text-muted'
   return v > 0 ? 'text-bull' : v < 0 ? 'text-bear' : 'text-muted'
 }
@@ -81,6 +83,7 @@ export function S10PremiumWidget() {
                 <tr key={it.symbol} className={cn('border-b border-border/30 last:border-0', it.status === 'warn' && 'bg-warning/5')}>
                   <td className="py-1 pl-1 font-mono text-foreground">{it.code}</td>
                   <td className="py-1 text-right font-mono text-secondary">{it.last != null ? it.last.toFixed(3) : '—'}</td>
+                  <td className={cn('py-1 text-right font-mono', premCls(it.change_pct))}>{fmtPct(it.change_pct)}</td>
                   <td className={cn('py-1 pr-1 text-right font-mono font-medium', premCls(it.premium_pct))}>{fmtPct(it.premium_pct)}</td>
                 </tr>
               ))}
