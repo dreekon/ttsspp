@@ -129,3 +129,6 @@ scripts/trading/*.db
 scripts/trading/*.db-*
 scripts/trading/**/__pycache__/
 scripts/trading/**/.ruff_cache/
+
+# 本地备份文件（含日期后缀）
+*.bak-*
