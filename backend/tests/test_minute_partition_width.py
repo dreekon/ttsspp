@@ -57,8 +57,13 @@ def test_legacy_width_error_is_reproducible() -> None:
         raise AssertionError("polars 位置 concat 未抛列宽错误, 请复核本测试前提")
 
 
-def test_write_rebuilds_partition_missing_columns() -> None:
-    """缺 source/amount 的残缺分区: 读取返回 None → 整体重建, 不 concat 出错。"""
+def test_write_fills_missing_columns_without_dropping_history() -> None:
+    """缺 source/amount 的残缺分区: 补齐列并保留历史行 (2026-10-23 语义变更)。
+
+    旧行为是"读取返回 None → 整体重建", 会把历史行全部丢弃。实测本机曾有 26 个
+    分区 (含 12 个百万行级, 合计约 1200 万行) 缺 source 列, 一旦被写入触及即整体丢失,
+    故改为补齐列 (缺失值 null), 只有连 symbol/datetime 都缺时才放弃重建。
+    """
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         part_dir = root / "date=2026-10-22"
@@ -66,18 +71,21 @@ def test_write_rebuilds_partition_missing_columns() -> None:
         legacy = _minute_rows(["000001.SZ"]).drop(["source", "amount"])
         legacy.write_parquet(part_dir / "part.parquet")
 
-        assert kline_sync._read_minute_partition_wide(part_dir / "part.parquet") is None
+        got = kline_sync._read_minute_partition_wide(part_dir / "part.parquet")
+        assert got is not None, "缺 source/amount 不应判为不可用"
+        assert list(got.columns) == list(kline_sync._MINUTE_CANONICAL_COLUMNS)
+        assert got.height == 1  # 历史行保留
+        assert got["source"].to_list() == [None]  # 补列值为 null
 
         written = kline_sync._write_minute_partition(_minute_rows(["000002.SZ"]), root)
         out = pl.read_parquet(part_dir / "part.parquet")
-        assert written == 1
-        assert set(kline_sync._MINUTE_CANONICAL_COLUMNS) <= set(out.columns)
-        assert out["symbol"].to_list() == ["000002.SZ"]  # 残缺历史被重建, 不带 null 混入
+        assert written == 2
+        assert sorted(out["symbol"].to_list()) == ["000001.SZ", "000002.SZ"]  # 历史未被丢
 
-        # 重建后的分区再写一轮: 正常合并, 两行并存
+        # 再写一轮: 三行并存
         kline_sync._write_minute_partition(_minute_rows(["000003.SZ"]), root)
         out2 = pl.read_parquet(part_dir / "part.parquet")
-        assert sorted(out2["symbol"].to_list()) == ["000002.SZ", "000003.SZ"]
+        assert sorted(out2["symbol"].to_list()) == ["000001.SZ", "000002.SZ", "000003.SZ"]
 
 
 def test_write_aligns_columns_by_name_not_position() -> None:
@@ -93,10 +101,16 @@ def test_write_aligns_columns_by_name_not_position() -> None:
             .select(["close", "symbol", "datetime", "open", "high", "low", "volume", "source"])
         )
         shifted.write_parquet(part_dir / "part.parquet")
-        assert kline_sync._read_minute_partition_wide(part_dir / "part.parquet") is None
+        got = kline_sync._read_minute_partition_wide(part_dir / "part.parquet")
+        assert got is not None
+        assert list(got.columns) == list(kline_sync._MINUTE_CANONICAL_COLUMNS)  # 列序归一
+        assert got.height == 1  # 历史行保留
 
         written = kline_sync._write_minute_partition(_minute_rows(["000009.SZ"]), root)
-        assert written == 1
+        assert written == 2  # 历史 1 行 + 新增 1 行
+        out = pl.read_parquet(part_dir / "part.parquet")
+        assert list(out.columns) == list(kline_sync._MINUTE_CANONICAL_COLUMNS)
+        assert sorted(out["symbol"].to_list()) == ["000001.SZ", "000009.SZ"]
 
 
 def test_normalize_minute_empty_batch_keeps_schema() -> None:

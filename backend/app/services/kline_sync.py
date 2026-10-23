@@ -957,8 +957,6 @@ def _align_minute_columns(df: pl.DataFrame) -> pl.DataFrame:
     `unable to append to a DataFrame of width 9 with a DataFrame of width 8`
     (该措辞与 pandas 同名, 极易误判成 pandas 问题 — 本项目无 pandas)。
     """
-    present = [c for c in _MINUTE_CANONICAL_COLUMNS if c in df.columns]
-    exprs = [pl.col(c) for c in present]
     fill_dtype = {
         "symbol": pl.String,
         "datetime": pl.Datetime("us"),
@@ -970,9 +968,13 @@ def _align_minute_columns(df: pl.DataFrame) -> pl.DataFrame:
         "amount": pl.Float64,
         "source": pl.String,
     }
-    for c in _MINUTE_CANONICAL_COLUMNS:
-        if c not in df.columns:
-            exprs.append(pl.lit(None, dtype=fill_dtype[c]).alias(c))
+    # 按 _MINUTE_CANONICAL_COLUMNS 的**固定顺序**逐列构建: 存在则取名, 缺失则填 null。
+    # 不能沿用 df 自身列序, 也不能把缺失列追加到末尾 —— 历史分区列序可能是
+    # close 在 high 之前, 两者都会让补出来的列序与规范不一致 (polars 位置对齐)。
+    exprs = [
+        pl.col(c) if c in df.columns else pl.lit(None, dtype=fill_dtype[c]).alias(c)
+        for c in _MINUTE_CANONICAL_COLUMNS
+    ]
     return df.select(exprs)
 
 
@@ -992,18 +994,28 @@ def _read_minute_partition_wide(path) -> pl.DataFrame | None:
         logger.warning("minute partition %s 读取失败, 将整体重建: %s", path, e)
         return None
     missing = [c for c in _MINUTE_CANONICAL_COLUMNS if c not in existing.columns]
+    # 2026-10-23 修: 缺列改为"补齐"而非"整体重建"。
+    # 旧逻辑 return None → 调用方视为分区不存在 → 用本次新数据覆盖写入,
+    # 历史上曾有 26 个分区 (含 12 个百万行级, 合计约 1200 万行) 缺 source 列,
+    # 一旦被写入触及就会整体丢失。补列能保住行, 只是新补的列值为 null。
+    # 例外: 若连 symbol/datetime 都没有, 分区无法定位, 才真正放弃(返回 None)。
     if missing:
+        core_missing = [c for c in ("symbol", "datetime") if c in missing]
+        if core_missing:
+            logger.warning(
+                "minute partition %s 缺关键列 %s (%d 行), 无法定位, 整体重建",
+                path, core_missing, existing.height,
+            )
+            return None
         logger.warning(
-            "minute partition %s 缺列 %s (%d 行), 整体重建 (concat 会因列宽不一致报错)",
+            "minute partition %s 缺列 %s (%d 行), 补齐为 null 后保留历史行",
             path, missing, existing.height,
         )
-        return None
-    # 列序也必须归一 (2026-10-23 修): 历史分区由旧写入链产出, 列序是
-    # open/close/high/low, 而 _MINUTE_CANONICAL_COLUMNS 是 open/high/low/close。
-    # polars 的 concat(how="diagonal") 只按列名对齐、不按列序, 拼完后的列序
-    # 取第一个入参 → 若让旧序胜出, 后续 vstack 就报
+    # 列序与缺列一并归一: 历史分区列序是 open/close/high/low, 规范是
+    # open/high/low/close; polars 的 concat(how="diagonal") 只按列名对齐、
+    # 不按列序, 拼接结果列序取自第一个入参 → 旧序胜出会让后续 vstack 报
     # `column names don't match: "close" and "high"` (每日 15:31 收盘落盘失败)。
-    if list(existing.columns) != [c for c in _MINUTE_CANONICAL_COLUMNS if c in existing.columns]:
+    if missing or list(existing.columns) != list(_MINUTE_CANONICAL_COLUMNS):
         existing = _align_minute_columns(existing)
     return existing
 
