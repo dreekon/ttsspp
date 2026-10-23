@@ -140,6 +140,21 @@ def find_stale(text: str) -> list[str]:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUDDY_MEM_DIRS = (".workbuddy/memory", ".codebuddy/memory", ".deepseek-harness/memory")
 
+# DSH 技能根（按 @deepseek-ai/dsh-skill-filesystem 的 rank 顺序）。
+# 项目级 Rank 100 = .dsh/skills，Rank 200 = .agents/skills；用户级在 ~ 下，不在此扫。
+SKILL_ROOTS = (".dsh/skills", ".agents/skills")
+
+# 技能体积阈值（估算 token = 字节 / 4.7，中文为主时偏保守）
+SKILL_HARD_TOKENS = 3000     # 超过必拆（catalog 只放 description，正文按需加载，但单次载入会爆上下文）
+SKILL_SOFT_TOKENS = 2000     # 超过关注
+# frontmatter 缺 name/description 的技能会被 DSH **静默忽略**（只打 warn 日志），必须报出来
+SKILL_REQUIRED_FIELDS = ("name", "description")
+# catalog 渲染时 description 的截断上限（DSH tool-skill 的 catalogDescriptionMaxLength 默认值）
+SKILL_DESC_MAX_CHARS = 500
+
+# 绝对路径识别：以 / 或 ~/ 开头的一串非空白；用于校验技能里引用的路径是否还存在
+_ABS_PATH_RX = re.compile(r"(?:~|/Users|/opt|/usr/local|/tmp|/etc|/var)/[^\s\"'`()\[\],;，。；、）】」]+")
+
 
 def _scan_one_memory_file(f: Path, rel: str, findings: list[dict]) -> None:
     """对单个记忆文件做体积 / 陈旧路径 / 自称废弃检测。"""
@@ -249,6 +264,129 @@ def scan_project_memories() -> list[dict]:
                 findings.append({"level": P1, "file": "AGENTS.md",
                                  "kind": "指引文档缺失",
                                  "detail": f"引用了不存在的 {m.group(1)}（agent 会照指引找不到）"})
+
+    findings.extend(scan_project_skills())
+    return findings
+
+
+def _parse_frontmatter(txt: str) -> dict[str, str]:
+    """极简 YAML frontmatter 解析（只取顶层 key: value，够用且不为 skill 引入依赖）。"""
+    if not txt.startswith("---"):
+        return {}
+    end = txt.find("\n---", 3)
+    if end < 0:
+        return {}
+    out: dict[str, str] = {}
+    for line in txt[3:end].splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if ":" not in line or line.startswith((" ", "\t")):   # 跳过嵌套
+            continue
+        k, v = line.split(":", 1)
+        out[k.strip()] = v.strip().strip("'\"")
+    return out
+
+
+def _skill_md_files(root: Path) -> list[Path]:
+    """技能根 → SKILL.md 列表。支持目录 bundle 与平铺 .md；不递归子目录（DSH 语义）。"""
+    if not root.is_dir():
+        return []
+    files: list[Path] = []
+    for p in sorted(root.iterdir()):
+        if p.name.startswith("."):
+            continue
+        if p.is_dir() and (p / "SKILL.md").is_file():
+            files.append(p / "SKILL.md")
+        elif p.is_file() and p.suffix == ".md":
+            files.append(p)
+    return files
+
+
+def scan_project_skills() -> list[dict]:
+    """项目级技能体检：合法性（会否被静默忽略）/ 体积 / 失效引用。
+
+    为什么必须查 frontmatter：DSH 缺 name 或 description 时 **只打 warn 日志并忽略**，
+    技能看起来在目录里，实际从 catalog 消失 —— 静默故障，最难发现。
+    """
+    findings: list[dict] = []
+    seen_names: dict[str, str] = {}
+
+    for rel_root in SKILL_ROOTS:
+        root = REPO_ROOT / rel_root
+        if not root.is_dir():
+            continue
+        for f in _skill_md_files(root):
+            rel = f"{rel_root}/{f.parent.name if f.name == 'SKILL.md' else f.name}"
+            try:
+                txt = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                findings.append({"level": P1, "file": rel, "kind": "技能不可读",
+                                 "detail": "读取失败，DSH 会静默忽略该技能"})
+                continue
+
+            # A. frontmatter 合法性
+            fm = _parse_frontmatter(txt)
+            missing = [k for k in SKILL_REQUIRED_FIELDS if not fm.get(k)]
+            if not fm:
+                findings.append({"level": P1, "file": rel, "kind": "技能 frontmatter 缺失",
+                                 "detail": "无 YAML frontmatter，DSH 不会注册该技能（静默忽略）"})
+            elif missing:
+                findings.append({"level": P1, "file": rel, "kind": "技能 frontmatter 不完整",
+                                 "detail": f"缺 {'/'.join(missing)}，DSH 不会注册该技能"})
+            else:
+                nm = fm["name"]
+                if f.name == "SKILL.md" and f.parent.name != nm:
+                    findings.append({"level": P2, "file": rel, "kind": "技能名与目录名不一致",
+                                     "detail": f"目录 {f.parent.name} vs name {nm}（catalog 显示 name）"})
+                if nm in seen_names:
+                    findings.append({"level": P1, "file": rel, "kind": "技能名重复",
+                                     "detail": f"与 {seen_names[nm]} 同名，后注册的会覆盖前者"})
+                seen_names[nm] = rel
+
+                # A2. 触发条件必须在 description 里（2026-10-23 查 DSH 源码确认）：
+                # catalog 只渲染 description；whenToUse 完全不进模型上下文，只给前端 UI 用。
+                # 若触发词只写在 whenToUse，模型看不到 → 必须靠用户记住名字才能用上。
+                desc, wtu = fm.get("description", ""), fm.get("whenToUse", "")
+                if len(desc) > SKILL_DESC_MAX_CHARS:
+                    findings.append({"level": P2, "file": rel, "kind": "技能 description 超长",
+                                     "detail": f"{len(desc)} > {SKILL_DESC_MAX_CHARS} 字符，"
+                                               f"catalog 会静默截断，尾部触发词丢失"})
+                if wtu and len(wtu) >= 40 and len(wtu) > len(desc) * 0.6:
+                    findings.append({"level": P1, "file": rel, "kind": "触发条件写错字段",
+                                     "detail": f"whenToUse {len(wtu)} 字符 vs description {len(desc)} 字符 —— "
+                                               f"whenToUse 不进模型 catalog，触发场景须并入 description"})
+                elif wtu and not re.search(r"用|时|当|要|含|trigger|use", desc, re.I):
+                    findings.append({"level": P2, "file": rel, "kind": "description 缺触发语",
+                                     "detail": "description 未写「什么时候用」，模型只能按名字猜是否加载"})
+
+            # B. 体积（catalog 只占 description，但按需加载正文本该有节制）
+            body_bytes = len(txt.encode("utf-8"))
+            est_tok = int(body_bytes / 4.7)
+            if est_tok > SKILL_HARD_TOKENS:
+                findings.append({"level": P2, "file": rel, "kind": "技能偏大",
+                                 "detail": f"≈{est_tok} tok > {SKILL_HARD_TOKENS}，建议拆 references/"})
+            elif est_tok > SKILL_SOFT_TOKENS:
+                findings.append({"level": P3, "file": rel, "kind": "技能偏大",
+                                 "detail": f"≈{est_tok} tok > {SKILL_SOFT_TOKENS}，可精简"})
+
+            # C. 失效的绝对路径引用（技能最贵的失效形态：命令照抄会失败）
+            bad: list[str] = []
+            for raw in set(_ABS_PATH_RX.findall(txt)):
+                p = raw.rstrip(".,;:)）】」'\"")
+                if len(p.split("/")) < 3:
+                    continue
+                if not Path(os.path.expanduser(p)).exists():
+                    bad.append(p)
+            if bad:
+                findings.append({"level": P2, "file": rel, "kind": "技能引用失效路径",
+                                 "detail": f"{len(bad)} 处不存在：{', '.join(sorted(bad)[:3])}"})
+
+            # D. 技能里写死易变值（应改为引用 docs/agent-facts.yaml 的 key）
+            for pat, why in PATH_PATTERNS:
+                if re.search(pat, txt):
+                    findings.append({"level": P3, "file": rel, "kind": "技能含易变事实",
+                                     "detail": f"{why}（易变值应引用 agent-facts.yaml 的 key）"})
+                    break
 
     return findings
 

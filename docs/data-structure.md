@@ -12,18 +12,33 @@
 | 数据 | 来源 | 覆盖 | 说明 |
 | :--- | :--- | :--- | :--- |
 | 股票实时行情 | **fuyao**（aicubes.cn） | 5578 只 | 盘中只推活跃/大盘股（约 1432 只），中小盘 4131 只靠盘后 dump 补齐 |
-| ETF/LOF 实时价 | **gtimg**（qt.gtimg.cn） | 1759 只 ETF + LOF | 2026-10-23 接入 S10 |
+| ETF/LOF 实时价 | **gtimg**（qt.gtimg.cn） | S10 池 11 只 | **2026-10-23 现状：只接了 S10**；全市场 1759 只 ETF 的实时仍是空缺（runtime `etf_symbol_count=0`） |
 | 基金净值 | **本地** `data/fund_nav/part.parquet` | 15 只（S8 池） | LGDB 回退；上游 eastmoney |
 | 股票日K / 复权 / 财务 | fuyao dump | 全市场 | |
-| 分钟K / 全量分钟 | LGDB `10.10.10.15:7899` | 沪深 5216 只 | 北交所 352 只恒空 |
-| ETF 日K | TickFlow Free 档 | 1759 只 | 盘中不实时更新 |
+| 分钟K / 全量分钟 | gtimg 盘中 + LGDB 盘后 | 沪深 5216 只 | 北交所 352 只只有 buffer 合成，无官方 OHLC |
+| **ETF 日K（历史）** | **LGDB 回补**（`services/lgdb_backfill_lof_etf.py`） | 2005-02-23 起，5264 分区，1699 只 | volume = 手（LGDB 股 ÷100 round）；**不是 TickFlow** |
+| **ETF 日K（当日盘中）** | 无 | — | 回补只写历史，盘中当日不更新 |
 
 ### 两条硬边界（实测确认，不必再试）
 
-1. **`fuyao snapshot_all()` 只返回股票**。5578 条全部落在 300/002/600/688/920 代码段；`51x/58x/15x/16x`（ETF/LOF）**0 条**。
+1. **`fuyao snapshot_all()` 只返回股票**。5578 条全部落在 300/002/600/688/920 代码段；`51x/58x/15x/16x`（ETF/LOF）**0 条**。`provider.iter_daily()` 亦硬编码 `if asset_type != "stock": return` → **fuyao 给不了 ETF 日K**。
 2. **TickFlow 当前 Free 档**。任何实时行情调用直接抛 `PermissionError: 免费服务不支持实时行情数据`。只有 `adj_factor` / `financial` / `kline.daily.*` 可用。
 
 **推论**：ETF/LOF 的盘中价只能走 gtimg。这不是设计选择，是唯一可行路径。
+
+### ETF 日K 的来源澄清（2026-10-23 纠错）
+
+旧文档写「ETF 日K = TickFlow Free 档」**是错的**。实测证据：
+
+| 判据 | 实测值 | 结论 |
+| :--- | :--- | :--- |
+| 时间跨度 | 2005-02-23 → 2026-10-22，**5264 个分区**，逐年 240+ | TickFlow Free 不可能有 2005 年数据 |
+| volume 口径 | 按「手」解释 vwap 落在 close ±5%：**1699/1699 = 100%**；按「股」：0/1699 | 符合 LGDB 回补的 `round(股/100)` |
+| 标的数增长 | 2005 年 1 只 → 2014 年 61 → 2020 年 228 → 2026 年 1699 | 随 ETF 上市增长，典型历史回补特征 |
+
+**真实来源**：`services/lgdb_backfill_lof_etf.py` 一次性回补（`--what etf`）。这是**脚本写入**，不走日常 `daily_data_provider` 路由 —— 所以看 `daily_data_provider=fuyao` 无法推出 ETF 日K 的来源，必须查数据本身。
+
+**仍缺的**：当日盘中 ETF 日K（回补只到昨日）。若需要，只能靠分钟聚合或实时快照派生。
 
 ---
 
@@ -73,7 +88,36 @@ GET http://10.10.10.15:7899/?cmd=len&t=<表名>&json=1
 1. **假成功**：`bridge.mjs` 失败时仍 `exit 0` 并返回 `{"ok":false}`，启动日志会打印「桥接完成」。判可用**必须**看 `/api/settings/data-sources` 的 `available` 字段。
 2. **单键返空**：`.15` 的个别 `get` 会返空，须改用 `vals`（或重试）。
 3. **当日键必然不存在**：LGDB 是历史库，`日K:<code>:<今天>` 永远返 `[]`。**不要硬拼当日键**——会返 `[]` 被重试逻辑判为失败，白烧 3 次退避（实测单只 ~0.5s，S10 曾因此慢 6 秒）。正确做法：先 `keys` 再取字典序末键。
-4. **间歇性空 body**：同一请求连发数次，结果在正常 JSON 与 0 字节之间随机跳，且每次失败的标的不同。必须带重试。
+4. **间歇性空 body**：同一请求连发数次，结果在正常 JSON 与 0 字节之间随机跳，且每次失败的标的不同。必须带重试。（2026-10-23 复测：连发 20 次 0 次复现，属低频问题，**不要拿它当探针失败的第一解释**，先怀疑表名/key 拼错。）
+
+### 适配层（`10.10.10.10:3021`）—— TSP 实际调的是这一层
+
+TSP 的 `data/data_sources/lgdb.yaml` **不直连 `.15:7899`**，而是走 `.10:3021` 的 `lgdb-tsp-bridge`。这一层是 **POST + JSON**，字段名固定：
+
+```bash
+curl -s -X POST http://10.10.10.10:3021/minute -H 'Content-Type: application/json' \
+  -d '{"symbols":["600519.SH"],"start_time":"2026-10-21 09:30:00","end_time":"2026-10-21 15:00:00"}'
+```
+
+端点：`/daily` `/minute` `/adj_factor` `/moneyflow` `/realtime`。
+
+**别把「调错了」误判成「桥挂了」**（2026-10-23 实测踩过）：
+
+| 错误姿势 | 返回 | 真实原因 |
+| :--- | :--- | :--- |
+| `GET /minute?symbol=...` | **404** | 方法不对（要 POST） |
+| POST 但传 `start`/`end` | **400** `Missing required fields: symbols, start_time, end_time` | 字段名不对 |
+| POST 传 `start_time`/`end_time` | **200** + `{"data":[...]}` | ✅ 正确 |
+
+### 字段口径（2026-10-23 实测）
+
+- **`volume` 单位 = 股**，TSP 契约 = 手，须 ÷100（实测 600519 日K 桥 3351400 vs 本地 33514，恰 100 倍；分钟K 239 根里 98.3% 恰好 100 倍）。
+  换算方式**不统一**：`plugins/fuyao`、`plugins/tdxquant` 用 `floor(股/100)`，`services/lgdb_*_backfill.py`（minute/daily_ohlcv/daily_ext/lof_etf）用 `round(股/100)`。整百股等价，非整百股差 1 手 —— 改回补代码时别混用。
+- **`amount` 单位 = 元**，与 TSP 一致，不换算。
+- **`pre_close` 只在早年错**：2014 年区间恒为前日 `close` 的 0.42~0.44 倍（未复权口径），近 6 日 0 处异常。近年涨跌计算安全；早年复权链推算必须换 `adj_factor`。
+- **北交所分钟K 是硬缺口**（2026-10-23 复测）：gtimg `mkline` 对 `bj920000` 返 `m1: []`；桥 `POST /minute` 对 `920000.BJ` 返 `{"data": []}`，沪深同参数返 242 根。
+  ⚠️ **别被「BJ 行数 > 0」误导** —— 2026-10-23 起当日分区确实有数万行 BJ，但 `source` 全是 `intraday_buffer`（快照合成，无官方 OHLC）；10-19~10-22 分区 BJ 行数为 0。
+  判据必须看 `source` 构成（出现 `gtimg`/`lgdb` 才算官方数据），**不要写死行数**——盘中每 300s 落盘一次，同一天内实测从 37061 涨到 40591。
 
 ### 中文表名全集
 
@@ -105,10 +149,10 @@ data/
 ├── kline_daily/              股票日K原始       date=YYYY-MM-DD/part.parquet
 ├── kline_daily_enriched/     股票日K含约60指标  ← 页面/策略主要读这个
 ├── kline_daily_ext/          股票日K扩展字段 (pre_close/pct_chg/pe_ttm/pb/total_mv…)
-├── kline_etf_daily/          ETF 日K原始
+├── kline_etf_daily/          ETF 日K原始 (LGDB 回补, 2005 起 5264 分区)
 ├── kline_etf_enriched/       ETF 日K含指标
 ├── kline_etf_daily_ext/      ETF 扩展字段
-├── kline_fund_daily_ext/     基金/LOF 扩展字段 (S10 的 LOF 靠这个)
+├── kline_fund_daily_ext/     基金/LOF 扩展字段 (3097 分区, 2014 起, **290 只 LOF**)
 ├── kline_index_daily/        指数日K
 ├── kline_index_enriched/     指数日K含指标
 ├── kline_minute/             分钟K (symbol/datetime/OHLC/volume/amount/source)
@@ -128,8 +172,9 @@ data/
 **易踩的坑**：
 
 - S10 池里 `501225`（全球芯片LOF）/ `160723`（嘉实原油LOF）是 **LOF 不是 ETF**，不在 `instruments_etf` 维表 → `get_name_map` 解析不到名称，需从 LGDB 日K 行的 `name` 字段兜底。
-- `kline_etf_minute/` 至今为空（`etf_symbol_count=0`），链路无数据，非故障。
-- 北交所 352 只（`920xxx.BJ`）分钟K恒为空，属数据源硬缺口。
+- **`kline_fund_daily_ext` 有 ext 但没有主表 `kline_fund_daily`**（2026-10-23 实测：ext 3097 分区 / 2014 起 / 最新 290 行，正对应 290 只 LOF）。原因见 `lgdb_backfill_lof_etf.py`：LOF 不在 `instruments_etf` → `resolve_asset_type` 判为 `stock` → 主体数据写进 `kline_daily`，而扩展字段落在 `kline_fund_daily_ext`。**这是当前刻意的不对称结构**，读取时 LOF 走 `kline_daily`，ext 走 `kline_fund_daily_ext`。
+- `kline_etf_minute/` 至今为空（`etf_symbol_count=0`，`intraday_buffer` 源码写死「只累积股票」），非故障。要补需先让 ETF 进 buffer 或单开 ETF 分钟链路。
+- 北交所 352 只（`920xxx.BJ`）分钟K无官方 OHLC：gtimg `mkline` 返 `m1: []`、LGDB 桥返 `{"data": []}`。当日分区里那数万行 BJ 全是 `source=intraday_buffer`（快照合成），**判缺口要看 source 不能只看行数**。
 
 ---
 
@@ -180,7 +225,7 @@ polars 的 `concat`/`vstack` **按位置对齐**（`diagonal` 也只按名不按
 
 以下任一改动后**必须同步本文**：
 
-- [ ] 新增/移除数据源，或改动某类数据的来源（如 ETF 日K 从 TickFlow 切到 fuyao）
+- [ ] 新增/移除数据源，或改动某类数据的来源（如 ETF 日K 现由 LGDB 回补脚本写入，若改走日常 provider 路由须同步本节）
 - [ ] 改动字段口径（单位、复权方式、涨跌幅表示法）
 - [ ] 新增/删除本地数据目录，或改变分区规范
 - [ ] 改动净值表结构或读写约定

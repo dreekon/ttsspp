@@ -3,7 +3,7 @@
 #       只允许引用这里的 key，不允许复制值。值变了只改这一个文件。
 # 校验：backend/.venv/bin/python scripts/ops/memory_audit.py
 meta:
-  updated_at: "2026-10-20"
+  updated_at: "2026-10-22"
   owner: tsp
   note: probe 字段用于自动探活；probe=none 的条目只能靠 stale_markers 兜底。
 
@@ -11,7 +11,18 @@ facts:
   tsp.service.url:
     value: "http://10.10.10.3:8888"
     probe: http
-    verified_at: "2026-10-20"
+    verified_at: "2026-10-22"
+    note: "面板本体（uvicorn 直出 SPA）。注意不是公网域名的反代，两者是同一项目的两套应用"
+  tsp.docs.llms_txt:
+    value: "https://tsp.shy313.com/llms.txt"
+    probe: http
+    verified_at: "2026-10-22"
+    note: "应用官方文档（门户站 nginx 静态托管）。文中 PORT=3018 / localhost:3018 是上游示例默认值，本实例为 8888，照抄会连错。离线快照: docs/tsp-official-llms.md（2026-10-22, sha256 d8caebce），比对该 sha256 即可判断上游是否更新"
+  tsp.docs.site_snapshot:
+    value: "/Users/admin/projects/tsp/docs/tsp-official-site.md"
+    probe: path
+    verified_at: "2026-10-22"
+    note: "tsp.shy313.com 12 个内容页的无头渲染快照（2026-10-22，已剔除 /download 与全部部署/安装章节，只留装好之后怎么用）。站点是纯 React SPA——所有路由都只返回 724 B 空壳，正文在 JS bundle 里，curl/WebFetch 拿不到，必须无头浏览器渲染 DOM"
   tsp.service.launchd_label:
     value: "com.tickflow.tsp"
     probe: launchctl
@@ -27,10 +38,13 @@ facts:
     value: "https://github.com/shy3130/tick-stock-panel.git"
     probe: none
   tsp.scheduler.job_count:
-    value: 24
+    value: 26
     probe: command
-    command: "grep -aoE 'trading scripts jobs registered: [0-9]+' /Users/admin/projects/tsp/data/backend.log | tail -1 | grep -oE '[0-9]+$'"
-    verified_at: "2026-10-20"
+    # 2026-10-23 修正: 注册日志写在 data/tsp-stderr.log（不是 backend.log），
+    # 旧探针 grep 的是一个永远不存在的字符串 → 恒 FAIL。日志由 launchd 把
+    # uvicorn 的 stderr 重定向而来，重启后行号会变，故用 tail -1。
+    command: "grep -aoE 'trading scripts jobs registered: [0-9]+' /Users/admin/projects/tsp/data/tsp-stderr.log | tail -1 | grep -oE '[0-9]+$'"
+    verified_at: "2026-10-23"
   tsp.data.dir:
     value: "/Users/admin/projects/tsp/data"
     probe: path
@@ -43,30 +57,30 @@ facts:
     probe: tcp_port
     port: 22
   workbuddy.automations.active:
-    value: 0
+    value: 1
     probe: command
     command: "sqlite3 /Users/admin/.workbuddy/workbuddy.db \"select count(*) from automations where status='ACTIVE'\" 2>/dev/null || echo -1"
-    verified_at: "2026-10-20"
+    verified_at: "2026-10-23"
   crontab.entries:
     value: 0
     probe: command
     command: "crontab -l 2>/dev/null | grep -vc '^#' || echo 0"
     verified_at: "2026-10-20"
   hermes.cron.total:
-    value: 8
+    value: 7
     probe: command
     command: "python3 -c \"import json,os;d=json.load(open(os.path.expanduser('~/.hermes/cron/jobs.json')));j=d.get('jobs',d);print(len(j))\" 2>/dev/null || echo -1"
-    verified_at: "2026-10-20"
+    verified_at: "2026-10-23"
   hermes.cron.enabled:
-    value: 5
+    value: 7
     probe: command
     command: "python3 -c \"import json,os;d=json.load(open(os.path.expanduser('~/.hermes/cron/jobs.json')));j=d.get('jobs',d);i=list(j.values()) if isinstance(j,dict) else j;print(sum(1 for x in i if x.get('enabled')))\" 2>/dev/null || echo -1"
-    verified_at: "2026-10-20"
+    verified_at: "2026-10-23"
   workbuddy.automations.undeleted:
-    value: 0
+    value: 1
     probe: command
     command: "sqlite3 /Users/admin/.workbuddy/workbuddy.db \"select count(*) from automations where deleted_at is null\" 2>/dev/null || echo -1"
-    verified_at: "2026-10-20"
+    verified_at: "2026-10-23"
   task.matrix.ledger:
     value: "docs/task-matrix-2026-10-20.md"
     probe: none
@@ -85,6 +99,8 @@ stale_markers:
     why: "旧 TSP 端口（NAS 3028 / 本机 3018），现统一 8888"
   - pattern: "127\\.0\\.0\\.1:3018"
     why: "旧本机 TSP 端口"
+  - pattern: "localhost:3018"
+    why: "上游文档/llms.txt 里的示例默认值，本实例是 8888（照抄会连错服务）"
   - pattern: "com\\.tsp\\.local"
     why: "旧 launchd label，现为 com.tickflow.tsp"
   - pattern: "projects/trading(/|\\b)(?!-)"
@@ -108,7 +124,10 @@ audit:
       desc: "TSP 业务/代码/数据事实，owner=本仓库"
       memory_dirs:
         - "/Users/admin/projects/tsp/.workbuddy/memory"
-      skill_dirs: []
+      # DSH 技能根 Rank 200 = <项目根>/.agents/skills/<name>/SKILL.md
+      # (见 @deepseek-ai/dsh-skill-filesystem)。必须登记真实目录，否则体检扫不到。
+      skill_dirs:
+        - "/Users/admin/projects/tsp/.agents/skills"
     - agent: hermes
       desc: "跨进程运维与调度治理"
       memory_dirs:
@@ -125,8 +144,10 @@ audit:
       desc: "个人办公与会话上下文（定时任务已下线）"
       memory_dirs:
         - "/Users/admin/.workbuddy/memory"
+      # 2026-10-23 修正: 原登记的 /Users/admin/data/projects/_shared/skills 不存在，
+      # 导致 workbuddy 的 7 个 skill 从未进过体检。实际目录为下面这条（实体目录）。
       skill_dirs:
-        - "/Users/admin/data/projects/_shared/skills"
+        - "/Users/admin/.workbuddy/skills"
     - agent: dsh
       desc: "用户偏好与跨项目习惯"
       memory_dirs:

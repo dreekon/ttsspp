@@ -35,11 +35,11 @@
 | 数据 | 来源 |
 | :--- | :--- |
 | 股票实时行情 | fuyao（aicubes.cn） |
-| **ETF/LOF 实时价** | **gtimg**（qt.gtimg.cn）—— fuyao 快照只含股票、TickFlow 是 Free 档，两者都拿不到 |
+| **ETF/LOF 实时价** | **gtimg**（qt.gtimg.cn）—— fuyao 快照只含股票、TickFlow 是 Free 档，两者都拿不到。**当前只接了 S10 池 11 只，全市场 ETF 实时仍缺**（`etf_symbol_count=0`） |
 | 基金净值 | **本地** `data/fund_nav/part.parquet`（LGDB 回退） |
 | 股票日K/复权/财务 | fuyao dump |
-| 分钟K | LGDB `10.10.10.15:7899` |
-| ETF 日K | TickFlow Free 档 |
+| 分钟K | gtimg 盘中 + LGDB 盘后（北交所无官方 OHLC，只有 buffer 合成） |
+| **ETF 日K（历史）** | **LGDB 回补脚本**（`lgdb_backfill_lof_etf.py`，2005 起 5264 分区）—— **不是 TickFlow**；当日盘中无 ETF 日K |
 
 ## 需要细节时读这些
 
@@ -52,6 +52,7 @@
 | 二开变更历史与回滚方式 | `docs/secondary-development-changelog.md` |
 | 易变值（job 数、端口、路径） | `docs/agent-facts.yaml` + 跑 `scripts/ops/memory_audit.py` |
 | 记忆/技能治理规则 | `docs/agent-memory-skill-governance.md` |
+| **重复性流程（加开放端点/验数据源/接 MCP 工具）** | 按需加载 `.agents/skills/` 下的 skill（catalog 只占一行 description，正文用 `skill` 工具载入，不要在会话开始全部读入） |
 | scope 定义与功能说明 | `docs/features.md` |
 | 本机 data/ 目录实际结构 | 直接 `ls data/`，**不要预存目录树** |
 

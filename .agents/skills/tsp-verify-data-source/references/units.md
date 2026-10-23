@@ -1,0 +1,33 @@
+# 字段口径验证（volume 股→手 / pre_close / 股本）
+
+> 由 `SKILL.md` 拆出（体积治理）。核心结论见 SKILL.md，完整对照表与验证脚本在此。
+
+拿到数据后**必须验单位**，否则数对但量级错 100 倍：
+
+| 项 | 事实（2026-10-23 实测） | 怎么验 |
+| :--- | :--- | :--- |
+| LGDB volume | **股**，TSP 契约 **手**，须 ÷100 | 比对同日 fuyao 日K：600519 桥 3351400 vs 本地 33514，恰 100 倍 |
+| LGDB amount | **元**，与 TSP 一致，不换算 | 桥与本地 amount 比中位数 = 1.000000 |
+| `pre_close` | **只在早年错**：2014 年区间恒为前日 close 的 0.42~0.44 倍（未复权），近 6 日 0 异常 | 逐日比 `pre_close` vs 前一日 `close`，分早年/近期两组 |
+| `total_share`/`float_share` | 错（股本停在除权时点）；但 `total_mv`/`float_mv` 可信 | 算 `total_mv/total_share/close`，恒不等于 1 即股本没更新 |
+
+**换算函数不统一，别照抄相邻文件**：`plugins/fuyao/provider.py`、`plugins/tdxquant/provider.py`
+用 `math.floor(股/100)`，而 `services/lgdb_minute_backfill.py`、`lgdb_daily_ohlcv_backfill.py`、
+`lgdb_daily_ext_backfill.py`、`lgdb_backfill_lof_etf.py` 用 `round(股/100)`。
+整百股等价，非整百股差 1 手 —— 改回补代码前先看目标文件用的是哪个。
+
+```bash
+# 验单位：桥 vs 本地同日同标的
+cd ~/projects/tsp && backend/.venv/bin/python - <<'EOF'
+import polars as pl, httpx, statistics
+df = pl.read_parquet("data/kline_minute/date=2026-10-21/part.parquet").filter(pl.col("symbol")=="600519.SH")
+local = {str(r["datetime"]).strip(): r for r in df.iter_rows(named=True)}
+r = httpx.post("http://10.10.10.10:3021/minute", json={"symbols":["600519.SH"],
+    "start_time":"2026-10-21 09:30:00","end_time":"2026-10-21 15:00:00"}, timeout=40)
+bridge = {x["datetime"]: x for x in r.json()["data"]}
+rv = [bridge[t]["volume"]/local[t]["volume"] for t in set(local)&set(bridge) if local[t]["volume"]]
+ra = [bridge[t]["amount"]/local[t]["amount"] for t in set(local)&set(bridge) if local[t]["amount"]]
+print(f"volume 比 中位数={statistics.median(rv):.2f}（应≈100）")
+print(f"amount 比 中位数={statistics.median(ra):.6f}（应≈1）")
+EOF
+```
