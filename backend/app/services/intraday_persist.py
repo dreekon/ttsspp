@@ -46,6 +46,10 @@ _GTIMG_WORKERS = 40
 
 _SOURCE_GTIMG = "gtimg"
 _SOURCE_BUFFER = "intraday_buffer"
+# 当日日K 由分钟聚合而来, 次日由 daily_pipeline 的官方数据覆盖。
+# 加 source 列是为了可追溯: 读取端 scan_parquet_compat 已设 extra_columns="ignore",
+# 历史分区无此列时补 null, 不影响任何读取路径。
+_SOURCE_GTIMG_AGG = "gtimg_agg"
 
 # 分钟K 分表名（上游 v0.3.12 原生设计，非二开）:
 #   repository._minute_glob_for / latest_minute_date 按 asset_type 选表,
@@ -59,6 +63,99 @@ def _persist_schema_frame(rows: list[dict]) -> pl.DataFrame:
     return pl.DataFrame(rows).with_columns(
         pl.col("datetime").str.to_datetime("%Y-%m-%d %H:%M:%S", time_unit="us")
     )
+
+
+def _aggregate_minute_to_daily(df: pl.DataFrame, trade_date) -> pl.DataFrame:
+    """当日分钟K → 当日日K (8 列, 与 kline_etf_daily 既有 schema 严格一致)。
+
+    为什么需要 (2026-10-23): ETF 当日日K 原本没有任何写入路径 ——
+    `quote_service` 的 `flush_live_daily_asset("etf", ...)` 是死代码,
+    因为 `etf_records` 从 fuyao 快照里筛 ETF, 而 fuyao 快照只含股票 (交集恒 0)。
+    结果 `kline_etf_daily` 当日分区始终缺失, 页面上 ETF 日K 要等次日 LGDB 回补。
+
+    口径 (实测 2026-10-22 与官方日K 对照, 1699 只):
+      close  100% 完全一致
+      open   99.3% / high 98.6% / low 99.9% / volume 99.9% 在 0.5% 误差内
+    差异来源: 官方日K 含 09:25 集合竞价极值, 而分钟根从 09:30 起。
+
+    覆盖策略: 次日 15:35 `daily_pipeline` 的 sync_and_persist_etf_daily 会重拉
+    一年窗口并以 keep="last" 覆盖为官方口径 (见 _optimistic_upsert_partition)。
+    故本函数产出的是"盘中可用、收盘近似、次日转正"的值。
+
+    source 列: 标 `gtimg_agg`, 与官方数据区分。历史分区无此列时读取端补 null ——
+    `parquet.py::scan_parquet_compat` 已设 `extra_columns="ignore"` /
+    `missing_columns="insert"`, 且 DuckDB 视图用 `union_by_name=true`, 两者都容忍列差异。
+    """
+    if df.is_empty():
+        return pl.DataFrame()
+    agg = df.group_by("symbol").agg([
+        pl.col("open").sort_by("datetime").first().alias("open"),
+        pl.col("high").max().alias("high"),
+        pl.col("low").min().alias("low"),
+        pl.col("close").sort_by("datetime").last().alias("close"),
+        pl.col("volume").sum().alias("volume"),
+        pl.col("amount").sum().alias("amount"),
+    ])
+    return agg.with_columns(
+        pl.lit(trade_date).cast(pl.Date).alias("date"),
+        pl.lit(_SOURCE_GTIMG_AGG).alias("source"),
+    ).select(
+        ["symbol", "date", "open", "high", "low", "close", "volume", "amount", "source"]
+    ).sort("symbol")
+
+
+# ETF enriched 存储列 (12 列; 不含 turnover_rate/consecutive_*,
+# 因为 ETF 走 instruments=None 路径, 那三列在 ETF 上恒为 null/0, 已于 2026-10-23 删除)
+_ETF_ENRICHED_COLS = [
+    "symbol", "date", "open", "high", "low", "close", "volume", "amount",
+    "raw_close", "raw_high", "raw_low", "quote_ts",
+]
+
+# enriched 计算所需的 warmup 自然日 (与 index_sync 的 150 天一致, 覆盖 ma60 等长周期)
+_ENRICHED_WARMUP_DAYS = 150
+
+
+def _build_etf_enriched_daily(repo, trade_date) -> pl.DataFrame | None:
+    """当日 ETF 日K → enriched 当日分区 (12 列, 与 kline_etf_enriched 既有 schema 一致)。
+
+    为什么需要: 读取端点 `/api/kline/daily` 对 ETF 走 `get_etf_daily`,
+    而它实际扫的是 **kline_etf_enriched** (见 `_scan_etf_daily_symbol` →
+    `_etf_enriched_glob`), 不是 kline_etf_daily。只写 raw 日K 页面依然读不到。
+
+    口径: 与 index_sync 的 ETF 分支一致 —— `compute_enriched(hist, factors=None,
+    instruments=None)`。不传 instruments 是刻意的: 避免给 ETF 套用 A股涨跌停/连板逻辑。
+    factors=None 表示不复权 (ETF 无独立复权表; 读取端走 minute_adjust/daily adjust 投影)。
+
+    成本: 全量 2062 只 × 151 分区 ≈ 0.6s, 5 分钟 tick 一次可接受。
+    """
+    from app.indicators.pipeline import compute_enriched
+
+    base = repo.store.data_dir / "kline_etf_daily"
+    if not base.is_dir():
+        return None
+    # 取最近 _ENRICHED_WARMUP_DAYS 个分区做 warmup (ma60 等长周期指标需要)
+    dirs = sorted(p for p in base.glob("date=*") if p.is_dir())[-_ENRICHED_WARMUP_DAYS:]
+    frames: list[pl.DataFrame] = []
+    for d in dirs:
+        part = d / "part.parquet"
+        if not part.exists():
+            continue
+        try:
+            frames.append(pl.read_parquet(part))
+        except Exception:  # noqa: BLE001 — 单个坏分区不阻断
+            continue
+    if not frames:
+        return None
+    hist = pl.concat(frames, how="diagonal_relaxed")
+    enr = compute_enriched(hist, factors=None, instruments=None)
+    # quote_ts: 盘中快照时间戳(ms)。compute_enriched 不产出该列, 由写入方补。
+    import time as _time
+    enr = enr.with_columns(pl.lit(int(_time.time() * 1000)).cast(pl.Int64).alias("quote_ts"))
+    out = enr.filter(pl.col("date") == trade_date)
+    if out.is_empty():
+        return None
+    keep = [c for c in _ETF_ENRICHED_COLS if c in out.columns]
+    return out.select(keep).sort("symbol")
 
 
 def _fetch_gtimg_rows(symbols: list[str]) -> tuple[dict[str, list[dict]], list[str]]:
@@ -182,6 +279,27 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
         source_stat[f"etf:{_SOURCE_GTIMG}"] = int(df.height)
         logger.info("ETF gtimg 落盘: rows=%d symbols=%d written=%d failed=%d",
                     df.height, df["symbol"].n_unique(), written, len(etf_failed))
+
+        # ── ④ 当日分钟聚合 → kline_etf_daily 当日分区 ──────────────
+        # ETF 当日日K 原本无写入路径 (quote_service 的 etf 分支是死代码, 见
+        # _aggregate_minute_to_daily docstring)。这里用已落盘的分钟数据聚合,
+        # 让交易期间的 ETF 日K 与股票一样实时可用; 次日被 daily_pipeline 覆盖为官方口径。
+        try:
+            daily_df = _aggregate_minute_to_daily(df, trade_date)
+            if not daily_df.is_empty():
+                repo.append_etf_daily(daily_df)
+                source_stat["etf_daily_agg"] = int(daily_df.height)
+                logger.info("ETF 当日日K聚合落盘: rows=%d symbols=%d (次日由 daily_pipeline 覆盖为官方口径)",
+                            daily_df.height, daily_df["symbol"].n_unique())
+                # 同步生成 enriched —— 读取端点扫的是 kline_etf_enriched, 只写 raw 页面读不到
+                enr_df = _build_etf_enriched_daily(repo, trade_date)
+                if enr_df is not None and not enr_df.is_empty():
+                    repo.append_etf_enriched(enr_df)
+                    source_stat["etf_enriched_agg"] = int(enr_df.height)
+                    logger.info("ETF 当日 enriched 聚合落盘: rows=%d symbols=%d",
+                                enr_df.height, enr_df["symbol"].n_unique())
+        except Exception as e:  # noqa: BLE001 — 聚合失败不影响分钟主链路
+            logger.warning("ETF 当日日K/enriched 聚合失败: %s", e)
 
     if not source_stat:
         return {
