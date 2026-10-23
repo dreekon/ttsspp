@@ -60,8 +60,10 @@ def load_kind_map(data_dir: Path) -> dict[str, str]:
         elif in index_set: index
         else:            stock
     之前把默认写成 fund，导致 488 只在 kline_daily 中但不在维表的股票
-    （绝大多数是北交所 920xxx，TSP 的 instruments 维表根本不收北交所）
     被整批错分进基金表。
+    注 (2026-10-23 核实): instruments 维表**是收北交所的** (352 只),
+    但代码段只有 920xxx —— 北交所旧代码段 (83x/87x/43x/88x) 一只都不在。
+    旧注释「TSP 的 instruments 维表根本不收北交所」是错的, 已更正。
 
     另外补一条事实依据：凡在 kline_daily 里出现过的 symbol 一律按股票处理。
     2026-10-23 起无 fund 类 —— LOF/封闭基金统一进 etf 表（主体日K也在 kline_etf_daily）。
