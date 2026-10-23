@@ -31,3 +31,21 @@ print(f"volume 比 中位数={statistics.median(rv):.2f}（应≈100）")
 print(f"amount 比 中位数={statistics.median(ra):.6f}（应≈1）")
 EOF
 ```
+
+## 硬缺口的判真方式：source 列能骗人
+
+**有行 ≠ 有官方数据。** 判据用**构成式**表达，不写死行数（盘中每轮都在涨）：
+
+```bash
+backend/.venv/bin/python - <<'EOF'
+import polars as pl, collections
+df = pl.read_parquet("data/kline_minute/date=2026-10-23/part.parquet")
+bj = df.filter(pl.col("symbol").str.ends_with(".BJ"))
+print("BJ 行:", bj.height, "| source:", dict(collections.Counter(bj["source"].to_list())))
+# 判据: source 出现 gtimg/lgdb 才是官方数据；只有 intraday_buffer = 快照合成
+EOF
+```
+
+**北交所三家源全空**（2026-10-23 复测）：gtimg `mkline?param=bj920000,m1,,320` → `m1: []`；
+桥 `POST /minute` 对 `920000.BJ` → `{"data": []}`（沪深同参数返 242 根）；
+TickFlow Free 档无 `minute` 能力。故 `kline_minute` 只覆盖沪深 5216 只。

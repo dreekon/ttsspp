@@ -42,7 +42,7 @@ TSP 踩过两次「文档/上游 skill 说可以，实测不行」：ETF 实时�
 
 只需结论时看下表，**不要凭印象直接跑**：
 
-| 探针 | 判据（什么算通过） |
+| 探针 | 判据（通过条件） |
 |---|---|
 | fuyao 快照覆盖 | 5578 行、ETF-like = **0** |
 | TickFlow 实时 | 抛 `PermissionError` = 免费档无实时 |
@@ -52,8 +52,7 @@ TSP 踩过两次「文档/上游 skill 说可以，实测不行」：ETF 实时�
 
 **三条最容易踩的判据陷阱**（详证见 references）：
 
-1. **假成功**：gtimg 全无效代码返 HTTP **200** + `v_pv_none_match="1"`（21 B），
-   判据必须是**字段数**不是状态码。
+1. **假成功**：gtimg 全无效代码返 HTTP **200** + `v_pv_none_match="1"`（21 B）→ 判据看**字段数**非状态码。
 2. **方法错 ≠ 服务挂**：3021 用 GET 返 404、字段名错返 400，只有 POST + 正确字段才 200。
 3. **有行 ≠ 官方数据**：北交所当日分区数万行看着像补齐，`source` 全是 `intraday_buffer`。
 
@@ -71,7 +70,9 @@ TSP 的分类**只由维表决定**（`repository.py::resolve_asset_type`）：�
 判定某标的归类：`pl.read_parquet('data/instruments_etf/instruments_etf.parquet')` 查 symbol 是否在内。
 名称都在维表的 `name` 列；只有维表里没有的（LOF 曾是例外）才需去 LGDB 取 —— **只有直连 `.15:7899` 的
 `cmd=get` 才带 `name`，走适配层 3021 不返回**，且必须带重试（偶发空 body）。
-详见 [`references/classification.md`](references/classification.md)。
+
+**交易期间的分钟K 走实时**：股票与 ETF/LOF 同一条 gtimg 链路。别用「根数阈值」区分低流动性与停牌
+（停牌标的近期根数也少），可靠信号是**日K 有无**。详见 [`references/classification.md`](references/classification.md)。
 
 ## LGDB「7899 不通」：先分清是同步期还是真挂了
 
@@ -105,21 +106,12 @@ TSP 的分类**只由维表决定**（`repository.py::resolve_asset_type`）：�
 
 ## 硬缺口的判真方式：source 列能骗人
 
-**有行 ≠ 有官方数据。** 判据用**构成式**表达，不写死行数（盘中每轮都在涨）：
-
-```bash
-backend/.venv/bin/python - <<'EOF'
-import polars as pl, collections
-df = pl.read_parquet("data/kline_minute/date=2026-10-23/part.parquet")
-bj = df.filter(pl.col("symbol").str.ends_with(".BJ"))
-print("BJ 行:", bj.height, "| source:", dict(collections.Counter(bj["source"].to_list())))
-# 判据: source 出现 gtimg/lgdb 才是官方数据；只有 intraday_buffer = 快照合成
-EOF
-```
+**有行 ≠ 有官方数据。** 判据用**构成式**表达（不写死行数，盘中每轮都在涨）：
+按 `source` 拆开看 —— 出现 `gtimg`/`lgdb` 才是官方数据，只有 `intraday_buffer` = 快照合成。
 
 **北交所三家源全空**（2026-10-23 复测）：gtimg `mkline?param=bj920000,m1,,320` → `m1: []`；
-桥 `POST /minute` 对 `920000.BJ` → `{"data": []}`（沪深同参数返 242 根）；
-TickFlow Free 档无 `minute` 能力。故 `kline_minute` 只覆盖沪深 5216 只。
+桥 `POST /minute` 对 `920000.BJ` → `{"data": []}`（沪深同参数返 242 根）；TickFlow Free 无 `minute` 能力。
+故 `kline_minute` 只覆盖沪深 5216 只。脚本见 [`references/units.md`](references/units.md)。
 
 ## 「假成功」三种形态（最容易误判）
 

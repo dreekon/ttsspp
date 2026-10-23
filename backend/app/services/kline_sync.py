@@ -1639,11 +1639,17 @@ def fetch_minute_single(
     end_time = datetime(trade_date.year, trade_date.month, trade_date.day, 15, 5, 0, tzinfo=CN_TZ)
 
     # gtimg 前置源 (2026-10-16): 官方 OHLC 分钟K (原始价+手口径+额差分), 当日全序列。
-    # 个股详情分时轮询的主路径 — lgdb 当日盘后才入库 / TickFlow 免费档无单股分时,
+    # 详情分时轮询的主路径 — lgdb 当日盘后才入库 / TickFlow 免费档无单股分时,
     # 两者盘中都拿不到当日; gtimg 实时且口径准。失败或空 → 落回原 custom/TickFlow 链路。
-    # 仅股票且交易日=今天或昨日 (mkline 320 根窗口 ≈1.3 天, 更早历史走 lgdb/分区)。
+    # 仅交易日=今天或昨日 (mkline 320 根窗口 ≈1.3 天, 更早历史走 lgdb/分区)。
+    #
+    # 2026-10-23 放开到 ETF/LOF: 原限定 asset_type == "stock", 导致 ETF/LOF 的实时分时
+    # 只能走 lgdb 适配层, 而 lgdb 对 LOF 覆盖残缺 (停牌/低流动性标的当天无键) →
+    # 盘中查 LOF 分时返空。放开后 ETF/LOF 与股票走**同一条实时链路**,
+    # 停牌的标的就如实返空 (源头确实没数据), 不再靠根数阈值猜。
+    # 实测 (2026-10-23): gtimg 对 383 只 LOF 中 364 只当日有数据, 19 只当日无成交。
     from app.market_time import cn_today as _cn_today
-    if asset_type == "stock" and (trade_date == _cn_today() or trade_date == _cn_today() - timedelta(days=1)):
+    if asset_type in ("stock", "etf") and (trade_date == _cn_today() or trade_date == _cn_today() - timedelta(days=1)):
         try:
             from app.services.gtimg_minute import fetch_minute_bars_with_amount
             gt_rows = fetch_minute_bars_with_amount(symbol)
