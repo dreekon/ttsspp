@@ -998,6 +998,13 @@ def _read_minute_partition_wide(path) -> pl.DataFrame | None:
             path, missing, existing.height,
         )
         return None
+    # 列序也必须归一 (2026-10-23 修): 历史分区由旧写入链产出, 列序是
+    # open/close/high/low, 而 _MINUTE_CANONICAL_COLUMNS 是 open/high/low/close。
+    # polars 的 concat(how="diagonal") 只按列名对齐、不按列序, 拼完后的列序
+    # 取第一个入参 → 若让旧序胜出, 后续 vstack 就报
+    # `column names don't match: "close" and "high"` (每日 15:31 收盘落盘失败)。
+    if list(existing.columns) != [c for c in _MINUTE_CANONICAL_COLUMNS if c in existing.columns]:
+        existing = _align_minute_columns(existing)
     return existing
 
 
