@@ -329,7 +329,16 @@ def main() -> int:
     if not cfg_path.exists():
         print(f"找不到配置 {cfg_path}", file=sys.stderr)
         return 2
-    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    # YAML 语法错误必须显式报出: 直接 safe_load 会抛异常, 整个体检无输出无退出码,
+    # 等于静默失效 (2026-10-23 实测: note 里写 Windows 路径 D:\stockdb 未转义即触发)。
+    try:
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as e:
+        print(f"[FAIL] 配置文件 YAML 语法错误: {cfg_path}\n  {e}", file=sys.stderr)
+        return 2
+    if not isinstance(cfg, dict):
+        print(f"[FAIL] 配置文件格式错误 (应为映射): {cfg_path}", file=sys.stderr)
+        return 2
     markers = cfg.get("stale_markers") or []
     exempt = cfg.get("exempt_line_rx")
     exempt_rx = re.compile(exempt) if exempt else None

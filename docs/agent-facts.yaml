@@ -52,7 +52,7 @@ facts:
     value: "10.10.10.15:7899"
     probe: tcp
     verified_at: "2026-10-23"
-    note: "LGDB (Windows 10 LTSC / PVE VM 10015, D:\stockdb)。**7899 在每日同步期间必然不通** —— 编排脚本第一步就是 schtasks /end stockdb-service 停服释放 LevelDB 锁, 同步完成才重启。故 TCP 探针在同步窗口报 FAIL 属正常, 判断'是否真挂了'要看 .15 上 stockdb/数据更新 进程是否还在 (详见 skill tsp-verify-data-source)。主机 ping 通即非网络问题。"
+    note: "LGDB (Windows 10 LTSC / PVE VM 10015, D:/stockdb)。**7899 在每日同步期间必然不通** —— 编排脚本第一步就是 schtasks /end stockdb-service 停服释放 LevelDB 锁, 同步完成才重启。故 TCP 探针在同步窗口报 FAIL 属正常, 判断'是否真挂了'要看 .15 上 stockdb/数据更新 进程是否还在 (详见 skill tsp-verify-data-source)。主机 ping 通即非网络问题。"
   nas.host:
     value: "10.10.10.10"
     probe: tcp_port
