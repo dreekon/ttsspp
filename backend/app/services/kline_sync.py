@@ -921,21 +921,85 @@ def _datetime_to_ms(dt: datetime) -> int:
     return int(dt.timestamp() * 1000)
 
 
+# 分钟K分区规范列 (与 custom provider `_normalize_minute` 的 keep 列表一致)。
+# 盘后同步/分时缓冲/单股补齐三条写入链都隐含这 8 列 + source, 缺列即残缺分区。
+_MINUTE_CANONICAL_COLUMNS = (
+    "symbol", "datetime", "open", "high", "low", "close", "volume", "amount",
+    "source",
+)
+
+
+def _align_minute_columns(df: pl.DataFrame) -> pl.DataFrame:
+    """把分钟K帧补齐到 _MINUTE_CANONICAL_COLUMNS 全集 (缺列填 null, 列序固定)。
+
+    polars 的 concat/vstack 按**位置**对齐 (how="diagonal" 也只按列名, 不按列序),
+    任一写入链 (TickFlow 8 列 / 分时缓冲含 source / 回补脚本缺列) 留下的帧与
+    存量分区列宽或列序不一致, 就会抛
+    `unable to append to a DataFrame of width 9 with a DataFrame of width 8`
+    (该措辞与 pandas 同名, 极易误判成 pandas 问题 — 本项目无 pandas)。
+    """
+    present = [c for c in _MINUTE_CANONICAL_COLUMNS if c in df.columns]
+    exprs = [pl.col(c) for c in present]
+    fill_dtype = {
+        "symbol": pl.String,
+        "datetime": pl.Datetime("us"),
+        "open": pl.Float64,
+        "high": pl.Float64,
+        "low": pl.Float64,
+        "close": pl.Float64,
+        "volume": pl.Float64,
+        "amount": pl.Float64,
+        "source": pl.String,
+    }
+    for c in _MINUTE_CANONICAL_COLUMNS:
+        if c not in df.columns:
+            exprs.append(pl.lit(None, dtype=fill_dtype[c]).alias(c))
+    return df.select(exprs)
+
+
+def _read_minute_partition_wide(path) -> pl.DataFrame | None:
+    """读取当日分钟分区, 列宽不足 9 的残缺分区返回 None (交由调用方重建)。
+
+    分区写入方不止一处 (盘后分钟同步写 8 列, 分时缓冲落盘写 9 列含 source),
+    进程 crash / 并发写可能留下缺列分区; 直接 read_parquet 后 **位置** concat
+    会抛 `unable to append to a DataFrame of width 9 with a DataFrame of width 8`
+    (polars 报错措辞与 pandas 相同, 极易误判成 pandas 的 concat)。
+    对齐列名后 concat 会把缺失列填 null, 因此残缺分区必须显式识别并整体重建,
+    否则历史行会带着 null 的 source/amount 混进正式口径。
+    """
+    try:
+        existing = pl.read_parquet(path)
+    except Exception as e:  # noqa: BLE001 — 损坏分区不阻塞整段同步
+        logger.warning("minute partition %s 读取失败, 将整体重建: %s", path, e)
+        return None
+    missing = [c for c in _MINUTE_CANONICAL_COLUMNS if c not in existing.columns]
+    if missing:
+        logger.warning(
+            "minute partition %s 缺列 %s (%d 行), 整体重建 (concat 会因列宽不一致报错)",
+            path, missing, existing.height,
+        )
+        return None
+    return existing
+
+
 def _write_minute_partition(df: pl.DataFrame, minute_dir) -> int:
     """按 _trade_date 分区落盘分钟 K (读旧→concat→unique→原子写)。返回写入行数。
 
     抽自原 sync_and_persist_minute 末尾的循环, 供流式落盘 (每段一次) 与一次性迁移共用。
+    读旧分区走 _read_minute_partition_wide: 残缺分区 (缺 source 等列) 直接重建,
+    并对 concat 用 diagonal 语义对齐列名, 不依赖各写入方的列顺序/顺序一致。
     """
     if df.is_empty():
         return 0
+    df = _align_minute_columns(df)
     df = df.with_columns(pl.col("datetime").dt.date().alias("_trade_date"))
     written = 0
     for day_df in df.partition_by("_trade_date"):
         trade_date = day_df["_trade_date"][0]
         out = minute_dir / f"date={trade_date}" / "part.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
-        if out.exists():
-            existing = pl.read_parquet(out)
+        existing = _read_minute_partition_wide(out) if out.exists() else None
+        if existing is not None:
             if "datetime" in existing.columns:
                 existing = existing.filter(pl.col("datetime").is_not_null())
             new_rows = day_df.drop("_trade_date")
@@ -944,10 +1008,12 @@ def _write_minute_partition(df: pl.DataFrame, minute_dir) -> int:
             touched = new_rows["symbol"].unique().to_list()
             same = existing.filter(pl.col("symbol").is_in(touched))
             other = existing.filter(~pl.col("symbol").is_in(touched))
-            merged = pl.concat([same, new_rows]).unique(
+            # 按列名对齐 (diagonal): 存量与新增的列顺序/可选列 (如 amount/source)
+            # 未必一致, 位置 concat 会直接抛列宽不匹配。
+            merged = pl.concat([same, new_rows], how="diagonal").unique(
                 subset=["symbol", "datetime"], keep="last",
             )
-            day_df = pl.concat([other, merged])
+            day_df = pl.concat([other, merged], how="diagonal")
         else:
             day_df = day_df.drop("_trade_date")
         day_df = day_df.sort("symbol", "datetime")
@@ -1161,17 +1227,20 @@ def sync_minute_batch(
             if on_chunk_done:
                 on_chunk_done(step, total_steps, seg_label)
 
-        # 段末 flush: 流式落盘回调 或 并入全局 out
+        # 段末 flush: 流式落盘回调 或 并入全局 out。
+        # 按 canonical 列对齐后再 concat: 各批上游字段偶有缺失 (polars concat 按
+        # 位置对齐), 否则宽 8 与宽 7 的批次拼接会抛列宽不匹配。
         if seg_out:
             if on_segment:
-                on_segment(pl.concat(seg_out, how="diagonal_relaxed"))
+                on_segment(pl.concat([_align_minute_columns(f) for f in seg_out],
+                                     how="diagonal_relaxed"))
             else:
                 out.extend(seg_out)
             seg_out = []
 
     if not out:
         return pl.DataFrame()
-    return pl.concat(out, how="diagonal_relaxed")
+    return pl.concat([_align_minute_columns(f) for f in out], how="diagonal_relaxed")
 
 
 def intraday_monitor_support(capset: CapabilitySet | None) -> dict[str, object]:

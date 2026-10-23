@@ -42,6 +42,11 @@ _REQUIRED = {
     "financial": {"symbol"},
 }
 
+# 分钟K规范列顺序 (与 kline_sync 落盘列一致); amount 可缺, source 由落盘层补。
+_MINUTE_COLUMN_ORDER = (
+    "symbol", "datetime", "open", "high", "low", "close", "volume", "amount",
+)
+
 # 小数制下 change_pct 的物理上限: A股最大涨跌停 30% (+容差)。
 # 中位数口径下小数制批次不可能超过该值, 百分制批次(典型中位数 0.5~3)必然超过。
 # 仅对 change_pct 有效——amplitude/turnover_rate 的两种单位在数值区间上重叠
@@ -355,11 +360,21 @@ class GenericHTTPProvider:
             )
             df = self._mapped_frame(cfg, rows)
             df = self._normalize_minute(df)
-            if not df.is_empty():
-                frames.append(df)
+            # 空批次也入 frames: _normalize_minute 已给空帧补齐 schema, 保留它
+            # 可让 concat 结果在**整轮全空**时仍是带 schema 的空帧而非零宽帧,
+            # 下游 (落盘 / _enforce_minute_beijing_wallclock) 不必再判空列。
+            # 注意 diagonal_* 只按列名对齐、**不按名匹配顺序**: 上游偶发漏字段
+            # (如个别源无 amount) 的批次直接 concat 仍会抛列宽不匹配, 故先按
+            # _MINUTE_SCHEMA 选齐 8 列 (缺列补 null), concat 才恒定安全。
+            frames.append(df.select(
+                [pl.col(c) if c in df.columns else pl.lit(None, dtype=t).alias(c)
+                 for c, t in self._MINUTE_SCHEMA.items()]
+            ))
             if on_chunk_done:
                 on_chunk_done(i + 1, len(chunks))
-        return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
+        if not frames:
+            return pl.DataFrame(schema=self._MINUTE_SCHEMA)
+        return pl.concat(frames, how="diagonal_relaxed")
 
     def get_financials(
         self,
@@ -394,11 +409,28 @@ class GenericHTTPProvider:
             return pl.DataFrame()
         return pl.concat(frames, how="diagonal_relaxed")
 
+    _MINUTE_SCHEMA = {
+        "symbol": pl.String,
+        "datetime": pl.Datetime("us"),
+        "open": pl.Float64,
+        "high": pl.Float64,
+        "low": pl.Float64,
+        "close": pl.Float64,
+        "volume": pl.Float64,
+        "amount": pl.Float64,
+    }
+
     @classmethod
     def _normalize_minute(cls, df: pl.DataFrame) -> pl.DataFrame:
-        """把映射后的 df 规范成 minute canonical 列。"""
+        """把映射后的 df 规范成 minute canonical 列。
+
+        空批次 (上游对部分标的返回 `{"data": []}`) 也返回**带完整 schema 的空帧**:
+        返回无列空帧会被 pl.concat 当作零宽帧, 与宽 8 的正常批次拼接直接抛
+        `unable to append to a DataFrame of width 8 with a DataFrame of width 0`
+        (北交所等上游无分钟数据的标的必然触发, 05 批连坐整轮同步失败)。
+        """
         if df.is_empty():
-            return df
+            return pl.DataFrame(schema=cls._MINUTE_SCHEMA)
         if "datetime" in df.columns and df.schema["datetime"] != pl.Datetime("us"):
             if df.schema["datetime"] == pl.Utf8:
                 # 字符串 datetime 直接 cast 会整体置 null (polars 不做字符串解析);
@@ -410,8 +442,10 @@ class GenericHTTPProvider:
         for col in ("open", "high", "low", "close", "volume", "amount"):
             if col in df.columns:
                 df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
-        keep = [c for c in ("symbol", "datetime", "open", "high", "low", "close", "volume", "amount") if c in df.columns]
-        return df.select(keep) if keep else pl.DataFrame()
+        keep = [c for c in _MINUTE_COLUMN_ORDER if c in df.columns]
+        if not keep:
+            return pl.DataFrame(schema=cls._MINUTE_SCHEMA)
+        return df.select(keep)
 
     _DATETIME_STR_FORMATS = (
         None,  # 自动推断
