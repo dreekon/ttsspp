@@ -1,6 +1,6 @@
 ---
 name: tsp-verify-data-source
-description: 数据源有没某类数据、或接口返回空/报错时用（含「LGDB 返回空」「ETF 拿不到实时价」「字段量级差 100 倍」「接口 404/400」「某个标的数据是缺的」）。含 fuyao/TickFlow/gtimg/LGDB 五条实测探针、字段口径验证（volume 股手、pre_close、股本）、硬缺口按 source 判真、假成功识别。
+description: 数据源有没某类数据、接口返回空/报错、或某标的该归股票还是 ETF 时用（含「LGDB 返回空」「ETF 拿不到实时价」「字段量级差 100 倍」「接口 404/400」「LOF 名称不显示」「这个代码算什么资产」）。含 fuyao/TickFlow/gtimg/LGDB 五条实测探针、资产分类只看维表、字段口径验证（volume 股手、pre_close、股本）、硬缺口按 source 判真。
 whenToUse: （仅前端 UI 展示，不进入模型 catalog；真正的触发词已并入 description）
 ---
 
@@ -32,8 +32,7 @@ TSP 踩过两次「文档/上游 skill 说可以，实测不行」：ETF 实时�
 | **LGDB**（10.10.10.15:7899） | 历史日K/分钟K/净值（含 `日k`/`分钟k`/`复权` 等，另有 13 张结构化表定义于 `scripts/trading/scripts/lgdb_schema.py::TABLE_BY_NAME`） | **当日键必然不存在**；单键偶发返空；只支持 get/vals/keys/len |
 | **LGDB 适配层**（10.10.10.10:3021） | TSP 实际调的就是这一层，不是直连 `.15:7899` | **必须 POST**；字段名固定 `symbols/start_time/end_time` |
 
-五条边界分别写在 `docs/data-structure.md` §一（fuyao/TickFlow 硬边界）、§二（gtimg 字段口径）、
-§三（LGDB 四个坑），改数据源前先读对应那节。
+细节见 `docs/data-structure.md` §一~§三（改数据源前先读对应那节）。
 
 ## 探针命令
 
@@ -57,13 +56,27 @@ TSP 踩过两次「文档/上游 skill 说可以，实测不行」：ETF 实时�
 2. **方法错 ≠ 服务挂**：3021 用 GET 返 404、字段名错返 400，只有 POST + 正确字段才 200。
 3. **有行 ≠ 官方数据**：北交所当日分区数万行看着像补齐，`source` 全是 `intraday_buffer`。
 
+## 资产分类：看维表，不看代码段
+
+TSP 的分类**只由维表决定**（`repository.py::resolve_asset_type`）：在 `instruments_etf` 内 → `etf`，
+在 `instruments_index` 内 → `index`，否则 → `stock`。所以「LOF 算股票还是 ETF」= **维表里有没有它**。
+
+| 维表 | 行数 | 决定 |
+|---|---|---|
+| `data/instruments/instruments.parquet` | 5888 | 默认 `stock` |
+| `data/instruments_etf/instruments_etf.parquet` | **2037** | 在此表内 → `etf`（含 383 只 LOF，2026-10-23 并入） |
+| `data/instruments_index/instruments_index.parquet` | 599 | 在此表内 → `index` |
+
+判定某标的归类：`pl.read_parquet('data/instruments_etf/instruments_etf.parquet')` 查 symbol 是否在内。
+名称都在维表的 `name` 列；只有维表里没有的（LOF 曾是例外）才需去 LGDB 取 —— **只有直连 `.15:7899` 的
+`cmd=get` 才带 `name`，走适配层 3021 不返回**，且必须带重试（偶发空 body）。
+详见 [`references/classification.md`](references/classification.md)。
+
 ## 三步判定流程
 
-1. **本地有没有**：`ls data/` + 读维表。LOF（`501225`/`160723`）不在
-   `instruments_etf`，名称要从 LGDB 日K 行的 `name` 兜底。
-2. **源有没有**：跑上面五条探针，**用真实标的代码**（假代码只会得到「假成功」）。
-3. **单位对不对**：gtimg 百分数 vs fuyao 小数制；mkline 是「手」、科创板
-   `minute/query` 累计量是「股」。混用会差 100 倍（`docs/data-structure.md` §二）。
+1. **本地有没有**：`ls data/` + 查维表（分类见上节，名称在 `name` 列）。
+2. **源有没有**：跑 `references/probes.md` 的五条探针，**用真实标的代码**（假代码只会得到「假成功」）。
+3. **单位对不对**：见 `references/units.md`（gtimg 百分数 vs fuyao 小数制；volume 股→手）。
 
 ## 字段口径验证（比「有没有数据」更容易错）
 
@@ -85,16 +98,7 @@ TSP 踩过两次「文档/上游 skill 说可以，实测不行」：ETF 实时�
 
 ## 硬缺口的判真方式：source 列能骗人
 
-**有行 ≠ 有官方数据。** 北交所分钟K 是典型：
-
-- 10-19~10-22 分区 BJ 行数 = **0**
-- 10-23（盘中）分区 BJ 行数 = **数万行** ← 看着像缺口被补上了
-- 但 `source` 全是 **`intraday_buffer`**（快照合成），不是官方 OHLC
-
-⚠️ **不要写死行数** —— 盘中每次落盘都会增长（实测同一天内 37061 → 40591）。
-判据用「**行数 > 0 且 source 只有 intraday_buffer**」这种比例/构成式表达，不要用具体数字。
-
-判真必须**按 source 拆开看**，而不是只数行数：
+**有行 ≠ 有官方数据。** 判据用**构成式**表达，不写死行数（盘中每轮都在涨）：
 
 ```bash
 backend/.venv/bin/python - <<'EOF'
@@ -102,7 +106,7 @@ import polars as pl, collections
 df = pl.read_parquet("data/kline_minute/date=2026-10-23/part.parquet")
 bj = df.filter(pl.col("symbol").str.ends_with(".BJ"))
 print("BJ 行:", bj.height, "| source:", dict(collections.Counter(bj["source"].to_list())))
-# 判据: source 里出现 gtimg/lgdb 才算官方数据；只有 intraday_buffer = 快照合成
+# 判据: source 出现 gtimg/lgdb 才是官方数据；只有 intraday_buffer = 快照合成
 EOF
 ```
 
@@ -118,35 +122,28 @@ TickFlow Free 档无 `minute` 能力。故 `kline_minute` 只覆盖沪深 5216 �
 | LGDB 桥失败 | `exit 0` + `{"ok":false}` + 日志「桥接完成」 | 看 `/api/settings/data-sources` 的 `available` |
 | 空 DataFrame 正常返回 | 返回空表不抛错 | 断言行数，不只断言「没异常」 |
 
+⚠️ 第四种：**有行 ≠ 有官方数据** —— 按 `source` 拆开看（见下节）。
+
 ## 常见错误
 
 | 症状 | 原因 |
 | :--- | :--- |
 | 拿到乱码的名称 | gtimg 未按 GBK 解码 |
 | 涨跌幅放大 100 倍 | gtimg `[32]` 当小数用了 |
-| 某只 ETF 名称是 null | LOF 不在 `instruments_etf`，需 LGDB 兜底 |
+| 某只 LOF 名称是 null | 不在 `instruments_etf`；补名走 LGDB `cmd=get`（带重试） |
 | LGDB 返回 `[]` 且重试 3 次 | 硬拼了当日键 |
-| TickFlow 报 PermissionError | Free 档；这是能力边界不是配置错误 |
-| 探针在本机跑通但服务里失败 | 服务由 launchd 托管，HOME/PATH 不完整，路径要 `expanduser` |
+| TickFlow 报 PermissionError | Free 档；能力边界非配置错误 |
 | 3021 返 404 就断定桥死了 | 用了 GET；必须 POST |
 | 3021 返 400 Missing required fields | 字段名错，要 `symbols/start_time/end_time` |
-| 某个标的数对但量级差 100 倍 | volume 股/手没换算，或照抄了相邻文件的 floor/round |
+| 数对但量级差 100 倍 | volume 股/手没换算，或照抄了相邻文件的 floor/round |
 | 以为缺口补上了（有行数） | 没看 `source`，可能是 `intraday_buffer` 合成 |
+| 探针本机跑通但服务里失败 | launchd 托管，HOME/PATH 不完整，路径要 `expanduser` |
 
 ## 查接口 401 时先复用会话，别重新 login
 
-验证「页面字段为什么空」常需要调 `/api/*`，但未登录一律 401。
-**不要反复试密码** —— 失败 5 次按 IP 锁 5 分钟。直接复用已登录会话：
-
-```bash
-cd ~/projects/tsp && TOK=$(python3 -c "
-import json,time
-d=json.load(open('data/user_data/auth.json'))['sessions']
-now=time.time(); print([k for k,v in d.items() if v>now][-1])
-") && curl -s -b "tf_session=$TOK" http://127.0.0.1:8888/api/settings/data-sources | head -c 400
-```
-
-`sessions` 是 `{token: expire_ts}` 字典，取未过期的任一即可。
+未登录调 `/api/*` 一律 401（不是故障）。**别反复试密码** —— 失败 5 次按 IP 锁 5 分钟。
+直接复用 `data/user_data/auth.json` 的 `sessions`（`{token: expire_ts}`）作 `tf_session` cookie，
+完整命令见 [`references/session.md`](references/session.md)。
 
 ## 边界
 
