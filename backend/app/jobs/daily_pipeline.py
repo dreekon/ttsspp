@@ -657,6 +657,31 @@ def run_now(
     else:
         skipped.append("sync_index")
 
+    # Step 2.4: 日K扩展字段 (pre_close/pct_chg/pe_ttm/pb/total_mv…) 增量回补
+    # 走 LGDB .15 的 ext 取数, 补 kline_daily_ext / kline_etf_daily_ext 当日分区。
+    #
+    # **刻意不进 stage_errors**(2026-10-23 用户定): 扩展字段是"锦上添花", 缺了
+    # 页面/实时行情/策略主链路都照常工作(读取端只在显式传 ext_columns 时才 JOIN)。
+    # 若把它计入 stage_errors, 整个管道会抛 PipelineStageError → job 终态 failed,
+    # 反过来让用户误以为"数据没同步成", 从而不敢用实时功能。故这里只 WARNING + 计数。
+    ext_backfill_rows = 0
+    ext_backfill_error = None
+    try:
+        from app.services.lgdb_daily_ext_backfill import backfill_dates
+        _ext_dates = [today.isoformat()]
+        _ext_res = backfill_dates(_ext_dates, day_workers=1, log=logger.info)
+        ext_backfill_rows = int(_ext_res.get("rows") or 0)
+        if ext_backfill_rows:
+            # 有效缓存键只有 daily/enriched/etf_daily/etf_enriched 等 (见 api/data._table_cache),
+            # 写 "daily_ext" 会被静默跳过。ext 与 daily 同源, 清 daily 即可。
+            _invalidate("daily")
+            _invalidate("etf_daily")
+        emit("sync_ext", 90, f"日K扩展字段完成,{ext_backfill_rows} 行")
+    except Exception as e:  # noqa: BLE001 — 扩展字段失败不阻断管道
+        ext_backfill_error = str(e)[:200]
+        logger.warning("日K扩展字段回补失败(不影响看盘/实时): %s", e)
+        emit("sync_ext", 90, f"日K扩展字段跳过:{ext_backfill_error}")
+
     # Step 2.5: 分钟 K 同步(可选) — 未启用或无 capability 时静默跳过(不 emit)
     from app.services import preferences
     minute_on = preferences.get_minute_sync_enabled()
@@ -836,6 +861,8 @@ def run_now(
         "integrity_repair_from": repair_start.isoformat() if repair_start else None,
         "integrity_issues": len(integrity_issues),
         "skipped_stages": skipped,
+        "ext_backfill_rows": ext_backfill_rows,
+        "ext_backfill_error": ext_backfill_error,
         "stage_errors": stage_errors,
     }
 

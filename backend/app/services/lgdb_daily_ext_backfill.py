@@ -302,6 +302,71 @@ def write_partition(df: pl.DataFrame, out_dir: Path, d: str) -> int:
     return df.height
 
 
+def backfill_dates(
+    dates: list[str],
+    *,
+    workers: int = WORKERS,
+    day_workers: int = 6,
+    limit: int | None = None,
+    log=print,
+) -> dict:
+    """可编程入口: 回补指定日期列表的 ext 数据 (供 daily_pipeline 调用)。
+
+    与 CLI 的 main() 共用同一套取数/分流/写盘逻辑, 区别只是参数来自入参而非 argparse。
+
+    返回 {"days": 处理天数, "rows": 总行数, "fails": 取数失败数, "written": {stock,etf}}
+    """
+    data_dir = resolve_data_dir()
+    stock_set, etf_set = load_symbol_sets(data_dir)
+    log(f"ext 回补: {len(dates)} 天, 股票 {len(stock_set)} 只 / ETF {len(etf_set)} 只")
+
+    def _process_day(d: str) -> tuple[str, int, int, dict]:
+        ymd = d.replace("-", "")
+        codes = symbols_for_day(ymd, limit)
+        if not codes:
+            return d, 0, 0, {}
+        rows: list[dict] = []
+        fails = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(fetch_symbol_day, c, ymd) for c in codes]
+            for fut in as_completed(futs):
+                try:
+                    rows.extend(fut.result())
+                except Exception:  # noqa: BLE001
+                    fails += 1
+        if not rows:
+            return d, 0, fails, {}
+        df = pl.DataFrame(rows)
+        cls_map = {s: classify(s, stock_set, etf_set) for s in df["symbol"].unique()}
+        written = {"stock": 0, "etf": 0}
+        for kind, tbl in (("stock", TABLE), ("etf", ETF_TABLE)):
+            syms = [s for s, k in cls_map.items() if k == kind]
+            if not syms:
+                continue
+            sub = df.filter(pl.col("symbol").is_in(syms))
+            written[kind] = write_partition(sub, data_dir / tbl, d)
+        return d, df.height, fails, written
+
+    total_rows = total_fails = 0
+    agg = {"stock": 0, "etf": 0}
+    with ThreadPoolExecutor(max_workers=max(1, min(8, day_workers))) as dpool:
+        futs = {dpool.submit(_process_day, d): d for d in dates}
+        for fut in as_completed(futs):
+            d = futs[fut]
+            try:
+                _d, n, fails, info = fut.result()
+            except Exception as e:  # noqa: BLE001 — 单日失败不阻断其余
+                log(f"ext 回补 {d} 失败: {e!r}")
+                total_fails += 1
+                continue
+            total_rows += n
+            total_fails += fails
+            for k, v in info.items():
+                agg[k] = agg.get(k, 0) + v
+    log(f"ext 回补完成: {total_rows} 行, 失败 {total_fails}, 写入 {agg}")
+    return {"days": len(dates), "rows": total_rows, "fails": total_fails, "written": agg}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("start", nargs="?", help="起始日期 YYYY-MM-DD")
