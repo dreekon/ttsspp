@@ -8,9 +8,10 @@ whenToUse: （仅前端 UI 展示，不进入模型 catalog；真正的触发词
 
 ## 触发条件
 
-- 要接入新数据（ETF 实时价、板块、两融、资金流…），先确认哪个源真的有
-- 页面字段为空 / 全 0 / 全是 null，需要区分「源没有」和「代码错」
-- 有人（包括文档、README、上游 skill）说「用 X 源拿 Y」，要核实
+- 接入新数据前，先确认哪个源真的有
+- 页面字段为空/全 0/null，区分「源没有」与「代码错」
+- 有人（含文档、README、上游 skill）说「用 X 源拿 Y」，要核实
+- 某标的该归股票还是 ETF；LGDB 7899 不通是同步期还是真挂了
 
 **不要**用它判断业务逻辑对错 —— 本 skill 只回答「源里有没有这条数据」。
 
@@ -26,11 +27,11 @@ TSP 踩过两次「文档/上游 skill 说可以，实测不行」：ETF 实时�
 
 | 源 | 能给 | 硬边界 |
 | :--- | :--- | :--- |
-| **fuyao**（aicubes.cn） | 股票实时快照 5578 只、股票日K/复权/财务 | **快照只含股票**。`51x/58x/15x/16x`（ETF/LOF）**0 条** |
-| **TickFlow**（Free 档） | 日K、复权因子、财务、标的维表 | 实时行情/分钟K 抛 `PermissionError: 免费服务不支持实时行情数据` |
-| **gtimg**（qt.gtimg.cn） | ETF/LOF 实时快照、分钟K、股票分钟K | 无 SLA、GBK 编码、`[32]` 是百分数（详见 `docs/data-structure.md`） |
-| **LGDB**（10.10.10.15:7899） | 历史日K/分钟K/净值（含 `日k`/`分钟k`/`复权` 等，另有 13 张结构化表定义于 `scripts/trading/scripts/lgdb_schema.py::TABLE_BY_NAME`） | **当日键必然不存在**；单键偶发返空；只支持 get/vals/keys/len |
-| **LGDB 适配层**（10.10.10.10:3021） | TSP 实际调的就是这一层，不是直连 `.15:7899` | **必须 POST**；字段名固定 `symbols/start_time/end_time` |
+| **fuyao**（aicubes.cn） | 股票实时快照 5578 只、日K/复权/财务 | **快照只含股票**，ETF/LOF 段 0 条 |
+| **TickFlow**（Free 档） | 日K、复权因子、财务、维表 | 实时/分钟K 抛 `PermissionError: 免费服务不支持实时行情数据` |
+| **gtimg**（qt.gtimg.cn） | ETF/LOF 实时快照、分钟K | 无 SLA、GBK 编码、`[32]` 是百分数 |
+| **LGDB**（`.15:7899`） | 历史日K/分钟K/净值（13 张结构化表见 `lgdb_schema.py::TABLE_BY_NAME`） | **当日键必然不存在**；单键偶发返空；只支持 get/vals/keys/len |
+| **LGDB 适配层**（`.10:3021`） | TSP 实际调的这层，非直连 `.15` | **必须 POST** + `symbols/start_time/end_time` |
 
 细节见 `docs/data-structure.md` §一~§三（改数据源前先读对应那节）。
 
@@ -41,13 +42,13 @@ TSP 踩过两次「文档/上游 skill 说可以，实测不行」：ETF 实时�
 
 只需结论时看下表，**不要凭印象直接跑**：
 
-| 探针 | 一条命令的核心 | 判据（什么算通过） |
-|---|---|---|
-| fuyao 快照覆盖 | `GET /api/a-share/prices/snapshot?offset=0&limit=6000` | 5578 行、ETF-like = **0** |
-| TickFlow 实时 | `get_client().quotes.get(symbols=[...])` | 抛 `PermissionError` = 免费档无实时 |
-| gtimg 批量 | `GET qt.gtimg.cn/q=<逗号分隔>` | HTTP 200 + 逐行 `len(fields) >= 33`（实测 88） |
-| LGDB 裸接口 | `?cmd=len` / `?cmd=keys` / `?cmd=get` | `len` 返整数；当日键返 `[]` 属正常 |
-| LGDB 适配层 3021 | **POST** `/minute` + `symbols/start_time/end_time` | 200 + `{"data":[...]}`；GET 会 404 |
+| 探针 | 判据（什么算通过） |
+|---|---|
+| fuyao 快照覆盖 | 5578 行、ETF-like = **0** |
+| TickFlow 实时 | 抛 `PermissionError` = 免费档无实时 |
+| gtimg 批量 | 200 + 逐行 `len(fields) >= 33`（实测 88） |
+| LGDB 裸接口 | `len` 返整数；当日键返 `[]` 属正常 |
+| LGDB 适配层 3021 | **POST** 200 + `{"data":[...]}`；GET 返 404 |
 
 **三条最容易踩的判据陷阱**（详证见 references）：
 
@@ -71,6 +72,12 @@ TSP 的分类**只由维表决定**（`repository.py::resolve_asset_type`）：�
 名称都在维表的 `name` 列；只有维表里没有的（LOF 曾是例外）才需去 LGDB 取 —— **只有直连 `.15:7899` 的
 `cmd=get` 才带 `name`，走适配层 3021 不返回**，且必须带重试（偶发空 body）。
 详见 [`references/classification.md`](references/classification.md)。
+
+## LGDB「7899 不通」：先分清是同步期还是真挂了
+
+**7899 在每日同步期间必然不通**（编排脚本第一步就是停服释放 LevelDB 锁），故此探针在同步窗口报 FAIL 属**正常**。
+判定顺序：ping 主机 → 看 `stockdb`/`数据更新` 进程 → 看 `.part` 数量与字节数（**目录 mtime 变化不算进度**）。
+完整命令与结论表见 [`references/lgdb-sync.md`](references/lgdb-sync.md)。
 
 ## 三步判定流程
 
