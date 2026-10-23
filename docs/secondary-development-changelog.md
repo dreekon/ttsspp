@@ -295,3 +295,59 @@ python3 scripts/upgrade_check.py <目标Tag或分支>
 | 调度注册文件备份 | `backend/app/jobs/trading_scripts.py.bak-20261020-2235` |
 
 回滚方式：恢复数据库备份 + 把 `tb_week_review` / `tb_ta_check` 两条 job 从 `jobs` 列表移除并重启服务。
+
+## 11. S10 溢价接入开放面 + MCP 桥（2026-10-23）
+
+### 11.1 改动动机
+
+S10 溢价套利是主线策略，但 `/api/s10/premium` 从未进入 `api_gateway._RULES`，
+外部（MCP / 脚本 / 门户）用 Token 调用一律 403 —— 面板能看、程序拿不到。
+本次把**只读快照**纳入开放面，并包成 MCP 工具给 DSH 用。
+
+### 11.2 契约变更（Tier A 新增 1 个端点）
+
+| 端点 | scope | 说明 |
+| --- | --- | --- |
+| `GET /api/s10/premium` | `read:market` | S10 池 ETF/LOF 溢价快照（现价聚合 + T-1 净值派生） |
+
+**刻意不开放**（保持管理面最小）：
+
+| 端点 | 理由 |
+| --- | --- |
+| `GET /api/s10/config` | 池配置回显（阈值/强弱档名单）属管理面 |
+| `POST /api/s10/config` | 会写 `preferences.s10_config`，是写操作 |
+| `GET /api/s10/history` | 溢价触发事件历史，本次未纳入（可后续单独评估） |
+
+规则用**全路径** `("/api/s10/premium", "read:market")` 而非前缀 `/api/s10`：
+前缀匹配语义为 `path == prefix or path.startswith(prefix + "/")`，若用前缀会连带
+吞掉 `/config`，把写端点也放开。已在 `test_api_gateway.py` 加断言锁死该边界。
+
+### 11.3 涉及文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `backend/app/services/api_gateway.py` | `_RULES` 新增 1 条（含注释说明为何用全路径） |
+| `backend/tests/test_openapi_contract.py` | 快照 `EXPECTED_OPEN_ENDPOINTS` 增补该端点 |
+| `backend/tests/test_api_gateway.py` | 新增 4 条断言：premium 放行、config(GET/POST)/history 拒绝 |
+| `mcp-server/src/tsp_mcp_server/server.py` | 新增 `get_s10_premium` 工具（read:market 档） |
+
+### 11.4 验证结果
+
+| 项 | 结果 |
+| --- | --- |
+| 后端测试 | `test_openapi_contract` + `test_api_gateway` + `test_layering` → **18 passed** |
+| Token 调 `/api/s10/premium` | **200**，10 只，`warn_count=1`（513100 纳指ETF 溢价 14.58%） |
+| Token 调 `/api/s10/config` GET/POST、`/history` | **403**（边界成立） |
+| 无 Token 调 `/api/s10/premium` | **401**（未登录，符合预期） |
+| MCP 工具 | `get_s10_premium` 注册成功，返回 10 条 / 2.4KB；DSH 侧 `mcp__tsp__get_s10_premium` 可调 |
+
+### 11.5 已知口径（非本次引入）
+
+`change_pct` 在**盘前/当日无实时行情**时为 `null` 属**设计正确**：
+`quote_date`（10-22）≠ 今天（10-23）时，代码刻意不把昨日涨跌当成今日涨跌。
+盘中行情到位后自然有值，不要当 bug 修。
+
+### 11.6 回滚方式
+
+恢复 `backend/app/services/api_gateway.py.bak-20261023-092443` 及两个测试备份，
+重启 `com.tickflow.tsp`，再从 `cordis.patch.yml` 移除 `mcp-tsp` 行即可。
