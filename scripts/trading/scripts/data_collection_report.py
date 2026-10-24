@@ -6,6 +6,7 @@
 ③ 日K/5分钟K 改为带滞后天数的三态（0 天 ✅ / 1 天 ⚠️ / ≥2 天 ❌）。
 """
 from datetime import date, timedelta
+import json
 import os
 import subprocess
 import urllib.request
@@ -135,6 +136,64 @@ def probe_lgdb(timeout=6):
         return False, "LGDB " + LGDB_HOST + " 不可达: " + type(e).__name__ + ": " + str(e)
 
 
+def fetch_sync_status(timeout=8):
+    """从 15 的 7898 端点拉同步/服务状态。失败返回 None。
+
+    为什么需要（2026-10-24 立）: 原有日报只核 8 张表最新日期, 看不出「服务挂了」
+    和「同步跑了但没跑完」。2026-10-23 实测 stockdb 服务 17:05 启动失败退出,
+    7899 断连 5.5 小时, 而日报当天仍显示「日K ✅」(数据停在当天, 日期比对无感)。
+    7898 端点由 Windows 计划任务常驻 (lgdb-status-endpoint + keepalive 每5分钟)。
+    """
+    url = "http://10.10.10.15:7898/status"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "tsp-collect-report"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "ignore"))
+    except Exception:  # noqa: BLE001 — 端点不可用不阻断日报
+        return None
+
+
+def _sync_section(st):
+    """把 7898 状态渲染成日报的几行。st=None 表示端点不可达。"""
+    if st is None:
+        return [
+            "🔄 LGDB 同步: ❓",
+            "   状态端点 7898 不可达（服务层未知）",
+            "",
+        ]
+    svc = st.get("service") or {}
+    syn = st.get("sync") or {}
+    lines = []
+    # 服务层: 进程 + 端口 + 任务状态
+    running = svc.get("process_running")
+    port_ok = svc.get("port_7899")
+    ok = bool(running and port_ok)
+    lines.append(f"🔄 LGDB 服务: {'✅' if ok else '❌'}")
+    lines.append(
+        f"   进程{'在' if running else '不在'} · 7899{'监听中' if port_ok else '不通'}"
+        f" · 任务{svc.get('task_state') or '未知'}"
+    )
+    # 同步层: rc + 完成分片
+    rc = syn.get("last_rc")
+    done = syn.get("done_shards") or []
+    pend = syn.get("pending_shards") or []
+    lines.append(f"   上次同步 rc={rc} · 完成[{','.join(done) or '-'}] · 未完成[{','.join(pend) or '-'}]")
+    if syn.get("finished_at"):
+        lines.append(f"   结束于 {syn.get('finished_at')}")
+    # 分片层: 每个分片是否 complete + 文件数/体积
+    shards = st.get("shards") or {}
+    if shards:
+        parts = []
+        for name, info in shards.items():
+            if not info.get("exists"):
+                continue
+            parts.append(f"{name}={'✅' if info.get('complete') else '⏳'}{info.get('size_gb', 0)}G")
+        if parts:
+            lines.append("   分片: " + " · ".join(parts))
+    lines.append("")
+    return lines
+
+
 def main():
     today = date.today().isoformat()
     lines = []
@@ -213,7 +272,10 @@ def main():
     lines.append(f"   最新日期: {market_date or '无'}")
     lines.append("")
 
-    # 9. 汇总
+    # 9. LGDB 服务与同步状态（7898 端点；端点不可达只提示，不计入 ok_count）
+    lines.extend(_sync_section(fetch_sync_status()))
+
+    # 10. 汇总
     ok_count = sum([sector_ok, k5_ok, sent_ok, etf_ok, margin_ok, lhb_ok, nav_ok, market_ok])
     total = 8
     lines.append("=" * 30)
