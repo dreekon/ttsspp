@@ -1085,3 +1085,96 @@ ETF 维表：2152 → **2247** 只（LOF 383 → 478）。
 缓存但不做时效校验**，本次只修了 `lgdb_backfill_lof_etf` 的 `load_index`。若那三个脚本
 在缓存过期后运行，仍会漏数据。建议后续把重建逻辑抽到共享模块，未做（遵循「尽量少动官方/
 既有功能」原则，待确认后再统一）。
+
+## §21 升级上游 v0.3.14 → v0.3.17（2026-10-26）
+
+### 21.1 为什么要升
+
+「项目本身在活跃演进，若官方方案已覆盖我们的外挂，应优先用官方、调整二开」。
+升级前逐项核对，**v0.3.17 其实没有替代任何二开功能**（见 21.2），但带来了两个
+**真实的并发写数据损坏修复**，而我们有两条分钟写入链路，风险高于上游默认配置。
+
+### 21.2 官方 v0.3.17 新增 vs 我们的二开（逐项核对，零重叠）
+
+| v0.3.17 新增 | 我们的对应外挂 | 是否替代 |
+| --- | --- | --- |
+| `api/guardian.py` / `backtest/guardian*.py` / `services/guardian_*` | — | 全新（策略守护，回测侧） |
+| `api/lab.py` / `services/lab_schedule.py` | — | 全新（实验室调度） |
+| `backtest/robust_optimizer.py` | — | 全新 |
+| `services/minute_gaps.py` | `lgdb_minute_backfill` / `backfill_minute_from_lgdb` | **否**：上游只「检测」不「补齐」 |
+| `services/mining_lock_admin.py` | — | 全新 |
+| `app/logfile.py` | — | 日志方案重构（见 21.5） |
+
+反向核对：`gtimg_minute` / `intraday_persist` / `lgdb_*`(12 个) / `s10_*` /
+`moneyflow` / `stocksdk` / `week_review` / `trading_scripts` —— 上游 **0 处命中**。
+
+### 21.3 冲突实况
+
+事前用临时 clone 做了真实合并演练，结论：**1 个文件 / 1 个冲突块**。
+
+> 修正：早前口头说的「25 个冲突文件」是错的 —— 那是「两边都改过的文件」清单，
+> git 三段合并能自动处理其中 24 个。真实冲突只有 1 个。
+
+冲突位置 `backend/app/api/kline.py` 的「本地分钟不完整怎么办」：
+
+| 侧 | 逻辑 | 适用 |
+| --- | --- | --- |
+| 上游 | 返回已有行 `source="local_partial"` | **历史日期** |
+| 我们 | 读实时快照累积的内存缓冲 `source="live"` | **当日** |
+
+上游注释明确「当日盘中不适用」，正是我们补的位置 → **语义互补**。
+解法按 `历史 partial → 当日 buffer → 兜底实时拉取` 顺序保留两侧。
+
+### 21.4 升级带来的关键收益
+
+```python
+# kline_sync._atomic_write_parquet
+- tmp = out.with_name(out.name + ".tmp")                    # 固定名，两个写者会撞
++ tmp = out.with_name(f"{out.name}.{uuid.uuid4().hex[:8]}.tmp")
+
+# minute_refresh（读-改-写必须持锁，否则后写者以过期基底覆盖丢整批）
++ with self._repo._write_lock:
++     written = kline_sync._write_minute_partition(...)
+```
+
+**我们有 `intraday_persist`（二开）+ `minute_refresh`（官方，已关闭）两条链路，
+并发写同一分区的风险比上游默认高。** 这两个修复是本轮升级的主要价值。
+
+### 21.5 一个需要注意的副作用：日志路径变了
+
+v0.3.17 新增 `app/logfile.py` 重构日志：**`data/backend.log` 不再生成**，
+改由 launchd 重定向到 `data/tsp-stdout.log` / `data/tsp-stderr.log`
+（后者已 353 MB，需留意轮转）。
+
+排查日志时不要再 `grep data/backend.log`。
+
+### 21.6 验证
+
+| 项 | 结果 |
+| --- | --- |
+| 后端全量 | **3404 passed, 8 skipped, 1 xfailed**（升级前 3112） |
+| 分钟专项 | `test_minute_routing` / `test_minute_gaps` / `test_minute_integrity_fixes` / `test_minute_refresh` **85 passed** |
+| 前端类型 | `tsc --noEmit` 0 错误 |
+| 前端构建 | `pnpm build` ✓ 13.92s |
+| 冲突点实测 | `/api/kline/minute` 历史日 239 行 `source=local`、当日 241 行 |
+| 页面 | `/` `/s10` `/data` `/screener` `/backtest` `/settings` 全部 200 |
+| S10 新字段 | `slope`/`rank`/`in_pool` 正常返回，`momentum_pool` 有值 |
+| 启动错误 | 18:00 后 **0 个 ERROR** |
+
+### 21.7 过程
+
+1. 备份：`/tmp/tsp-pre-upgrade-20261026-175311.tar.gz`
+2. 提交今日改动（2 个 commit，工作区清零）
+3. `git checkout -b upstream/v0.3.17` → `git merge v0.3.17`
+4. 解冲突（1 处）→ `uv sync`（`uv.lock` 有变更）
+5. 全量测试 + 前端检查 + 重启 + 端点实测
+
+### 21.8 回滚
+
+```bash
+git checkout main          # 回到升级前（1c496a7f / 3fd8502d）
+pnpm build                 # 重建升级前前端
+launchctl kickstart -k gui/$(id -u)/com.tickflow.tsp
+```
+
+备份 tar 包含升级前全部源码（不含 data）。
