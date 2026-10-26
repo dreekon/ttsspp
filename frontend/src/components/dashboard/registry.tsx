@@ -198,8 +198,13 @@ export const WIDGET_DEFS: WidgetDef[] = [
     render: ctx => sectionCard(<TrendWidget ctx={ctx} />),
   },
   {
-    id: 's10-premium', label: 'S10溢价', icon: ShieldCheck, minW: 3, minH: 5, defW: 6, defH: 8,
-    render: () => <S10PremiumWidget />,
+    id: 's10-premium', label: 'S10溢价', icon: ShieldCheck, minW: 3, minH: 5, defW: 4, defH: 9,
+    render: ctx => (
+      <S10PremiumWidget
+        activeSymbol={ctx.activeSymbol('s10')}
+        onStockClick={(symbol, name, navList) => ctx.openStock('s10', symbol, name, navList)}
+      />
+    ),
   },
   {
     id: 'concept-rank', label: '概念热度', icon: Flame, minW: 3, minH: 6, defW: 6, defH: 8,

@@ -51,6 +51,8 @@ export const QK = {
   extSeries:           (colsKey: string, date?: string | null, symbolsKey?: string) => ['ext-series', colsKey, date ?? '', symbolsKey ?? ''] as const,
   marketSnapshot:       ['market-snapshot'] as const,
   limitLadder:          (asOf?: string) => ['limit-ladder', asOf] as const,
+  /** S10 溢价快照 (看板卡与 /s10 页共用, 60s 轮询; 不进 SSE 失效前缀 — 净值/日K 不随 tick 变) */
+  s10Premium:           ['s10-premium'] as const,
 
   // Backtest
   backtestStatus:       ['backtest-status'] as const,

@@ -2296,6 +2296,81 @@ export interface SectorRotationUniverseItem {
 
 // ===== 二开扩展类型 (frontend/src/custom/) =====
 
+/** S10 溢价快照单项 (后端 app/api/s10_premium.py::s10_premium) */
+export interface S10PremiumItem {
+  symbol: string
+  code: string
+  name?: string | null
+  last: number | null
+  prev_close?: number | null
+  /** 今日涨跌幅 (%), 后端按「现价 vs 昨收」计算; 行情非当日时为 null */
+  change_pct?: number | null
+  nav: number | null
+  nav_date: string | null
+  premium_pct: number | null
+  status: 'ok' | 'warn' | 'strong' | 'stale' | 'no_data'
+  note: string | null
+  strong: boolean
+  /** 15 日加权斜率 (%, 均值归一化); 日K 不足或无数据时为 null */
+  slope?: number | null
+  /** 候选池名次 (slope ≥ 门槛才入池); 未入池为 null */
+  rank?: number | null
+  in_pool?: boolean
+  atr14?: number | null
+  kline_date?: string | null
+  slope_basis?: string | null
+}
+
+/** S10 策略参数 (单一来源 backend/app/services/s10_momentum.py::strategy_params) */
+export interface S10StrategyParams {
+  slope_period: number
+  slope_min: number
+  slope_max_buy: number
+  atr_period: number
+  atr_multiplier: number
+  atr_min_stop: number
+  top_n: number
+  rank_gap_switch: number
+}
+
+export interface S10PremiumResp {
+  items: S10PremiumItem[]
+  warn_count: number
+  pool_avg_premium: number | null
+  nav_date: string | null
+  server_time: string
+  /** 候选池 (slope ≥ 门槛) 按斜率降序, 第 1 名即脚本的「建议买入」标的 */
+  momentum_pool?: Array<{ code: string; name: string | null; slope: number | null; rank: number | null }>
+  strategy_params?: S10StrategyParams
+}
+
+/** S10 池配置 (⚙️ 弹窗回显, GET /api/s10/config) */
+export interface S10Config {
+  pool: string[]
+  warn: string[]
+  strong: string[]
+  threshold: number
+  defaults: { pool: string[]; warn: string[]; strong: string[]; threshold: number }
+  available_etfs: string[]
+}
+
+/** S10 溢价跨阈值事件 (📋 历史, GET /api/s10/history) */
+export interface S10PremiumEvent {
+  ts: string
+  symbol: string
+  code: string
+  event: 'enter_warn' | 'exit_warn'
+  premium_pct: number | null
+  last: number | null
+  nav: number | null
+}
+
+export interface S10HistoryResp {
+  events: S10PremiumEvent[]
+  total: number
+  error?: string
+}
+
 /** 定时任务报告 (WorkBuddy automation 推送, GET/POST /api/wb/tasks) */
 export type WbTask = {
   ts: number
@@ -2359,6 +2434,18 @@ export interface UpgradeGuardStatus {
 // ===== API surface =====
 export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
+
+  /** S10 溢价快照 (二开: api/s10_premium.py, 含动量斜率/候选池排名) */
+  s10Premium: () => request<S10PremiumResp>('/api/s10/premium'),
+  /** S10 池配置 (管理面, 仅面板会话; 开放面刻意不放开) */
+  s10Config: () => request<S10Config>('/api/s10/config'),
+  s10SaveConfig: (body: { pool: string[]; warn: string[]; strong: string[]; threshold: number }) =>
+    request<{ ok: boolean; config?: unknown; error?: string }>('/api/s10/config', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  /** S10 溢价跨阈值事件历史 */
+  s10History: () => request<S10HistoryResp>('/api/s10/history'),
 
   /** 定时任务报告: 时间倒序 + 文件内总数 (二开: custom/wbtasks) */
   wbTasks: (params?: { days?: number; limit?: number; task?: string; status?: string }) => {

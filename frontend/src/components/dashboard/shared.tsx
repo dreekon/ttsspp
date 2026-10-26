@@ -58,13 +58,15 @@ export function compactCount(v: number | null | undefined) {
   return x.toFixed(0)
 }
 
-export function SectionTitle({ icon: Icon, title, hint, onConfig, configTitle }: {
+export function SectionTitle({ icon: Icon, title, hint, onConfig, configTitle, action }: {
   icon: typeof Activity
   title: string
   hint?: ReactNode
   /** 传入即在标题行右侧加配置齿轮 (如情绪雷达的评分口径编辑) */
   onConfig?: () => void
   configTitle?: string
+  /** 标题行右侧自定义动作 (如 S10 卡的「进完整页」链接); 与 onConfig 可并存 */
+  action?: ReactNode
 }) {
   return (
     <div className="mb-2 flex items-center justify-between gap-2">
@@ -75,6 +77,7 @@ export function SectionTitle({ icon: Icon, title, hint, onConfig, configTitle }:
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
         {hint && <span className="font-mono text-[10px] text-muted">{hint}</span>}
+        {action}
         {onConfig && (
           <button
             type="button"

@@ -5,38 +5,25 @@
  * - 160723/513100 溢价>10% → ⚠️ + 历史胜率文案 (不硬跳过, 人工决策)
  * - 513310/501225 高溢价=强势, 豁免告警
  *
+ * 动量口径 (与 14:50 实盘信号 s10_live_signal.py 同源, 原语在 services/s10_momentum.py):
+ * - 15 日加权斜率 ≥ 0.085 进候选池, 按斜率降序排名; 斜率 > 2.55 不追
+ * - ATR14×2 止损 (保底成本×0.85); 跌出前 3 或与第 1 名差距 >15% 切换
+ * - 页面只读展示, 不参与交易决策
+ *
  * 交互: 列排序 / 行展开(口径详情+操作链接) / 30s 自动刷新
  */
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, RefreshCw, Loader2, ShieldCheck, Settings, History } from 'lucide-react'
 import { cn } from '@/lib/cn'
+import { api, type S10Config, type S10HistoryResp, type S10PremiumItem, type S10PremiumResp, type S10StrategyParams } from '@/lib/api'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 
-/** 与后端契约对齐的类型 */
-interface S10Item {
-  symbol: string
-  code: string
-  name?: string | null
-  last: number | null
-  prev_close?: number | null
-  /** 今日涨跌幅 (%), 后端按「现价 vs 昨收」计算; 行情非当日时为 null */
-  change_pct?: number | null
-  nav: number | null
-  nav_date: string | null
-  premium_pct: number | null
-  status: 'ok' | 'warn' | 'strong' | 'stale' | 'no_data'
-  note: string | null
-  strong: boolean
-}
-interface S10Resp {
-  items: S10Item[]
-  warn_count: number
-  pool_avg_premium: number | null
-  nav_date: string | null
-  server_time: string
-}
+/** 与后端契约对齐的类型 — 单一来源 lib/api.ts (看板 S10 卡共用同一份) */
+type S10Item = S10PremiumItem
+type S10Params = S10StrategyParams
+type S10Resp = S10PremiumResp
 
-type SortKey = 'premium_pct' | 'code' | 'last' | 'nav' | 'change_pct'
+type SortKey = 'premium_pct' | 'code' | 'last' | 'nav' | 'change_pct' | 'slope' | 'rank'
 
 const STATUS_META: Record<S10Item['status'], { label: string; cls: string }> = {
   warn:    { label: '⚠️ 溢价超限', cls: 'text-warning bg-warning/10' },
@@ -54,6 +41,19 @@ function premCls(v: number | null | undefined): string {
   if (v == null) return 'text-muted'
   return v > 0 ? 'text-bull' : v < 0 ? 'text-bear' : 'text-muted'
 }
+/** 策略参数兜底: 后端未返回时用脚本常量 (s10_live_signal.py), 只影响文案不参与计算 */
+const PARAMS_FALLBACK: S10Params = {
+  slope_period: 15, slope_min: 0.085, slope_max_buy: 2.55,
+  atr_period: 14, atr_multiplier: 2.0, atr_min_stop: 0.85,
+  top_n: 3, rank_gap_switch: 0.15,
+}
+function slopeHint(it: S10Item, period: number): string {
+  if (it.slope == null) return '日K 不足或无数据, 斜率不可算'
+  const parts = [`${period}日加权斜率 ${it.slope.toFixed(4)} (${it.slope_basis ?? 'lgdb_daily'})`]
+  if (it.atr14 != null) parts.push(`ATR14 ${it.atr14.toFixed(4)}`)
+  if (it.kline_date) parts.push(`日K至 ${it.kline_date}`)
+  return parts.join(' · ')
+}
 
 export function S10Premium() {
   const [sortKey, setSortKey] = useState<SortKey>('premium_pct')
@@ -61,7 +61,7 @@ export function S10Premium() {
   const [preview, setPreview] = useState<{ symbol: string; name?: string } | null>(null)
   const [updatedAt, setUpdatedAt] = useState<string>('')
 
-  // 30s 轮询: 现价盘中在动, 净值 T-1 不变 (fetch 直接用, 避免为单页新增 api.ts 契约)
+  // 30s 轮询: 现价盘中在动, 净值 T-1 不变 (走 api.ts 统一封装与契约类型)
   const [data, setData] = useState<S10Resp | null>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [isFetching, setIsFetching] = useState(false)
@@ -70,9 +70,7 @@ export function S10Premium() {
   async function load() {
     setIsFetching(true)
     try {
-      const r = await fetch('/api/s10/premium')
-      if (!r.ok) throw new Error('HTTP ' + r.status)
-      const j: S10Resp = await r.json()
+      const j = await api.s10Premium()
       setData(j)
       setErr(null)
       setUpdatedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
@@ -84,23 +82,32 @@ export function S10Premium() {
     }
   }
 
-  // 首次 + 30s 轮询
-  useMemo(() => { void load() }, [])
-  useMemo(() => {
+  // 首次 + 30s 轮询。必须用 useEffect: 此前写成 useMemo, 返回的 cleanup 被忽略,
+  // 离开页面后 interval 不会清, 反复进出会把轮询叠加成 N 倍请求。
+  useEffect(() => {
+    void load()
     const t = setInterval(() => { void load() }, 30_000)
     return () => clearInterval(t)
   }, [])
 
   const items = data?.items ?? []
+  // 策略参数与候选池: 后端单一来源; 参数缺失时回退脚本常量 (仅文案)
+  const p: S10Params = data?.strategy_params ?? PARAMS_FALLBACK
+  const pool = data?.momentum_pool ?? []
   const sorted = useMemo(() => {
     const arr = [...items]
     arr.sort((a, b) => {
       if (sortKey === 'code') return sortDesc ? b.code.localeCompare(a.code) : a.code.localeCompare(b.code)
-      const av = (a[sortKey] ?? -999) as number
-      const bv = (b[sortKey] ?? -999) as number
+      const av = a[sortKey] as number | null | undefined
+      const bv = b[sortKey] as number | null | undefined
+      // 空值恒排末尾 (斜率可为负, 不能用固定哨兵值代替 null)
+      if (av == null && bv == null) return 0
+      if (av == null) return 1
+      if (bv == null) return -1
       return sortDesc ? bv - av : av - bv
     })
-    // 触发行永远置顶
+    // 默认按溢价排序时, 触发行置顶; 用户改按其他列排序时完全按该列排, 否则「排序无效」
+    if (sortKey !== 'premium_pct') return arr
     return [...arr.filter(x => x.status === 'warn'), ...arr.filter(x => x.status !== 'warn')]
   }, [items, sortKey, sortDesc])
 
@@ -111,22 +118,20 @@ export function S10Premium() {
 
   // ── ⚙️ 池配置 Dialog (二期C) ──
   const [cfgOpen, setCfgOpen] = useState(false)
-  const [cfg, setCfg] = useState<{pool: string[]; warn: string[]; strong: string[]; threshold: number; available_etfs: string[]} | null>(null)
+  const [cfg, setCfg] = useState<S10Config | null>(null)
   const [cfgSaving, setCfgSaving] = useState(false)
   // ── 📋 历史 Dialog (二期A) ──
   const [histOpen, setHistOpen] = useState(false)
-  const [hist, setHist] = useState<{events: Array<{ts: string; code: string; event: string; premium_pct: number | null}>; total: number} | null>(null)
+  const [hist, setHist] = useState<S10HistoryResp | null>(null)
 
   function openCfg() {
-    fetch('/api/s10/config').then(r => r.json()).then(j => setCfg(j)).catch(() => setCfg(null))
+    api.s10Config().then(setCfg).catch(() => setCfg(null))
     setCfgOpen(true)
   }
   function saveCfg() {
     if (!cfg) return
     setCfgSaving(true)
-    fetch('/api/s10/config', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pool: cfg.pool, warn: cfg.warn, strong: cfg.strong, threshold: cfg.threshold }) })
-      .then(r => r.json())
+    api.s10SaveConfig({ pool: cfg.pool, warn: cfg.warn, strong: cfg.strong, threshold: cfg.threshold })
       .then(() => { setCfgOpen(false); void load() })
       .finally(() => setCfgSaving(false))
   }
@@ -134,7 +139,7 @@ export function S10Premium() {
     return list.includes(v) ? list.filter(x => x !== v) : [...list, v]
   }
   function openHist() {
-    fetch('/api/s10/history').then(r => r.json()).then(j => setHist(j)).catch(() => setHist(null))
+    api.s10History().then(setHist).catch(() => setHist(null))
     setHistOpen(true)
   }
 
@@ -196,14 +201,16 @@ export function S10Premium() {
         </span>
       </div>
 
-      {/* 主表 */}
-      <div className="overflow-hidden rounded-card border border-border bg-surface/80">
-        <table className="w-full text-xs">
+      {/* 主表: 加了斜率/排名两列后窄屏必然超宽, 用横向滚动兜住 (不再被 overflow-hidden 裁掉) */}
+      <div className="overflow-x-auto rounded-card border border-border bg-surface/80">
+        <table className="w-full min-w-[720px] text-xs">
           <thead>
             <tr className="border-b border-border bg-elevated/40 text-muted">
               {([
                 ['code', '代码'], ['name', '名称'], ['last', '现价'], ['change_pct', '今涨跌'],
                 ['nav', 'T-1净值'], ['premium_pct', '溢价%'],
+                ['slope', `斜率${data?.strategy_params ? `(${data.strategy_params.slope_period}日)` : ''}`],
+                ['rank', '排名'],
               ] as [SortKey | 'name', string][]).map(([k, label]) => (
                 <th
                   key={k}
@@ -219,15 +226,14 @@ export function S10Premium() {
                 </th>
               ))}
               <th className="px-2 py-1.5 text-left font-medium">状态</th>
-              <th className="px-2 py-1.5 text-left font-medium">规则备注</th>
             </tr>
           </thead>
           <tbody>
             {isLoading && (
-              <tr><td colSpan={8} className="p-6 text-center text-muted"><Loader2 className="mx-auto h-4 w-4 animate-spin" /></td></tr>
+              <tr><td colSpan={9} className="p-6 text-center text-muted"><Loader2 className="mx-auto h-4 w-4 animate-spin" /></td></tr>
             )}
             {!isLoading && sorted.length === 0 && !err && (
-              <tr><td colSpan={8} className="p-6 text-center text-muted">暂无数据 — 检查 LGDB 净值表与行情服务</td></tr>
+              <tr><td colSpan={9} className="p-6 text-center text-muted">暂无数据 — 检查 LGDB 净值表与行情服务</td></tr>
             )}
             {sorted.map(it => {
               const meta = STATUS_META[it.status]
@@ -251,10 +257,17 @@ export function S10Premium() {
                   <td className={cn('px-2 py-1.5 font-mono font-medium', premCls(it.premium_pct))}>
                     {fmtPct(it.premium_pct)}
                   </td>
+                  <td className={cn('px-2 py-1.5 font-mono', premCls(it.slope))} title={slopeHint(it, p.slope_period)}>
+                    {it.slope != null ? it.slope.toFixed(4) : '—'}
+                  </td>
+                  <td className="px-2 py-1.5 font-mono">
+                    {it.rank != null
+                      ? <span className={cn('rounded px-1.5 py-0.5', it.rank === 1 ? 'bg-accent/15 text-accent' : 'text-secondary')}>#{it.rank}</span>
+                      : <span className="text-muted/60">—</span>}
+                  </td>
                   <td className="px-2 py-1.5">
                     <span className={cn('rounded px-1.5 py-0.5', meta.cls)}>{meta.label}</span>
                   </td>
-                  <td className="px-2 py-1.5 text-[11px] text-muted">{it.note ?? (it.strong ? '高溢价=强势, 不过滤' : '')}</td>
                 </tr>
               )
             })}
@@ -262,12 +275,67 @@ export function S10Premium() {
         </table>
       </div>
 
-      {/* 规则面板 */}
+      {/* 表格下方: 规则备注 (原末列) + 规则口径, 合成一块 — 长文案不再撑宽表格 */}
       <div className="rounded-card border border-border bg-surface/60 p-2.5 text-[11px] text-secondary">
-        <div className="mb-1 font-medium text-foreground">规则口径 (只读)</div>
-        溢价阈值 10% · 告警名单 160723/513100 · 强势豁免 513310/501225 ·
-        回测依据: 2026-08-07 两轮 swarm gate=PASS (基线 CAGR 46.64% → 定稿 52.74%)。
-        规则变更可在 ⚙️配置 中调整 (存 preferences)。
+        <div className="mb-1 font-medium text-foreground">备注</div>
+        <ul className="space-y-0.5">
+          {sorted.filter(it => it.note || it.strong).map(it => (
+            <li key={it.symbol} className="flex gap-1.5">
+              <span className="shrink-0 font-mono text-muted">{it.code}</span>
+              <span className={cn(it.status === 'warn' ? 'text-warning' : 'text-secondary')}>
+                {it.note ?? '高溢价=强势, 不过滤'}
+              </span>
+            </li>
+          ))}
+          {sorted.every(it => !it.note && !it.strong) && (
+            <li className="text-muted">本池无告警或强势豁免标的</li>
+          )}
+        </ul>
+        <div className="mt-2 border-t border-border/60 pt-1.5">
+          <span className="font-medium text-foreground">规则口径 (只读)</span>
+          <span className="ml-1">
+            溢价阈值 10% · 告警名单 160723/513100 · 强势豁免 513310/501225 ·
+            回测依据: 2026-08-07 两轮 swarm gate=PASS (基线 CAGR 46.64% → 定稿 52.74%)。
+            规则变更可在 ⚙️配置 中调整 (存 preferences)。
+          </span>
+        </div>
+      </div>
+
+      {/* 动量面板: 候选池 + 策略参数 (与 14:50 实盘信号同口径, 只读) */}
+      <div className="rounded-card border border-border bg-surface/80 p-2.5 text-xs">
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="font-medium text-foreground">动量候选池 (斜率 ≥ {p.slope_min} 入池, 按斜率降序)</span>
+          <span className="font-mono text-[11px] text-muted">
+            {pool.length > 0 ? `共 ${pool.length} 只 · 第1名 ${pool[0].name ?? pool[0].code}` : '空仓 (无标的达标)'}
+          </span>
+        </div>
+        {pool.length === 0 ? (
+          <div className="text-[11px] text-muted">
+            无 ETF 斜率 ≥ {p.slope_min} — 对应 14:50 信号脚本的「空仓等待」
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-1.5">
+            {pool.map(x => (
+              <span key={x.code}
+                className={cn('rounded border px-1.5 py-0.5 font-mono text-[11px]',
+                  x.rank === 1 ? 'border-accent bg-accent/10 text-accent' : 'border-border text-secondary')}>
+                {x.rank === 1 ? '🥇' : `#${x.rank}`} {x.code} {x.slope != null ? x.slope.toFixed(3) : '—'}
+                {x.rank === 1 && x.slope != null && x.slope > p.slope_max_buy && ' 过热不追'}
+              </span>
+            ))}
+          </div>
+        )}
+        <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px] text-muted sm:grid-cols-3">
+          <span>斜率窗口 {p.slope_period} 日 (加权回归)</span>
+          <span>门槛 {p.slope_min} · 买入上限 {p.slope_max_buy}</span>
+          <span>ATR{p.atr_period} × {p.atr_multiplier} 止损</span>
+          <span>止损保底 成本×{p.atr_min_stop}</span>
+          <span>跌出前 {p.top_n} 名切换</span>
+          <span>第1名差距 &gt; {Math.round(p.rank_gap_switch * 100)}% 切换</span>
+        </div>
+        <div className="mt-1.5 text-[11px] text-muted/80">
+          口径与 14:50 实盘信号脚本 s10_live_signal.py 一致 (日K=LGDB, 盘中用现价替换最后一根收盘) · 只读展示, 不参与溢价告警
+        </div>
       </div>
 
       {/* 个股详情 Dialog */}

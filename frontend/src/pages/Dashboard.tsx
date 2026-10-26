@@ -21,7 +21,7 @@ import { DEFAULT_LAYOUT, widgetDef, type WidgetCtx } from '@/components/dashboar
 import { cloneItems, GRID_COLS, type WidgetType } from '@/components/dashboard/layout'
 
 /** 打开个股预览的来源榜 (用于行高亮与切股导航列表) */
-type PreviewSource = 'gain' | 'loss' | 'amount' | 'active' | 'concept' | 'industry' | 'alert'
+type PreviewSource = 'gain' | 'loss' | 'amount' | 'active' | 'concept' | 'industry' | 'alert' | 's10'
 
 export function Dashboard() {
   const qc = useQueryClient()
