@@ -12,7 +12,7 @@
 | 数据 | 来源 | 覆盖 | 说明 |
 | :--- | :--- | :--- | :--- |
 | 股票实时行情 | **fuyao**（aicubes.cn） | 5578 只 | 盘中只推活跃/大盘股（约 1432 只），中小盘 4131 只靠盘后 dump 补齐 |
-| ETF/LOF 实时价 | **gtimg**（qt.gtimg.cn） | S10 池 11 只 | **2026-10-23 现状：只接了 S10**；全市场 2037 只 ETF/LOF 的实时仍是空缺（runtime `etf_symbol_count=0`） |
+| ETF/LOF 实时价 | **gtimg**（qt.gtimg.cn） | **2085 / 2152 只** | 2026-10-26 起已覆盖全市场（之前只有 S10 池 11 只）。实现：`services/gtimg_realtime.py` ← 待切到桥 `/realtime`，见 §三 适配层 |
 | 基金净值 | **本地** `data/fund_nav/part.parquet` | 15 只（S8 池） | LGDB 回退；上游 eastmoney |
 | 股票日K / 复权 / 财务 | fuyao dump | 全市场 | |
 | 分钟K / 全量分钟 | gtimg 盘中 + LGDB 盘后 | 沪深 5216 只 | 北交所 352 只只有 buffer 合成，无官方 OHLC |
@@ -111,6 +111,69 @@ curl -s -X POST http://10.10.10.10:3021/minute -H 'Content-Type: application/jso
 ```
 
 端点：`/daily` `/minute` `/adj_factor` `/moneyflow` `/realtime`。
+
+#### 桥在哪、谁写的、怎么改（2026-10-26 补，起因见下）
+
+**桥的代码不在本仓库**，跑在 NAS 上：
+
+```
+10.10.10.10:/vol1/1000/appdata/lgdb-tsp-bridge/bridge.py    # v1.3.4 / 2026-10-14
+进程: /usr/bin/python3 bridge.py --port 3021   (root, 开机自启)
+```
+
+> 这一段是补的坑：2026-10-26 要给「ETF 实时」补数据源时，因为 grep 不到桥，
+> 误以为 gtimg 只能直连，又写了一份 `services/gtimg_realtime.py` —— 而桥的
+> `/realtime` **主源本来就是 gtimg**（v1.3.0 起），功能已存在 12 天。
+> 改数据源前先看这张表，不要只看仓库。
+
+| 端点 | 上游 | 备注 |
+| :--- | :--- | :--- |
+| `GET/POST /realtime` | **腾讯 gtimg**（`qt.gtimg.cn/q=`，500 只/批，0.24s） | v1.3.0 起为主源；vibe-astock 降为回退 |
+| `POST /minute` | **LGDB `分钟k` 表**（不是 gtimg！） | 当日洞见下 |
+| `POST /daily` | LGDB `日k` 表 | 未复权真实价 |
+| `POST /adj_factor` | LGDB `mult` 单事件复权比 | 非累积，由 TSP 自行建链 |
+| `POST /moneyflow` | LGDB 资金流表 | — |
+| `GET /health` | — | 返回 `version` / `uptime_seconds` |
+
+**`/realtime` 用法**（`symbols` 可省略 = 全市场，走 60s 进程缓存）：
+
+```bash
+curl -s "http://10.10.10.10:3021/realtime?symbols=510300.SH,501225.SH"
+# → {"data":[{"ts_code","name","last","pre_close","open","high","low",
+#              "vol","amt","pct","change_amount","amplitude","turnover",...}]}
+```
+
+实测批量上限 **500 只/请求**（500 正常，超过需再验证）；返回字段名是 `ts_code`/`vol`/`amt`/`pct`。
+
+**桥已修过的坑（改桥前必读）**：
+
+| 版本 | 修的什么 |
+| :--- | :--- |
+| v1.3.2 | gtimg 成交量单位 —— **科创板 688/689 返回「股」**，其余（ETF/主板/创业板/北交所）是「手」，按代码判定 |
+| v1.3.1 | 全市场代码清单分层取数（LGDB → TickFlow → vibe）+ 本地 `allcodes_cache.json` |
+| v1.3.0 | 实时主源 vibe-astock → **gtimg** |
+| v1.0.3 | `get_adj_events()` 改逐 key `get()` 配对，消除 `zip(keys,vals)` 顺序耦合 |
+| v1.0.1 | 复权因子二次累乘缺陷 |
+
+#### `minute` 与 `full_minute` 指同一个端点（务必理解）
+
+`lgdb.yaml` 里两个数据集 **url 完全相同**（都是 `POST /minute`），区别只在 TSP 侧传的时间窗口：
+
+| 数据集 | 消费者 | 窗口 |
+| :--- | :--- | :--- |
+| `minute` | 盘后分钟同步 / API 补拉 | 调用方指定（历史某日） |
+| `full_minute` | 官方 `MinuteRefreshService` 盘中修复轮 | **当日 00:00 → 现在** |
+
+**关键事实：LGDB 的当日分钟K 是盘后才入库的。** 盘中查当日窗口恒为空：
+
+```
+分钟k:600519:20261022*  → 242 条
+分钟k:600519:20261023*  → 242 条
+分钟k:600519:20261026*  → 0 条     ← 当日盘中
+```
+
+所以「让 LGDB 提供 full_minute」在**盘中不可能成立**，这是上游数据时序决定的，不是桥的缺陷。
+`minute_refresh_enabled` 因此保持 **false**（上游默认值）。
 
 **别把「调错了」误判成「桥挂了」**（2026-10-23 实测踩过）：
 

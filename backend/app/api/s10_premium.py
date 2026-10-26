@@ -18,7 +18,7 @@ import httpx
 import polars as pl
 from fastapi import APIRouter, Request
 
-from app.services import s10_events
+from app.services import s10_events, s10_momentum
 
 logger = logging.getLogger(__name__)
 
@@ -473,6 +473,22 @@ def s10_premium(request: Request):
 
     threshold = cfg["threshold"]
     items = []
+    # ── 动量口径 (15 日加权斜率 / ATR14 / 候选池排名) ──────────────
+    # 与 14:50 实盘信号脚本 s10_live_signal.py 同一套公式 (原语在 services.s10_momentum)。
+    # 数据源是 LGDB 日k 而非本地 kline_etf_daily: 后者对 LOF(501225/160723) 近日常缺分区。
+    # 只做只读展示, 不参与溢价告警判定; 取不到日k的标的 slope/rank 为 null (fail-closed)。
+    _mom: dict[str, dict] = {}
+    try:
+        _mom_prices = {}
+        for _c in sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"])):
+            _ex = "sh" if _c[0] in "569" else ("bj" if _c.startswith(("920", "43", "83", "87")) else "sz")
+            _q = quote_by_symbol.get(f"{_c}.{_ex.upper()}")
+            if isinstance(_q, dict) and _q.get("last_price") is not None:
+                _mom_prices[_c] = _q["last_price"]
+        _mom = s10_momentum.compute(sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"])), _mom_prices)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("S10 动量计算失败 (slope/rank 置空): %s", e)
+
     # 名称解析: 统一走 repo.get_name_map (股票/ETF/指数维表, 进程内 memo)
     repo = getattr(request.app.state, "repo", None)
     symbols_need = sorted({(f"{c}.SZ" if c[0] in "0123" else f"{c}.SH") for c in cfg["pool"]})
@@ -539,6 +555,13 @@ def s10_premium(request: Request):
             "status": status,
             "note": WIN_RATE_NOTE.get(code) if status == "warn" else (stale if status == "stale" else None),
             "strong": code in cfg["strong"],
+            # 动量字段 (只读展示, 与 14:50 实盘信号同口径)
+            "slope": (_mom.get(code) or {}).get("slope"),
+            "rank": (_mom.get(code) or {}).get("rank"),
+            "in_pool": bool((_mom.get(code) or {}).get("in_pool")),
+            "atr14": (_mom.get(code) or {}).get("atr14"),
+            "kline_date": (_mom.get(code) or {}).get("kline_date"),
+            "slope_basis": (_mom.get(code) or {}).get("basis"),
         })
 
 
@@ -555,6 +578,13 @@ def s10_premium(request: Request):
         "warn_count": warn_count,
         "pool_avg_premium": round(sum(premiums) / len(premiums), 2) if premiums else None,
         "nav_date": next((i["nav_date"] for i in items if i["nav_date"]), None),
+        # 动量侧摘要: 候选池 (slope≥门槛) 按斜率降序, 第 1 名即脚本的「建议买入」标的
+        "momentum_pool": [
+            {"code": i["code"], "name": i["name"], "slope": i["slope"], "rank": i["rank"]}
+            for i in sorted((x for x in items if x["in_pool"]),
+                            key=lambda x: x["rank"] or 999)
+        ],
+        "strategy_params": s10_momentum.strategy_params(),
         "server_time": datetime.now().isoformat(timespec="seconds"),
     }
 

@@ -719,6 +719,12 @@ class QuoteService:
                     now_ts = time.perf_counter()
                     provider = custom_sources.get_provider(provider_name)
                     records = provider.get_realtime()
+                    # ETF/LOF 实时补齐: A 股快照普遍不含 ETF/LOF (fuyao 实测 0 条),
+                    # 只声明 realtime 的股票源会让 etf_symbol_count 恒为 0、ETF 当日
+                    # 日K 只能等盘后聚合。走 LGDB 桥 (10.10.10.10:3021) 的 /realtime
+                    # —— 桥自 v1.3.0 起实时主源就是腾讯 gtimg, 已处理科创板 688
+                    # 股/手单位修正、500 只/批、60s 进程缓存, 不要另写一份直连。
+                    records = records + self._fetch_etf_realtime_via_bridge()
                     # 指数补充: A 股快照通常不含指数。插件可选实现
                     # get_realtime_indices(symbols) 用独立端点补拉 (如 fuyao 指数快照);
                     # 未实现的源指数缓存为空, 由日K兜底接管。
@@ -974,6 +980,62 @@ class QuoteService:
     # ================================================================
     # 工具
     # ================================================================
+
+    def _fetch_etf_realtime_via_bridge(self) -> list[dict]:
+        """按 ETF/LOF 维表, 经 LGDB 桥的 `/realtime` 补实时快照 → realtime records。
+
+        为什么走桥而不是直连 gtimg:
+          - 桥 (`10.10.10.10:3021/lgdb-tsp-bridge`, v1.3.4) 的 realtime 主源
+            **本来就是腾讯 gtimg** (v1.3.0 起), 且已处理这些坑:
+            · v1.3.2 科创板 688/689 gtimg 返回「股」而非「手」的单位修正
+            · 500 只/批、60s 进程缓存 + 在途请求共享
+            · ts_code/vol/amt/pct 字段归一
+          - 2026-10-26 曾另写一份 `services/gtimg_realtime.py` 直连, 属于重复劳动
+            (少做了 688 单位修正), 已删除。改数据源前先查 `docs/data-structure.md`
+            §三 适配层。
+
+        只取 ETF/LOF 段, 股票由调用方原有的实时源提供, 避免重复行。
+        失败软返回 []: 补量路径不能因为桥抖动让整轮行情失败。
+        开关沿用 realtime_pull_etf (与 TickFlow 路径同语义)。
+        """
+        from app.services import preferences
+
+        if not preferences.get_realtime_pull_etf():
+            return []
+        if self._repo is None:
+            return []
+        try:
+            etf_inst = self._repo.get_etf_instruments()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("ETF 维表读取失败, 本轮跳过 ETF 实时补齐: %s", e)
+            return []
+        if etf_inst.is_empty() or "symbol" not in etf_inst.columns:
+            return []
+        wanted = set(etf_inst["symbol"].cast(pl.Utf8).to_list())
+        if not wanted:
+            return []
+
+        try:
+            from app.data_providers.custom import get_provider, provider_has_dataset
+
+            if not provider_has_dataset("lgdb", "realtime"):
+                logger.warning("lgdb 数据源未注册或未声明 realtime 数据集, 跳过 ETF 实时补齐")
+                return []
+            provider = get_provider("lgdb")
+            raw = provider.get_realtime()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("桥 /realtime ETF 补齐失败: %s", e)
+            return []
+
+        records = [r for r in raw if r.get("symbol") in wanted]
+        if not records:
+            logger.warning(
+                "桥 /realtime 本轮 ETF 命中 0 条 (桥返回 %d 条, 维表 %d 只), 疑似接口异常",
+                len(raw), len(wanted),
+            )
+            return []
+        logger.info("桥 /realtime ETF 补齐: %d/%d 只", len(records), len(wanted))
+        return records
 
     def _collect_monitor_index_symbols(self) -> set[str]:
         """启用中的指数监控规则标的 (asset_type=index & scope=symbols)。"""

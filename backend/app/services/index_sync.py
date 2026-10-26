@@ -25,6 +25,23 @@ logger = logging.getLogger(__name__)
 # exchanges.get_instruments 查询的交易所(沪深京)
 _EXCHANGES = ["SH", "SZ", "BJ"]
 
+# 上游 exchanges.get_instruments(type=etf) 只返回纯 ETF, 不含 LOF/REIT 等基金码段。
+# 这些码段的标的是 2026-10-23 手工并入 instruments_etf 的 (383 只), 上游不会返回;
+# 若 save_etf_instruments 直接整表覆写, 它们会被冲掉 → resolve_asset_type 改判
+# "stock" → LOF 日K/分钟K 去查 kline_daily/kline_minute (那里没有) → 回退 LGDB
+# 拿到陈旧数据。故每次同步都要把这批码段补回去 (见 _preserve_fund_instruments)。
+_FUND_SYMBOL_PREFIXES = (
+    "160", "161", "162", "163", "164", "165", "166", "167", "168", "169",
+    "180", "501", "502", "506", "508",
+)
+
+# 从 kline_etf_daily 推断基金码段标的时只扫最近若干分区: 实测最近 60 个分区
+# 已覆盖全部 383 只 (0.05s), 全量 5265 分区要 3.2s 且结果相同。
+_FUND_SCAN_PARTITIONS = 60
+
+# LGDB 净值/日K 服务的 key 前缀与地址 (与 services/s10_momentum.py 同源)
+_LGDB_URL = "http://10.10.10.15:7899"
+
 
 def _quotes_to_index_instruments(resp) -> pl.DataFrame:
     """将 TickFlow quotes 响应(get_by_universes)规范为指数 instruments。
@@ -112,6 +129,157 @@ def _fetch_instruments_by_type(instrument_type: str, asset_type_label: str) -> p
     )
 
 
+def _is_fund_symbol(symbol: str) -> bool:
+    """是否属于上游 ETF 列表不覆盖的基金码段 (LOF / REIT 等)。"""
+    return str(symbol)[:3] in _FUND_SYMBOL_PREFIXES
+
+
+def _fund_symbols_from_repo(repo: KlineRepository) -> list[str]:
+    """现有维表 + kline_etf_daily 近期分区里出现过的基金码段标的。
+
+    两处都扫: 维表保留「当前已知」, 日K 分区找回「刚被冲掉但数据还在」。
+    只读, 任一失败都软返回空 (缺了只是这次不补, 不会写坏数据)。
+    """
+    found: set[str] = set()
+    try:
+        existing = repo.get_etf_instruments()
+        if not existing.is_empty() and "symbol" in existing.columns:
+            found |= {
+                s for s in existing["symbol"].cast(pl.Utf8).to_list()
+                if _is_fund_symbol(s)
+            }
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取现有 ETF 维表失败, 本轮不补基金码段: %s", e)
+
+    try:
+        daily_dir = repo.store.data_dir / "kline_etf_daily"
+        if daily_dir.exists():
+            partitions = sorted(p for p in daily_dir.glob("date=*") if p.is_dir())
+            for part in partitions[-_FUND_SCAN_PARTITIONS:]:
+                parquet = part / "part.parquet"
+                if not parquet.exists():
+                    continue
+                for s in pl.read_parquet(parquet, columns=["symbol"])["symbol"].to_list():
+                    if _is_fund_symbol(s):
+                        found.add(s)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("扫描 kline_etf_daily 失败, 本轮仅用现有维表补基金码段: %s", e)
+
+    return sorted(found)
+
+
+def _fetch_fund_names(symbols: list[str]) -> dict[str, str]:
+    """从 LGDB 日K 取基金码段的名称 → {symbol: name}。
+
+    instruments_etf 的 name 是必需列 (前端名称解析依赖), 而 LGDB 日K 行的
+    `name` 字段只有直连 .15:7899 才返回 (走桥 3021 不返回)。取不到的保持
+    symbol 兜底, 不编造名称。
+    """
+    if not symbols:
+        return {}
+    import httpx
+
+    names: dict[str, str] = {}
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            for symbol in symbols:
+                code = symbol.split(".")[0]
+                name = None
+                # 1) 最近几个交易日的精确 key (最快)
+                for day in _recent_trading_days(3):
+                    try:
+                        resp = client.get(
+                            _LGDB_URL,
+                            params={"cmd": "get", "t": f"日k:{code}:{day}", "json": 1},
+                        )
+                        row = resp.json() if resp.status_code == 200 else None
+                        if isinstance(row, dict) and row.get("name"):
+                            name = row["name"]
+                            break
+                    except Exception:  # noqa: BLE001
+                        continue
+                # 2) 停牌/退市标的当日无 key: 取该标的最新一条
+                if not name:
+                    try:
+                        resp = client.get(
+                            _LGDB_URL,
+                            params={"cmd": "vals", "t": f"日k:{code}:*", "json": 1, "num": "-1"},
+                        )
+                        rows = resp.json() if resp.status_code == 200 else None
+                        if isinstance(rows, list) and rows and rows[-1].get("name"):
+                            name = rows[-1]["name"]
+                    except Exception:  # noqa: BLE001
+                        pass
+                if name:
+                    names[symbol] = name
+    except Exception as e:  # noqa: BLE001
+        logger.warning("LGDB 基金名称拉取失败 (名称回退为代码): %s", e)
+    return names
+
+
+def _recent_trading_days(count: int) -> list[str]:
+    """最近 count 个「可能已入库」的交易日 (YYYYMMDD), 跳过周末。
+
+    不查交易日历: 这只用于 LGDB key 探测, 命不中就换下一个, 多试一天的成本
+    是 0.01s 级; 引入日历依赖反而更脆。
+    """
+    from datetime import date, timedelta
+
+    out: list[str] = []
+    day = date.today()
+    while len(out) < count:
+        if day.weekday() < 5:
+            out.append(day.strftime("%Y%m%d"))
+        day -= timedelta(days=1)
+    return out
+
+
+def _preserve_fund_instruments(
+    repo: KlineRepository, upstream: pl.DataFrame
+) -> pl.DataFrame:
+    """把上游 ETF 列表不覆盖的基金码段标的重并回维表, 再交给 save 覆写。
+
+    这是 `sync_etf_instruments` / `sync_index_instruments` 的固定收尾:
+    上游列表只含纯 ETF, 整表覆写会冲掉 2026-10-23 并入的 383 只 LOF/REIT。
+    """
+    if upstream.is_empty() or "symbol" not in upstream.columns:
+        return upstream
+
+    upstream_symbols = set(upstream["symbol"].cast(pl.Utf8).to_list())
+    missing = [s for s in _fund_symbols_from_repo(repo) if s not in upstream_symbols]
+    if not missing:
+        return upstream
+
+    # 名称优先沿用现有维表 (已有中文名), 缺失的再从 LGDB 补
+    existing_names: dict[str, str] = {}
+    try:
+        existing = repo.get_etf_instruments()
+        if not existing.is_empty() and {"symbol", "name"} <= set(existing.columns):
+            for row in existing.filter(pl.col("symbol").is_in(missing)).iter_rows(named=True):
+                if row.get("name") and row["name"] != row["symbol"]:
+                    existing_names[row["symbol"]] = row["name"]
+    except Exception:  # noqa: BLE001
+        pass
+
+    need_names = [s for s in missing if s not in existing_names]
+    fetched = _fetch_fund_names(need_names) if need_names else {}
+    names = {**fetched, **existing_names}
+
+    restored = pl.DataFrame({
+        "symbol": missing,
+        "name": [names.get(s) or s for s in missing],
+        "code": [s.split(".")[0] for s in missing],
+        "asset_type": ["etf"] * len(missing),
+    })
+    merged = pl.concat([upstream, restored], how="diagonal_relaxed")
+    merged = merged.unique(subset=["symbol"], keep="last").sort("symbol")
+    logger.info(
+        "ETF 维表补回基金码段 %d 只 (上游 %d 只, 合并后 %d 只; 其中 %d 只名称取自 LGDB)",
+        len(missing), upstream.height, merged.height, len(fetched),
+    )
+    return merged
+
+
 def sync_index_instruments(
     repo: KlineRepository,
     pull_index: bool = True,
@@ -168,6 +336,7 @@ def sync_index_instruments(
     if etf_parts:
         etf_inst = pl.concat(etf_parts, how="diagonal_relaxed").unique(subset=["symbol"], keep="last").sort("symbol")
         if not etf_inst.is_empty():
+            etf_inst = _preserve_fund_instruments(repo, etf_inst)
             repo.save_etf_instruments(etf_inst)
             total += etf_inst.height
 
@@ -180,10 +349,15 @@ def sync_index_instruments(
 
 
 def sync_etf_instruments(repo: KlineRepository) -> int:
-    """单独同步 ETF 标的维表(返回 ETF 数量)。"""
+    """单独同步 ETF 标的维表(返回 ETF 数量)。
+
+    上游列表只含纯 ETF, 保存前必须先补回基金码段 (LOF/REIT), 否则整表覆写
+    会冲掉 2026-10-23 并入的 383 只 — 见 _preserve_fund_instruments。
+    """
     etf_df = _fetch_instruments_by_type("etf", "etf")
     if etf_df.is_empty():
         return 0
+    etf_df = _preserve_fund_instruments(repo, etf_df)
     repo.save_etf_instruments(etf_df)
     repo.refresh_index_views()
     return etf_df.height

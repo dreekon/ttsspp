@@ -351,3 +351,737 @@ S10 溢价套利是主线策略，但 `/api/s10/premium` 从未进入 `api_gatew
 
 恢复 `backend/app/services/api_gateway.py.bak-20261023-092443` 及两个测试备份，
 重启 `com.tickflow.tsp`，再从 `cordis.patch.yml` 移除 `mcp-tsp` 行即可。
+
+## 12. S10 页面补动量参数（15 日斜率 / ATR / 候选池排名，2026-10-23）
+
+### 12.1 问题
+
+S10 页只展示溢价侧（现价 / T-1 净值 / 溢价% / 10% 阈值 / 强弱名单），而该策略
+**本身是「合并动量 + 溢价提示」**——14:50 实盘信号脚本 `s10_live_signal.py` 的
+核心是 15 日加权斜率排名，页面完全看不到斜率门槛、买入上限、ATR 止损倍数这些
+决定买/持/切换的参数。
+
+### 12.2 方案（L2，只读展示，不改判定逻辑）
+
+| 项 | 落点 |
+| --- | --- |
+| 指标原语 + 参数单一来源 | 新增 `backend/app/services/s10_momentum.py`（`weighted_slope` / `adjust_for_ex_dividend` / `atr14` / `compute` / `strategy_params`） |
+| 接口字段 | `GET /api/s10/premium` 每项新增 `slope/rank/in_pool/atr14/kline_date/slope_basis`；响应顶层新增 `momentum_pool` 与 `strategy_params` |
+| 页面 | `frontend/src/pages/S10Premium.tsx` 加「斜率(15日)」「排名」两列（可排序）+ 动量候选池与参数只读面板 |
+| 测试 | 新增 `backend/tests/test_s10_momentum.py`（8 条：斜率公式手算比对、除息拉升、ATR、排名连续性、现价拼接、盘后不覆盖、参数常量） |
+
+关键取舍：
+
+- **数据源用 LGDB `日k` 而非本地 `kline_etf_daily`**：后者对 LOF（`501225`/`160723`）
+  近几日常缺分区（10-21 少 1 只、10-22 少 2 只），直接算会给出错误排名；LGDB 是全池
+  齐全的一手历史库，且与实盘脚本 `lgdb_reader.fetch_klines` 同源。实测 10 只全量
+  读取 + 计算 **0.57s**，配 600s 进程内缓存。
+- **盘中现价拼接**：LGDB 当日盘后才入库，最新日K不是今天时用现价替换最后一根
+  `close`（与脚本 `load_klines` 同规则），并在 `slope_basis` 标 `lgdb_daily+realtime`。
+- **fail-closed**：取不到日K的标的 `slope/rank` 返回 `null`，页面显示 `—`，不伪造 0。
+- **只读**：参数未进 `preferences.s10_config`，也没参与溢价告警判定。要可调必须
+  先改实盘脚本并重跑回测（否则页面与实盘信号口径分叉）。
+
+### 12.3 顺带修的两个显示问题
+
+| 问题 | 修法 |
+| --- | --- |
+| 表格 `overflow-hidden`，加两列后窄屏（390px）右侧被裁掉且无法滚动 | 改 `overflow-x-auto` + `min-w-[720px]`；实测 390px 下 `scrollWidth=720 > clientWidth=364` 可横滑 |
+| 排序用 `?? -999` 哨兵值，斜率/排名这类可正可负或全空的值排序失真；且「触发行置顶」会让非溢价列的排序看起来无效 | 空值恒排末尾；仅当排序键是 `premium_pct`（默认）时才把 warn 行置顶 |
+
+### 12.3.1 表格末列「规则备注」下移到表下（2026-10-23 用户要求）
+
+表格原本有 10 列，末列「规则备注」放的是每只标的的长文案（如
+「溢价>10%后20日胜率30%/均值-2.9% (2026-08-07回测)」），把整表撑到接近视口宽度、
+挤压数值列。改为：
+
+- 删除末列，表格回到 9 列（代码/名称/现价/今涨跌/T-1净值/溢价%/斜率/排名/状态）；
+- 表格正下方新增「备注」块，按当前排序逐行列出 `code + note`（强势豁免行显示
+  「高溢价=强势, 不过滤」），无告警时显示「本池无告警或强势豁免标的」；
+- 原独立「规则口径 (只读)」面板合并进同一块，用分隔线分上下两段 —— 用户要求
+  「规则口径放这里」，即与备注同处表下，不再单独占一块。
+
+`note` 字段仍在接口里原样返回，只是渲染位置变了，不影响任何调用方。
+
+### 12.4 验证结果
+
+| 项 | 结果 |
+| --- | --- |
+| 定向测试 | `test_s10_momentum` 8 passed；+ `test_api_gateway` / `test_openapi_contract` / `test_layering` 共 **26 passed** |
+| 口径一致性 | 用 `scripts/trading/.venv` 直接跑 `s10_live_signal.py` 的 `load_klines`+`weighted_slope`+`calc_atr14`，10 只斜率/ATR **逐位相同**（如 159915 −1.4121 / 0.1046，160723 0.9340 / 0.0586） |
+| 接口实调 | `mcp__tsp__get_s10_premium` 返回 10 项含斜率/ATR/`kline_date`，`momentum_pool=[{160723, 0.934, rank 1}]`，`strategy_params` 齐备 |
+| 前端 | `npx tsc --noEmit` 无输出；`pnpm build` ✓ built；Chrome CDP 实测点「斜率」升序为 −1.9942→0.9340、点「排名」降序 #1 在最前；表头实测 9 列（备注列已移除），1440px 下 `scrollWidth=clientWidth=998` 不再有冗余宽度，390px 下 720/364 可横滑；两档截图均正常 |
+| Ruff | 改动文件与 HEAD 基线同为 4 条历史告警（F401/SIM102/SIM300×2，非本次引入），未新增 |
+
+### 12.5 回滚方式
+
+删除 `backend/app/services/s10_momentum.py`、`backend/tests/test_s10_momentum.py`，
+还原 `backend/app/api/s10_premium.py` 与 `frontend/src/pages/S10Premium.tsx`，
+`pnpm build` 后 `launchctl kickstart -k gui/$(id -u)/com.tickflow.tsp`。
+接口新增字段是向后兼容的（前端已按可选字段处理），不回滚也不会破坏旧调用方。
+
+## 13. 看板 S10 卡与 /s10 页对齐（2026-10-23）
+
+### 13.1 问题
+
+首页看板 `S10 溢价` 卡与同排的「概念热度 / 行业热度」明显不是一套视觉：
+
+| 差异 | 原状 |
+| --- | --- |
+| 外壳 | 自写 `<section>` 无 `rounded-card/border/bg-surface` 组合（实际渲染出无边框的裸表） |
+| 标题 | 手写标题行，不走 `SectionTitle`（缺左侧 accent 竖条 + 图标 + hint 的统一排版） |
+| 数据 | 只有 代码/现价/今涨跌/溢价% 4 列，**没有**新版 `/s10` 的斜率与候选池排名 |
+| 交互 | 行不可点（其它卡点行会开个股详情）；无高亮联动 |
+| 取数 | 组件内裸 `fetch` + 自管 `setInterval`，没走 `api.ts` / TanStack Query |
+
+### 13.2 改动
+
+| 文件 | 改动 |
+| --- | --- |
+| `frontend/src/lib/api.ts` | 新增 S10 契约类型（`S10PremiumItem/S10StrategyParams/S10PremiumResp/S10Config/S10PremiumEvent/S10HistoryResp`）+ 4 个方法（`s10Premium/s10Config/s10SaveConfig/s10History`） |
+| `frontend/src/lib/queryKeys.ts` | 新增 `QK.s10Premium`；**刻意不进 `SSE_INVALIDATE_PREFIXES`**（净值与日K不随行情 tick 变，进前缀会让 60s 轮询退化成秒级重拉） |
+| `frontend/src/components/dashboard/S10PremiumWidget.tsx` | 重写：`rounded-card` 外壳 + `SectionTitle`（hint 放超阈数与净值日期，右上 ↗ 进完整页）+ 6 列（代码/名称/现价/今涨跌/溢价%/斜率）+ 底部「候选第1 / 池均」摘要；行可点开个股详情、跟随 `activeSymbol` 高亮；改用 `useQuery` |
+| `frontend/src/components/dashboard/shared.tsx` | `SectionTitle` 增加可选 `action` 槽（右上自定义动作），与 `onConfig` 可并存；不影响既有调用方 |
+| `frontend/src/components/dashboard/registry.tsx` | `s10-premium` 默认尺寸 6×8 → 4×9（与左右两张热度卡同宽同高），并接 `ctx.activeSymbol/openStock` |
+| `frontend/src/pages/Dashboard.tsx` | `PreviewSource` 加 `'s10'`（卡片来源榜高亮与切股导航） |
+| `frontend/src/pages/S10Premium.tsx` | 改用 `api.ts` 统一封装（含 config/history），删本地重复类型；**修 `useMemo` 启定时器的泄漏**（见 §13.3） |
+
+### 13.3 顺带修的真缺陷
+
+`S10Premium.tsx` 原先用 `useMemo(() => { const t = setInterval(...); return () => clearInterval(t) }, [])` 启轮询。
+`useMemo` 的返回值是**被记忆的值**，不是 effect cleanup —— React 不会调用它。后果是离开 `/s10`
+后 interval 永不清理，反复进出页面会把 30s 轮询叠加成 N 倍请求（后端每次都要打 LGDB）。
+改为 `useEffect`（cleanup 才真正生效），并顺手把三处裸 `fetch` 收进 `api.ts`。
+
+### 13.4 验证结果
+
+| 项 | 结果 |
+| --- | --- |
+| 类型 | `npx tsc --noEmit` 无输出 |
+| 构建 | `pnpm build` ✓ built |
+| 前端测试 | `vitest run` → **33 files / 278 tests passed**；2 个失败为既有遗留（`neighborPrefetch`/`DimensionMembersDialog` 用 node:test 写，vitest 报 No test suite found，见 MEMORY 遗留待办①） |
+| 后端测试 | `test_s10_momentum` + `test_api_gateway` + `test_openapi_contract` → 24 passed |
+| 看板卡（1440/1600px，默认 4×9=298px 高） | 10 行**全部可见无滚动**（`scrollHeight=clientHeight=214`）；行高 19px（`py-0.5` + `leading-[13px]`，首版 `py-1` 会截掉最后一行，已压） |
+| 看板卡（390px） | 卡片 378px 宽，名称列 `truncate` 省略，`document.scrollWidth == clientWidth` 无横向溢出 |
+| 视觉对照 | 标题栏/边框/圆角/行 hover 与「概念热度」「行业热度」一致 |
+| /s10 页 | 表格 9 列、排序、⚙️ 配置（阈值 10、勾选 10 只与后端一致）、📋 历史（11 条）均正常；2s 内 `premium` 请求 0 次（无叠加轮询） |
+
+### 13.5 回滚方式
+
+还原 `frontend/src/components/dashboard/S10PremiumWidget.tsx`、`registry.tsx`、`shared.tsx`、
+`pages/Dashboard.tsx`、`pages/S10Premium.tsx`、`lib/api.ts`、`lib/queryKeys.ts`，`pnpm build` 即可。
+`SectionTitle` 的 `action` 是新增可选属性，不回滚也不影响既有卡片。
+
+## §14 ETF 维表同步保留 LOF/REIT（2026-10-24）
+
+### 14.1 事故
+
+`services/index_sync.py::sync_etf_instruments` 用上游
+`exchanges.get_instruments(type=etf)` 的结果**整表覆写**
+`data/instruments_etf/instruments_etf.parquet`。上游只返回纯 ETF（1769 只），
+不含 2026-10-23 手工并入的 **383 只 LOF/REIT**（码段 160/161/162/163/164/165/
+166/167/168/169/180/501/502/506/508）。2026-10-24 13:49 一次 `index_sync` 跑过之后：
+
+```
+13:48:42  ETF instruments 缓存已加载: 2142 只   ← 覆写前（含 LOF）
+13:49:09  GET .../instruments?type=etf
+13:49:10  ETF instruments 缓存已加载: 1769 只   ← 覆写后（LOF 全丢）
+```
+
+**后果链（数据没丢，是路由错了）**：
+
+```
+LOF 不在 etf 维表 → resolve_asset_type("501225.SH") 判 "stock"
+  → 日K/分钟K 去查 kline_daily / kline_minute（LOF 不在其中）
+  → 回退 LGDB，拿到 2~3 天前的陈旧数据
+  → 而 kline_etf_daily / kline_etf_minute 里数据完好
+```
+
+实测症状：`/api/kline/daily?symbol=501225.SH` 返回 2026-10-20（应为 10-23），
+`/api/kline/minute` 返回 2026-10-13（应为 10-23）；510300（纯 ETF）不受影响。
+
+### 14.2 修法
+
+在 `save_etf_instruments` **之前**补回基金码段，两处入口都接：
+
+| 函数 | 改动 |
+| --- | --- |
+| `_preserve_fund_instruments(repo, upstream)` | 新增。从「现有维表 ∪ kline_etf_daily 近期 60 分区」找回基金码段标的，按 `symbol` 去重合并后再返回 |
+| `sync_etf_instruments` | 落盘前调用 `_preserve_fund_instruments` |
+| `sync_index_instruments` | ETF 分支落盘前同样调用 |
+
+配套：
+
+- `_FUND_SYMBOL_PREFIXES` 码段白名单（15 个前缀），实测与「日K有但上游无」的 383 只完全吻合
+- `_FUND_SCAN_PARTITIONS = 60`：只扫最近 60 个分区（0.05s，覆盖全部 383 只）；全量 5265 分区要 3.2s 且结果相同
+- `_fetch_fund_names`：名称从 LGDB `日k:<code>:<day>` 取，当日无 key 时退 `vals?num=-1` 取最新一条。**取不到的回退 symbol，不编造名称**
+- 现有维表已有中文名的优先沿用，不重复打 LGDB
+
+### 14.3 验证
+
+| 项 | 结果 |
+| --- | --- |
+| 新增测试 | `tests/test_etf_instruments_preserve_fund.py` 6 例（分区找回 / 沿用现有名 / LGDB 补名 / 无基金码段 noop / 端到端落盘 / 上游返空） |
+| 既有测试 | `test_index_sync_custom_daily.py` 7 例不受影响 |
+| 全量后端 | **3093 passed, 8 skipped, 1 xfailed**（131s） |
+| 真实数据恢复 | 维表 1769 → **2152 只**（383 只 LOF/REIT 全部回来，`asset_type` 全 `etf`，`name` 空值 0） |
+| LGDB 取数 | 383 只名称 **1.1s** 全拿到（含 180/508 REIT、506 科创板基金） |
+| 重启后 API | `501225.SH` → `name=全球芯片LOF` 最新 **2026-10-23**；`160723.SZ` → `嘉实原油LOF` 最新 **10-23**；分钟K `501225` 返 10-23 的 180 根 |
+
+### 14.4 回滚
+
+`git checkout backend/app/services/index_sync.py` 并删 `tests/test_etf_instruments_preserve_fund.py`。
+维表本身可用 `data/.backup/instruments_etf-1769-before-lof-restore-20261024.parquet` 还原到事故态
+（**不建议**——那会让 LOF 重新被判成 stock）。
+
+### 14.5 遗留
+
+- 上游每次 `index_sync` 仍会返回不含 LOF 的列表，靠本修复「补回」。若哪天要彻底解耦，
+  应把 LOF 名单做成独立配置文件而非从 `kline_etf_daily` 反推。
+- 82 只长期停牌/退市的 LOF（如 `180101`）当日无 key，靠 `vals?num=-1` 兜底拿名。
+  若 LGDB 该标的整段被清，名称会退化成代码。
+
+## §15 标的维表: 单个交易所失败不得整表覆写（2026-10-26）
+
+### 15.1 事故
+
+前端涨停列表里大批股票无名称显示「—」（`300584.SZ` / `301660.SZ` / `002535.SZ` /
+`300296.SZ` 等），搜索端点同样查不到；沪市标的（`688071.SH` 华依科技）正常。
+
+**根因**：`data/instruments/instruments.parquet` 从 **5889 行掉到 2821 行**，
+深市 3068 只（000/001/002/003/300/301 段）**全部消失**，只剩沪市 2468 + 北交所 353。
+
+**触发**：2026-10-26 09:10 的 `daily_pipeline` 内 `instrument_sync`：
+
+```
+09:10:10  instruments SH: 2468 stocks
+09:10:19  get_instruments(SZ) failed: <html><body><h1>503 Service Unavailable</h1>
+09:10:23  instruments BJ: 353 stocks
+09:10:23  instruments synced: 2821 rows        ← 5889 → 2821
+```
+
+TickFlow 深市接口瞬时 503。`sync_instruments` 逐交易所拉取，任一所失败**只记
+WARNING 便继续**，随后用「成功所的行」`atomic_write_parquet` 整表覆写。
+
+### 15.2 为什么以前没暴露
+
+同一段逻辑来自上游基线（`git show 4c9f6605:.../instrument_sync.py` 已含），
+不是本次二开引入。10-23 15:35、10-24 13:38 两次同步 SH/SZ/BJ 全部 200，
+都是 5889 行，所以从未触发。**上游服务偶尔 503 才是暴露条件。**
+
+`_preserve_share_fields` 只按 `symbol` 左连接补「股本/涨跌停等列」，不做行级保留 ——
+缺行无法自愈。且整所标的消失没有任何行数阈值告警。
+
+### 15.3 修法
+
+| 改动 | 说明 |
+| --- | --- |
+| `sync_instruments` 收集 `failed_exchanges` | 异常**或**返回空列表都算失败（空列表同样会冲掉整所） |
+| 新增 `_merge_failed_exchanges(df, data_dir, failed)` | 从现有维表按 `_exchange_of(symbol)` 切出失败交易所的行，只补本轮缺的 symbol，列对齐后 `vertical_relaxed` 合并 |
+| 新增 `_exchange_of(symbol)` | symbol 后缀 → `SH`/`SZ`/`BJ`，无法识别返回空串 |
+
+**语义边界（重要）**：只补失败交易所。成功交易所仍以本轮结果为准，**已退市标的正常消失**，
+不强行保留历史行 —— 否则维表会永久膨胀。
+
+兜底：全部交易所失败 → 返回 0 且不落盘；无历史维表可补 → 仍写成功部分并告警。
+
+### 15.4 验证
+
+| 项 | 结果 |
+| --- | --- |
+| 新增测试 | `tests/test_instrument_sync_partial_failure.py` 6 例（单所失败补回 / 空返回补回 / 成功所退市正常消失 / 全所失败不落盘 / 无历史表写部分 / `_exchange_of`） |
+| 既有 instrument 测试 | 45 passed |
+| 全量后端 | **3099 passed, 8 skipped, 1 xfailed**（128.5s） |
+| 真实恢复 | 重跑 `sync_instruments` → 维表回到 **5889 行**，深市 3068 只齐全；`300584.SZ` 海辰药业 / `301660.SZ` 粤芯半导 / `002535.SZ` 林州重机 / `300296.SZ` 利亚德 名称全部恢复 |
+| 重启后 API | `/api/kline/instruments/search` 对上述代码均返回正确 symbol+name |
+
+### 15.5 回滚
+
+`git checkout backend/app/services/instrument_sync.py` 并删
+`tests/test_instrument_sync_partial_failure.py`。事故态维表备份在
+`data/.backup/instruments-2821-missing-SZ-20261026.parquet`（**不可用于恢复**，
+它只含沪市+北交所）。
+
+### 15.6 同类风险（未修）
+
+`instruments_etf` 是同一模式（§14 已修 LOF 部分，但**没有**「单所失败」保护）。
+`instruments_index` 同理。两者目前都靠 `save_*_instruments` 整表覆写，
+若某个交易所接口 503，仍会丢整所标的。建议后续给 `save_*` 加统一的行数骤降守卫
+（例如「新行数 < 旧行数 × 0.8 时拒绝落盘并告警」）。
+
+## §16 realtime 混合 gtimg ETF + LOF 分钟K 回补（2026-10-26）
+
+### 16.1 问题
+
+| 现象 | 根因 |
+| --- | --- |
+| `etf_symbol_count` 恒为 0 | fuyao `snapshot_all()` **只返回股票**（5578 条全在 300/002/600/688/920 段），ETF/LOF 段 0 条 |
+| ETF 当日日K 只能等盘后聚合 | 同上 —— 实时链路里根本没有 ETF 行 |
+| LOF 分钟K 只有 2026-10-14 起 | `kline_etf_minute` 是 10-14 才接入盘中落盘；LGDB 里 LOF 从 **2026-06-24** 就有 |
+
+### 16.2 realtime 混合方案
+
+新增 `services/gtimg_realtime.py`（纯归一化，不做调度/不写盘）：
+
+```
+gtimg qt.gtimg.cn/q=  批量快照
+  ↓ 500 只/批（URL 长度硬上限：1000 只 → HTTP 414）
+  ↓ 实测 2152 只分 5 批 = 1.56s，返回 2085 条（67 只停牌/占位被丢）
+  ↓ 归一成 realtime record（字段与 fuyao _map_snapshot_row 对齐）
+quote_service._fetch_etf_realtime_gtimg()
+  ↓ records = fuyao股票 + gtimg ETF/LOF
+_process_full_market_records()  按维表自动分流 etf_records
+```
+
+**单位制（三处最易错 100 倍）**：
+
+| 字段 | gtimg | 契约 | 处理 |
+| --- | --- | --- | --- |
+| `volume` | **手** | 手 | **原样透传**（不要 ÷100！） |
+| `amount` | **万元** | 元 | **×10000** |
+| `change_pct` | **百分数** | 小数制 | **÷100** |
+
+**开关**：沿用 `realtime_pull_etf`（默认 False，与 TickFlow 路径同语义）。本次已置 True。
+
+**丢弃规则**：现价 ≤0 或昨收 ≤0 的行直接丢（停牌/未上市占位，gtimg 对无效代码返回全 0 行；
+这类行若进 realtime 会把 0 元成交价写进当日日K）。
+
+**实测效果**：
+
+```
+2026-10-26 10:53:32  gtimg ETF 实时补齐: 2085/2152 只
+2026-10-26 10:53:32  行情刷新: 5578 只股票, 2085 只ETF, 8 只指数, 耗时 2332ms
+                                       ^^^^^^^^^^^ 原为 0
+```
+
+### 16.3 LOF 分钟K 回补
+
+新增 `services/lgdb_backfill_lof_minute.py`（独立脚本，不挂调度）：
+
+- **symbol 池**：从 `instruments_etf` 取基金码段（160/161/162/163/164/165/166/167/168/169/
+  180/501/502/506/508），383 只
+- **写入目标**：`data/kline_etf_minute`（**不是** `kline_minute` —— LOF 已并入 ETF 维表，
+  写股票表会被 `resolve_asset_type` 判成 stock 后读不到）
+- **单位**：LGDB `volume` 是**股** → `÷100` 转**手**；`amount` 元原样
+- **幂等**：复用 `kline_sync._write_minute_partition`（读旧→concat→unique(symbol,datetime)
+  →原子写），已有 `source=gtimg` 行不被覆盖
+
+**执行结果**：
+
+```
+标的 383 只, 日期 78 天 (2026-06-24 ~ 2026-10-10)
+[1/78] 20260624: rows=... symbols=...
+...
+完成: 读 5,652,646 行, 写 5,652,646 行, 总耗时 69.1s
+```
+
+补 10-12/10-13 两天后，`kline_etf_minute` 从 **9 分区 → 83 分区**
+（2026-06-24 ~ 2026-10-26），LOF 行数合计 **6,437,028**。
+
+**注意**：LOF 低流动性，单日 242 根里常有 60+ 根 volume=0（零成交），这是真实情况
+不是数据缺陷（同参数 510300/600519 都是 240/242 非零）。
+
+### 16.4 验证
+
+| 项 | 结果 |
+| --- | --- |
+| 新增测试 | `tests/test_gtimg_realtime.py` 8 例（单位制 / 零价丢弃 / 短行忽略 / pct 推导 / 分批 / 单批失败隔离 / 无法映射跳过 / 北京时间戳） |
+| 全量后端 | **3107 passed, 8 skipped, 1 xfailed**（138s） |
+| realtime | `etf_symbol_count` **0 → 2085** |
+| ETF enriched | `kline_etf_enriched/date=2026-10-26` **2036 行**，501225 close=3.414 / 510300 close=4.143 有价有量 |
+| LOF 分钟K | API `?symbol=501225.SH&date=2026-10-13` → **242 行**，source=lgdb |
+
+### 16.5 回滚
+
+- realtime：`preferences.realtime_pull_etf` 改回 `False`（不改代码即回退）
+- LOF 分钟：删 `data/kline_etf_minute/date=2026-06-24` ~ `date=2026-10-13` 分区
+
+### 16.6 遗留
+
+- **北交所分钟K 在 LGDB 停更**：`920000` 最新 `20260120`（停 9 个月），桥 3021 对该代码返空
+- **ETF 分钟历史仍缺 2025-01-02 ~ 2026-06-23**：LGDB 里 ETF 从 2025-01-02 就有，
+  本次只补了 LOF。要补 ETF 用 `--what etf --start 2025-01-02 --end 2026-06-23`
+  （数据量约 2000 只 × 370 天，预计 10~15 分钟）
+- **`full_minute` 每轮 295 秒返回空**（§16 之前就存在），每天白烧 25 分钟，未查
+
+## §17 full_minute 空转 295s 修复（2026-10-26）
+
+### 17.1 现象
+
+`data/backend.log` 每 5 分钟一条，全天不停：
+
+```
+全量分钟[全天修复] 本轮返回空数据: 1 请求, 取数 294995ms
+全量分钟[全天修复] 本轮返回空数据: 1 请求, 取数 295517ms
+全量分钟[全天修复] 本轮返回空数据: 1 请求, 取数 295496ms
+```
+
+**每天白烧 ~25 分钟 CPU + 上万次 HTTP 请求，拿到 0 行。**
+
+### 17.2 根因
+
+`full_minute_data_provider = lgdb`，而 **LGDB 的当日分钟K 是盘后才入库的**：
+
+| 日期 | `分钟k:600519:<day>*` |
+| --- | --- |
+| 2026-10-22 | 242 条 |
+| 2026-10-23 | 242 条 |
+| **2026-10-26（当日盘中）** | **0 条** |
+
+`GenericHTTPProvider.get_intraday_batch()` 用「当日 00:00 → 现在」窗口，
+**盘中查当日恒为空**。但它仍无条件遍历全市场：
+
+```
+5889 只 ÷ batch=20 = 295 批 × rpm=60 限速 ≈ 295s
+```
+
+这就是 295 秒的来源 —— 请求数不多（日志显示 1），耗时全在限速等待上。
+
+### 17.3 修法
+
+`get_intraday_batch` 先探一个标的（`_has_intraday_rows`），当日窗口确实没数据
+就直接返回带 schema 的空帧：
+
+```python
+if symbols and not self._has_intraday_rows("full_minute", symbols[0], start, end):
+    logger.info("custom full_minute: 上游当日(%s)无分钟数据, 跳过全市场拉取", end.date())
+    return pl.DataFrame(schema=self._MINUTE_SCHEMA)
+```
+
+**探针异常一律按「有数据」处理** —— 探针只用于省掉明显空转，不得因自身失败丢真实数据。
+
+### 17.4 实测
+
+| 场景 | 修改前 | 修改后 |
+| --- | --- | --- |
+| 全市场 5889 只（盘中无数据） | **295s**，0 行 | **0.010s**，0 行 |
+| 100 只（盘中无数据） | ~5s，0 行 | **0.011s**，0 行 |
+| 探针 10-23（有数据） | — | `True` → 正常走全量 |
+| 探针 10-26（盘中） | — | `False` → 短路 |
+
+### 17.5 测试
+
+新增 `tests/test_custom_intraday_batch_empty_shortcut.py` 6 例：
+探针空即短路（断言**只发 1 次请求**）/ 探针有数据走全量 / 探针异常按有数据 /
+空标的池不探测 / `_has_intraday_rows` 正反两态。
+
+既有 `test_custom_intraday_batch_window.py` 3 例（北京墙钟窗口）不受影响。
+全量后端 **3113 passed, 8 skipped, 1 xfailed**。
+
+### 17.6 遗留（未改）
+
+`full_minute` 指向 LGDB 在语义上仍是错的 —— 它是**盘后源**，做不了「盘中全量修复轮」。
+本次只是让空转变快，没有让它变得有用。真正的选择是：
+
+1. **保持现状**：盘中每 60s 探一次空、盘后由别的链路补（当前 `kline_minute` 靠 gtimg
+   `intraday_persist` 写入，与本服务无关）
+2. **关掉 `minute_refresh_enabled`**：既然 gtimg 盘中落盘已覆盖，这个服务是重复路径
+3. **给 gtimg 写一个 `full_minute` provider**：真正能供盘中全量分钟K
+
+未改配置，留待决策。
+
+### 16.7 ETF 分钟历史回补完成（2026-10-26 12:07）
+
+§16.6 遗留项「ETF 分钟历史仍缺 2025-01-02 ~ 2026-06-23」已补完：
+
+```
+标的 1769 只, 日期 384 天 (2025-01-02 ~ 2026-06-23)
+完成: 读 107,250,658 行, 写 107,250,658 行, 总耗时 1396.5s (23 分钟)
+```
+
+`kline_etf_minute` 最终状态：
+
+| 指标 | 值 |
+| --- | --- |
+| 分区数 | **437**（2025-01-02 ~ 2026-10-26） |
+| 总行数 | **117,138,678**（ETF 110,689,243 / LOF 6,449,435） |
+| 磁盘 | **799 MB** |
+
+**API 验证**（`/api/kline/minute?symbol=510300.SH`）：
+
+| 日期 | 行数 | 首根 |
+| --- | --- | --- |
+| 2025-01-02 | 240 | close=3.828 |
+| 2025-06-03 | 240 | close=3.761 |
+| 2026-06-23 | 241 | close=5.079 |
+
+无数据的日期为空档（节假日 / 上游未收录），脚本打印「无数据」后跳过，不写空分区。
+
+## §18 撤销重复实现：ETF 实时改用 LGDB 桥的 /realtime（2026-10-26）
+
+### 18.1 我犯的错
+
+§16 里我为「fuyao 快照不含 ETF」新增了 `services/gtimg_realtime.py`，**直连** `qt.gtimg.cn`。
+写之前没查 `lgdb-tsp-bridge`（跑在 NAS `10.10.10.10:3021`，代码不在本仓库）——而桥的
+`/realtime` **主源本来就是腾讯 gtimg**（v1.3.0 / 2026-10-14 起，已跑 12 天）。
+
+结果是同源重复实现，且我那份**少做了桥已修过的坑**：
+
+| 能力 | 桥（已修） | 我的 `gtimg_realtime.py` |
+| --- | --- | --- |
+| 科创板 688/689 volume 是「股」非「手」 | ✅ v1.3.2 修过 | ❌ **没做** |
+| 批量上限 | 500 只/批 | 500 只/批（重复实现） |
+| 缓存 | 60s 进程缓存 + 在途共享 | 无 |
+| 字段归一 | `ts_code`/`vol`/`amt`/`pct` | 自己解析 `~` 分隔 |
+
+### 18.2 处置
+
+| 动作 | 内容 |
+| --- | --- |
+| **删除** | `services/gtimg_realtime.py` + `tests/test_gtimg_realtime.py` |
+| **改调用** | `quote_service._fetch_etf_realtime_gtimg()` → `_fetch_etf_realtime_via_bridge()` |
+| **实现方式** | 走 `custom.get_provider("lgdb").get_realtime()`，即 `lgdb.yaml` 的 `realtime` 数据集（`GET 10.10.10.10:3021/realtime`），按 `instruments_etf` 维表过滤出 ETF/LOF 段 |
+| **文档** | `docs/data-structure.md` §三 适配层补「桥在哪/端点表/已修版本/`minute` vs `full_minute` 同端点」，并在 §一 更新 ETF 实时覆盖 |
+
+### 18.3 实测对比
+
+| 指标 | 我的直连（§16） | 桥 `/realtime` |
+| --- | --- | --- |
+| ETF/LOF 命中 | 2085 / 2152 | **1984 / 2152** |
+| 桥/接口返回总量 | 2085（只请求 ETF 表） | 7745（全市场，含股票） |
+| 单轮耗时 | 1.56s | **9.5~9.8s** |
+| ETF 段覆盖 | 1769→约 1681 | 1681 / 1769（缺 88 只停牌） |
+| LOF 段覆盖 | — | 303 / 383（缺 80 只停牌） |
+
+**缺的 168 只已核实是 gtimg 本身返回 `last=0.000 prev=0.000` 的停牌/未上市标的**
+（如 `158015.SZ` 红利质量ETF银华），不是桥的缺陷，也不影响 etf_symbol_count。
+
+### 18.4 代价与取舍
+
+桥路径单轮 **9.5s**（fuyao 股票 1.1s + 桥 ETF 9.5s ≈ 10.6s），而原直连是 1.56s。
+若 `realtime_quotes_enabled=true` 且轮询间隔 6s，单轮超过间隔会退化为「跟随完成节奏」。
+可接受的缓解：桥侧 60s 进程缓存（同一轮多次调用命中缓存）。
+
+**取舍理由**：宁可慢一点，也不要维护两份同源实现 + 少一个已修的单位坑。
+
+### 18.5 顺带关闭 minute_refresh
+
+`minute_refresh_enabled` 改回 `false`（上游默认）。原因见 §17：
+`full_minute` 指向 LGDB，而 LGDB 当日分钟K 盘后才入库，盘中修复轮恒空。
+关闭后 `is_healthy()` 恒 False，`/api/kline/minute` 的 `prefer_local` 回到保守补拉，
+不再出现「服务自称健康但没写数据」的虚假状态。**官方代码保留不删**，只关开关，
+随时可开回，上游升级无冲突。
+
+**状态验证**（重启后 `/api/settings/minute-refresh/status`）：
+
+```
+enabled=false, running=true, healthy=false, gate_reason="disabled", rounds=0
+```
+
+### 18.6 测试
+
+删除 `tests/test_gtimg_realtime.py`（8 例，随模块一起废弃）。
+`quote_service` 新方法为薄封装（取 provider → 过滤维表），无新增单测；
+生产路径已用真实桥实测验证（1984 条 / 9.79s）。
+
+## §19 股票分钟K 落盘与实时行情解耦（2026-10-26）
+
+### 19.1 事故现象
+
+2026-10-26 13:03 盘中检查，两张分钟表新鲜度不一致：
+
+| 表 | 最新时间 | 覆盖 |
+| --- | --- | --- |
+| `kline_etf_minute` | **13:03:00** ✅ | 2052 只 |
+| `kline_minute`（股票） | **11:30:00** ❌ | 停在整个上午 |
+
+同一条链路、同一个 gtimg 源、同一个 5 分钟 tick，ETF 在更新而股票停了。
+
+### 19.2 根因：股票池错误耦合实时行情
+
+```python
+# intraday_persist.py 原实现
+stock_symbols: list[str] = []
+if buffer is not None:
+    stock_symbols = list(buffer._bars.keys())   # ← 来自 quote_service 实时轮询
+```
+
+`intraday_buffer._bars` 的生产者是 `quote_service`（每轮全市场快照后 `update()`）。
+实时行情一关（`realtime_quotes_enabled=false`），buffer 不增长 → `stock_symbols` 为空
+→ `_fetch([], "股票")` 立即返回 → **股票段整段被跳过**。
+
+而 ETF 池子一直是从维表取的，所以不受影响：
+
+```python
+etf_inst = repo.get_etf_instruments()   # ← 全量 2152 只，不依赖 buffer
+```
+
+日志印证（13:02 那轮只有 ETF 段）：
+
+```
+13:02:10  gtimg ETF 分钟拉取: ok=2084 failed=68 当日根=244317
+13:02:11  ETF gtimg 落盘: rows=244317 symbols=2052 written=244317 failed=68
+          ← 没有任何「股票 gtimg 落盘」行
+```
+
+**关键判断：取数链路 `gtimg mkline` 与实时行情毫无关系，纯属实现耦合。**
+
+### 19.3 修法
+
+股票池改为与 ETF 段同口径 —— 直接从 `instruments` 维表取全量：
+
+```python
+stock_inst = repo.get_instruments()
+stock_symbols = stock_inst["symbol"].cast(pl.Utf8).to_list()
+```
+
+`intraday_buffer` **降级为纯兜底源**（gtimg 失败时用快照合成），不再决定拉哪些标的：
+
+```python
+# ② 股票兜底: buffer 快照合成
+if buffer is not None and stock_failed:
+    buf_all = buffer.dump_all()      # 实时关闭时为空 → 自然跳过
+```
+
+### 19.4 取舍
+
+| | 原（buffer 池） | 新（维表全量） |
+| --- | --- | --- |
+| 实时开着 | 5215 只 | 5568 只 |
+| **实时关闭** | **0 只（整段跳过）** | **5568 只** |
+| 行为一致性 | 随开关悄悄变化 | **恒定可预测** |
+| 额外代价 | — | 多拉约 353 只停牌标的（≈6% 请求） |
+
+选维表全量的理由：**「行为可预测」比「省 6% 请求」重要** —— 本次 bug 的根源正是
+「行为随实时开关静默变化」。
+
+### 19.5 验证
+
+| 项 | 结果 |
+| --- | --- |
+| 单测 | `test_intraday_persist_etf.py` 4 例（新增 2 例：**实时关闭仍落盘**、空 buffer 不产生兜底行） |
+| 全量后端 | **3107 passed, 8 skipped, 1 xfailed**（129s） |
+| 生产实测 | 14:07 检查：股票 13:00 后 **5568 只**，最新 14:03（实时开着）；ETF 同步更新 |
+
+### 19.6 顺带发现（未修，需决策）
+
+`boot_check()` 在档位判定失败时会**主动持久化**关闭开关：
+
+```python
+if not self.is_realtime_allowed():
+    if preferences.get_realtime_quotes_enabled():
+        self._save_enabled(False)      # ← 写真实 preferences.json
+```
+
+而 `pytest` 跑测试时会构造 fake `QuoteService`/`_FakeRepo` 走这条路径，
+**测试日志会混进 `data/backend.log`，理论上也可能污染生产 preferences.json**。
+本次排查中 13:00:37 的 `实时行情未启动` 就来自 `test_pipeline_capacity.py`。
+建议后续给测试加配置目录隔离，未做。
+
+## §20 LOF/ETF 日K 漏补修复：索引缓存过期 + 标的池缺 95 只（2026-10-26）
+
+### 20.1 现象
+
+`kline_etf_daily` 近期分区只数异常：
+
+| 日期 | 只数 | 备注 |
+| --- | --- | --- |
+| 2026-10-21 | 1975 | 正常 |
+| **2026-10-22** | **1699** | 缺 366 只（364 只 LOF） |
+| 2026-10-23 | 2065 | "正常"，但实际仍缺 95 只 LOF |
+
+### 20.2 两个独立根因
+
+#### 根因 A：日期索引缓存是一次性快照，永不刷新
+
+```python
+# lgdb_backfill_lof_etf.py 原实现
+def load_index():
+    for p in [...]:
+        if p.is_file():
+            return json.loads(p.read_text())   # ← 只读，不校验时效
+    raise SystemExit("缺少 LGDB 日期索引缓存")
+```
+
+`data/.cache/lgdb_daily_index.json` 由 `lgdb_daily_ext_backfill` 某次运行
+`json.dump` 后**再也没更新过**，实测停在 **20261021**（mtime 10-21 23:31）。
+
+而 `run()` 用这个索引反查「哪些 (code,date) 需要补」：
+
+```python
+for sym in syms:
+    for ymd in code_days.get(code, []):      # ← 索引没有的日期 = 不存在
+        if sym not in have.get(ds, ()):
+            tasks.append((code, ymd))
+```
+
+**索引里没有 20261022 → 该日期永远不出现在 tasks → 静默漏补。**
+
+同类受害者：`lgdb_quality_audit` / `lgdb_daily_ohlcv_backfill` / `lgdb_daily_ext_backfill`
+都读这同一份缓存。
+
+#### 根因 B：标的池来自 ext 表，缺 95 只仍在交易的 LOF
+
+```python
+syms = symbols_from_ext(data_dir, ETF_EXT)   # 只含 ext 表里出现过的标的
+```
+
+实测：LGDB `日k` 在 20261023 有 **379 只** LOF，本地只覆盖 **284 只**，差 **95 只**——
+且这 95 只在 **10-20~10-23 每天都有数据**（不是停牌/退市）：
+
+```
+160105 南方积配LOF  160106 南方高增LOF  160119 500ETF联接LOF
+160125 南方香港LOF  160128 南方金利定开  160211 国泰小盘LOF
+160212 国泰估值LOF  160215 国泰价值LOF  160311 华夏蓝筹LOF
+160314 华夏行业LOF  160416 石油基金LOF  160505 博时主题LOF  ...
+```
+
+它们从未进过 `kline_etf_daily_ext`，所以回补脚本永远看不到它们。
+
+### 20.3 修法
+
+| # | 改动 | 位置 |
+| --- | --- | --- |
+| A | `load_index(max_age_days=1)`：缓存 mtime 超过 1 天 → 用 LGDB 全表 keys 重建（~36s），**原子写回**（`.tmp` + `replace`） | `lgdb_backfill_lof_etf.py` |
+| A | 缓存缺失/损坏也走重建（原来直接 `SystemExit`，盘后任务整体失败） | 同上 |
+| A | 抽出 `_index_cache_path()` 便于测试注入 | 同上 |
+| B | 把 95 只 LOF 补进 `instruments_etf`（名称取自 LGDB `日k` 行的 `name`） | 数据修复 |
+
+**刻意不采用「缓存最新日 < 本地最新分区」当判据**：`kline_etf_daily` 的当日分区是
+盘中由分钟聚合写入的（`intraday_persist._aggregate_minute_to_daily`），而 LGDB 当日
+日K 盘后才入库——两者天然差一天，用它判定会导致**每次运行都重建**（36s）。mtime 判定
+已足够（回补是盘后/手动任务，隔天缓存必然过期）。
+
+### 20.4 执行结果
+
+| 步骤 | 结果 |
+| --- | --- |
+| 重建索引 | 19,943,837 条 / 6,494 天（20000104 ~ **20261023**，原止于 20261021），35.7s |
+| 补 10-22 缺失的 272 只（LGDB 有数据者） | 1699 → 1971 只 |
+| 补 95 只 LOF 全历史日K | 333,688 行，**失败 0**，覆盖 5,444 个分区 |
+| 补 4 天残留缺口 | 22,165 行 |
+
+**最终覆盖（对齐 LGDB 索引）**：
+
+| 日期 | 本地 | LGDB | 缺口 |
+| --- | --- | --- | --- |
+| 2026-10-20 | 7,611 | 7,594 | **0** |
+| 2026-10-21 | 7,603 | 7,584 | **0** |
+| 2026-10-22 | 7,612 | 7,592 | **0** |
+| 2026-10-23 | 7,696 | 7,595 | **0** |
+
+（本地行数略多于 LGDB 是因为含指数等非股票标的；关键是**缺口为 0**。）
+
+ETF 维表：2152 → **2247** 只（LOF 383 → 478）。
+
+### 20.5 验证
+
+| 项 | 结果 |
+| --- | --- |
+| 新增测试 | `tests/test_lgdb_daily_index_staleness.py` **6 例**：新鲜复用不重建 / 过期重建 / 损坏重建 / 缺失重建 / **本地分区更新不触发重建**（锁住取舍）/ 空 keys 报错 |
+| 全量后端 | **3112 passed, 8 skipped, 1 xfailed**（1 failed 为既有 flaky `test_run_all_second_run_orders_by_recorded_timings`，与本次无关） |
+| 数据抽检 | `501225.SH` 10-22 close=3.582 / volume=69,439 / amount=25,350,000 ✓ |
+
+### 20.6 备份与回滚
+
+| 文件 | 备份 |
+| --- | --- |
+| `data/.cache/lgdb_daily_index.json` | `.bak-20261026`（199 MB，停在 20261021） |
+| `data/instruments_etf/instruments_etf.parquet` | `data/.backup/instruments_etf-2152-before-lof95-20261026.parquet` |
+
+### 20.7 遗留
+
+`lgdb_quality_audit` / `lgdb_daily_ohlcv_backfill` / `lgdb_daily_ext_backfill` **仍读同一份
+缓存但不做时效校验**，本次只修了 `lgdb_backfill_lof_etf` 的 `load_index`。若那三个脚本
+在缓存过期后运行，仍会漏数据。建议后续把重建逻辑抽到共享模块，未做（遵循「尽量少动官方/
+既有功能」原则，待确认后再统一）。

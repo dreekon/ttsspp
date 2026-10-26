@@ -83,14 +83,80 @@ def resolve_data_dir() -> Path:
     raise SystemExit("找不到 TSP data 目录")
 
 
-def load_index() -> dict[str, list[str]]:
+def _index_cache_path() -> Path | None:
+    """索引缓存路径 (存在才返回)；测试可 monkeypatch 本函数注入临时路径。"""
     for p in [
         Path(__file__).resolve().parents[3] / "data/.cache/lgdb_daily_index.json",
         Path("data/.cache/lgdb_daily_index.json"),
     ]:
         if p.is_file():
-            return json.loads(p.read_text(encoding="utf-8"))
-    raise SystemExit("缺少 LGDB 日期索引缓存")
+            return p
+    return None
+
+
+def load_index(max_age_days: int = 1) -> dict[str, list[str]]:
+    """读 LGDB 日期索引缓存 (date → [code])，过期则重建。
+
+    2026-10-26 修: 原实现只读不校验, 缓存是 `lgdb_daily_ext_backfill` 某次运行
+    dump 的快照 (`json.dump` 后永不刷新)。本次发现它停在 20261021 —— 而
+    `run()` 用索引反查「哪些 (code,date) 需要补」, 索引缺的日期一律被判为
+    「不需要补」, 于是 10-22 的 366 只 ETF/LOF 日K 静默漏补 (1699 vs 1971)。
+    同类受害者: `lgdb_quality_audit` / `lgdb_daily_ohlcv_backfill` 都读这份缓存。
+
+    这里加一条兜底: 缓存 mtime 超过 max_age_days 天 → 重建。
+    重建走 LGDB 全表 keys (~36s / 1994 万 key), 结果原子写回缓存。
+
+    ⚠️ 为什么不用「缓存最新日 < 本地最新分区」判定: `kline_etf_daily` 的当日分区
+    是盘中由分钟聚合写入的 (`intraday_persist` 的 `_aggregate_minute_to_daily`),
+    而 LGDB 当日日K 要盘后才入库 —— 两者天然差一天, 用它当判据会导致每次运行都
+    重建 (36s)。mtime 判定已足够: 回补是盘后/手动任务, 隔天的缓存必然过期。
+    """
+    import datetime as _dt
+
+    path = _index_cache_path()
+
+    idx: dict[str, list[str]] | None = None
+    stale_reason = "缓存不存在"
+    if path is not None:
+        try:
+            idx = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            idx = None
+            stale_reason = f"缓存解析失败: {e}"
+        else:
+            mtime = _dt.datetime.fromtimestamp(path.stat().st_mtime)
+            age_days = (_dt.datetime.now() - mtime).total_seconds() / 86400
+            if age_days > max_age_days:
+                stale_reason = f"缓存 {age_days:.1f} 天未更新 (mtime {mtime:%Y-%m-%d %H:%M})"
+                idx = None
+
+    if idx is not None:
+        print(f"  复用日期索引缓存 ({len(idx):,} 天, 最新 {max(idx)})")
+        return idx
+
+    print(f"  日期索引{stale_reason} → 重建 (LGDB 日k 全表 keys, 约 36s)...")
+    r = _client().get(LGDB_URL, params={"cmd": "keys", "t": "日k", "json": "1"}, timeout=600.0)
+    r.raise_for_status()
+    idx = {}
+    for k in r.json():
+        if not isinstance(k, str):
+            continue
+        parts = k.split(":")
+        if len(parts) >= 3:
+            idx.setdefault(parts[2], []).append(parts[1])
+    if not idx:
+        raise SystemExit("LGDB 日k keys 为空, 无法构建索引")
+    print(f"  索引重建完成: {sum(len(v) for v in idx.values()):,} 条 / {len(idx):,} 天 "
+          f"({min(idx)} ~ {max(idx)})")
+    if path is not None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(idx), encoding="utf-8")
+            tmp.replace(path)          # 原子替换, 避免并发读到半个文件
+        except Exception as e:  # noqa: BLE001
+            print(f"  索引缓存写回失败 (不影响本次运行): {e}")
+    return idx
 
 
 def fetch_day(code: str, ymd: str) -> dict | None:

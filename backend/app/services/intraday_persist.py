@@ -15,9 +15,15 @@
 故本模块必须分表写入，否则 ETF 分钟写进 stock 表后，读侧按 asset_type 查不到。
 
 标的池来源不同:
-  - 股票: `quote_service.intraday_buffer._bars`（盘中活跃；buffer 只累积股票）
-  - ETF/LOF: `repo.get_etf_instruments()` 全量（1759 只）
+  - 股票: `repo.get_instruments()` 全量维表（2026-10-26 起；**不依赖实时行情**）
+  - ETF/LOF: `repo.get_etf_instruments()` 全量维表
 ETF 无 buffer 兜底（buffer 不跟踪 ETF），gtimg 失败即跳过。
+
+⚠️ 标的池与实时行情解耦（2026-10-26 事故）：
+  原股票池取 `quote_service.intraday_buffer._bars`，而 buffer 由实时轮询喂数据 →
+  实时行情一关，池子变空列表，股票段整段被跳过（当天 13:00 后 ETF 更新到 13:54，
+  股票却停在 11:30）。取数链路 gtimg mkline 与实时行情无关，纯属实现耦合，已改。
+  buffer 现在**只作 gtimg 失败时的兜底源**，不再决定拉哪些标的。
 
 幂等: `_write_minute_partition` unique(symbol,datetime,keep="last") — 同一 5min tick 内
 gtimg 数据自然覆盖上一轮 buffer 数据; source 列随行更新。
@@ -184,11 +190,12 @@ def _fetch_gtimg_rows(symbols: list[str]) -> tuple[dict[str, list[dict]], list[s
 def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict:
     """当日分钟K落盘: 股票 + ETF 双池, gtimg 官方主源, 按资产分表写。
 
-    - 股票   → `kline_minute`      (buffer 快照兜底生效)
+    - 股票   → `kline_minute`      (标的池取 instruments 维表; buffer 仅作 gtimg 失败兜底)
     - ETF/LOF → `kline_etf_minute`  (上游原生分表; buffer 不跟踪 ETF, 无兜底)
 
-    repo: KlineRepository (取 store.data_dir 定位两表, 取 ETF 维表)
-    quote_service: 含 intraday_buffer 实例 (dump_all 导出, 仅股票兜底源)
+    repo: KlineRepository (取 store.data_dir 定位两表, 取 stock/ETF 维表)
+    quote_service: 含 intraday_buffer 实例 (dump_all 导出, 仅股票兜底源;
+                   实时行情关闭时该缓冲为空, 兜底段自动跳过)
     force: True 时跳过连续竞价时段检查 (收盘收尾/手动触发用)。
 
     返回 {ok, date, source_stat, written, symbols, reclassified, skipped_reason}。
@@ -206,12 +213,23 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
     etf_dir = repo.store.data_dir / _MINUTE_TABLE_ETF
 
     # ── 标的池 ────────────────────────────────────────────────────
-    # 股票: buffer 已跟踪的标的 (盘中活跃; buffer 只累积股票)
+    # 股票: **全量 instruments 维表**, 不依赖 intraday_buffer。
+    #
+    # 2026-10-26 修: 原实现取 `buffer._bars.keys()`, 而 buffer 由 quote_service
+    # 实时轮询喂数据 —— 实时行情一关, 池子就是空列表, 股票段整段被跳过
+    # (当天 13:00 后 ETF 正常更新到 13:54, 股票却停在 11:30, 就是这个原因)。
+    # 但取数链路 (gtimg mkline) 与实时行情毫无关系, 纯属实现耦合, 故改为
+    # 与 ETF 段同口径: 直接从维表取全量。代价是多拉少量停牌标的 (~353 只 /
+    # 5568 ≈ 6%), 换来「落盘不随实时开关变化」的可预测行为。
     stock_symbols: list[str] = []
-    if buffer is not None:
-        stock_symbols = list(buffer._bars.keys()) if hasattr(buffer, "_bars") else []
+    try:
+        stock_inst = repo.get_instruments()
+        if not stock_inst.is_empty() and "symbol" in stock_inst.columns:
+            stock_symbols = stock_inst["symbol"].cast(pl.Utf8).to_list()
+    except Exception as e:  # noqa: BLE001 — 维表异常不阻断 ETF 落盘
+        logger.warning("股票维表读取失败, 本轮跳过股票分钟: %s", e)
 
-    # ETF/LOF: 全量维表 (不依赖 buffer)
+    # ETF/LOF: 全量维表 (同样不依赖 buffer)
     etf_symbols: list[str] = []
     etf_set: set[str] = set()
     try:
@@ -222,10 +240,10 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
     except Exception as e:  # noqa: BLE001 — ETF 维表异常不阻断股票落盘
         logger.warning("ETF 维表读取失败, 本轮跳过 ETF 分钟: %s", e)
 
-    # 防重: buffer 理论上不含 ETF, 若被写入则从股票池剔除, 否则会写错表
+    # 防重: 维表间若出现重叠 (理论上 instruments 不含 ETF), 剔除以避免写错表
     reclassified = [s for s in stock_symbols if s in etf_set]
     if reclassified:
-        logger.warning("buffer 中出现 %d 只 ETF, 已从股票池剔除 (避免写错表)", len(reclassified))
+        logger.warning("股票池中出现 %d 只 ETF, 已剔除 (避免写错表)", len(reclassified))
         stock_symbols = [s for s in stock_symbols if s not in etf_set]
 
     def _fetch(symbols: list[str], label: str) -> tuple[list[dict], list[str]]:
@@ -255,6 +273,8 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
                     df.height, df["symbol"].n_unique(), written)
 
     # ── ② 股票兜底: buffer 快照合成 → kline_minute ────────────────
+    # 仅在实时行情开启 (buffer 有数据) 时生效; 实时关闭时 buffer 为空,
+    # dump_all() 返回空表, 本段自然跳过 (不再依赖缓冲池是否被喂过)。
     if buffer is not None and stock_failed:
         buf_all = buffer.dump_all()
         if not buf_all.is_empty():

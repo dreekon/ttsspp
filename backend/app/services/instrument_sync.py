@@ -76,8 +76,13 @@ def sync_instruments(data_dir: Path) -> int:
     """全量同步标的维表 → data/instruments/instruments.parquet。
 
     返回写入的行数。
+
+    部分交易所拉取失败时**不整表覆写**: 只更新成功的交易所, 失败交易所的
+    标的沿用现有维表 (2026-10-26 事故: SZ 返 503 → 维表从 5889 掉到 2821,
+    深市 3068 只全部消失, 前端列表大量股票无名称)。
     """
     all_rows = _fetch_instruments_via_provider()
+    failed_exchanges: list[str] = []
     if all_rows is None:
         # 未命中非 tickflow provider → 走 tickflow 直连
         tf = get_client()
@@ -88,13 +93,19 @@ def sync_instruments(data_dir: Path) -> int:
                 if items:
                     all_rows.extend(_flatten_instruments(items))
                     logger.info("instruments %s: %d stocks", ex, len(items))
+                else:
+                    failed_exchanges.append(ex)
+                    logger.warning("get_instruments(%s) 返回空, 本轮该所标的沿用现有维表", ex)
             except Exception as e:
+                failed_exchanges.append(ex)
                 logger.warning("get_instruments(%s) failed: %s", ex, e)
 
     if not all_rows:
         return 0
 
     df = pl.DataFrame(all_rows)
+    if failed_exchanges:
+        df = _merge_failed_exchanges(df, data_dir, failed_exchanges)
     df = _preserve_share_fields(df, data_dir)
     df = df.with_columns(pl.lit(date.today()).alias("as_of"))
 
@@ -104,6 +115,57 @@ def sync_instruments(data_dir: Path) -> int:
 
     logger.info("instruments synced: %d rows → %s", df.height, out)
     return df.height
+
+
+def _exchange_of(symbol: str) -> str:
+    """symbol → 交易所代码 (SH/SZ/BJ), 与 _EXCHANGES 对齐。"""
+    suffix = str(symbol).rsplit(".", 1)[-1].upper()
+    return suffix if suffix in ("SH", "SZ", "BJ") else ""
+
+
+def _merge_failed_exchanges(
+    df: pl.DataFrame, data_dir: Path, failed: list[str]
+) -> pl.DataFrame:
+    """把拉取失败的交易所标的从现有维表补回, 避免整表覆写丢数据。
+
+    只补失败交易所的行 —— 成功的交易所仍以本轮结果为准, 已退市标的正常消失。
+    """
+    path = data_dir / "instruments" / "instruments.parquet"
+    if not path.exists() or "symbol" not in df.columns:
+        logger.warning(
+            "交易所 %s 拉取失败且无历史维表可补, 本轮维表将缺少这些标的", failed
+        )
+        return df
+    try:
+        existing = pl.read_parquet(path)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("instruments 历史维表读取失败, 无法补回失败交易所: %s", e)
+        return df
+    if "symbol" not in existing.columns:
+        return df
+
+    failed_set = set(failed)
+    keep = existing.filter(
+        pl.col("symbol").map_elements(_exchange_of, return_dtype=pl.Utf8).is_in(list(failed_set))
+    )
+    if keep.is_empty():
+        return df
+    # 只取本轮没有的 symbol, 避免与成功交易所重复
+    keep = keep.filter(~pl.col("symbol").is_in(df["symbol"].to_list()))
+    if keep.is_empty():
+        return df
+
+    # 列对齐: 以本轮 df 的列为准, 缺失列补 null (历史维表可能有额外列)
+    keep = keep.select([c for c in df.columns if c in keep.columns])
+    for col in df.columns:
+        if col not in keep.columns:
+            keep = keep.with_columns(pl.lit(None).alias(col))
+    merged = pl.concat([df, keep.select(df.columns)], how="vertical_relaxed")
+    logger.info(
+        "交易所 %s 拉取失败, 已从现有维表补回 %d 只 (本轮 %d 只 → 合并 %d 只)",
+        failed, keep.height, df.height, merged.height,
+    )
+    return merged
 
 
 # 股本与交易规则字段: 部分行情源的标的维表只有代码/名称/市场/类型。

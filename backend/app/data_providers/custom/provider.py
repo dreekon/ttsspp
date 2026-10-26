@@ -325,14 +325,48 @@ class GenericHTTPProvider:
         与 get_minute 同形 (字段映射/归一一致), 区别仅在数据集名与窗口由调用方
         传当日值。稳态增量 (get_intraday_latest) YAML 声明式源不提供 — 服务自动
         降级为仅修复轮模式并放慢节奏。
+
+        空池快速返回 (2026-10-26): 上游当日无数据时, 遍历全市场分块纯属浪费 —
+        LGDB 当日分钟K 盘后才入库, 盘中查当日窗口恒为 0 条, 而 5889 只按
+        batch=20 + rpm=60 要跑满 ~295s 才返回空帧, 全天修复轮每 5 分钟白烧一次
+        (日志 `本轮返回空数据: 1 请求, 取数 294995ms`)。这里先探一个标的,
+        确认当日窗口确实没数据就直接返回空帧, 把单轮从 ~295s 压到 ~0.1s。
         """
         # 当日窗口按北京时间墙钟 (naive, 与分钟K契约及 kline_sync.fetch_intraday_custom_batch
         # 回退路径同口径): datetime.now() 取服务器本地时区, UTC 主机上窗口整体早 8 小时
         end = cn_now().replace(tzinfo=None)
         start = end.replace(hour=0, minute=0, second=0, microsecond=0)
+        if symbols and not self._has_intraday_rows("full_minute", symbols[0], start, end):
+            logger.info(
+                "custom full_minute: 上游当日(%s)无分钟数据, 跳过全市场拉取 (避免空转)",
+                end.date(),
+            )
+            return pl.DataFrame(schema=self._MINUTE_SCHEMA)
         return self._fetch_minute_dataset(
             "full_minute", symbols, start, end, asset_type, "1m", None,
         )
+
+    def _has_intraday_rows(
+        self,
+        ds_name: str,
+        probe_symbol: str,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> bool:
+        """探针: 单个标的在给定窗口内是否有数据 (用于判定上游当日是否已入库)。
+
+        任何异常一律按「有数据」处理 —— 探针只用于省掉明显空转, 不得因为探针
+        自身失败而把真实数据整轮丢掉。
+        """
+        try:
+            cfg = self._dataset(ds_name)
+            rows = self._request_rows(
+                cfg, symbols=[probe_symbol],
+                start_time=start_time, end_time=end_time,
+            )
+        except Exception:  # noqa: BLE001
+            return True
+        return bool(rows)
 
     def _fetch_minute_dataset(
         self,
