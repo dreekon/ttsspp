@@ -1281,3 +1281,115 @@ policy: idle 10x30s => retry (max 3, gap 60s); hard downtime cap 60 min
 `data1`/`data2` 完成后，主目录 `data` 始终 `verify -> not-complete` 且零增长，
 同步程序自判为 `no_new_data`（不是错误）。**推测 `data` 是基础/历史目录，不参与
 每日增量**，但未验证其具体语义。若后续发现该目录确实需要更新，需另行排查。
+
+## §23 LGDB 写路径修复（2026-10-26）
+
+### 23.1 问题
+
+所有写 LGDB 的脚本（`collect_nav_morning` / `collect_margin` / `collect_remote_aux` /
+`akshare_collect`）长期静默失败，症状：
+
+```
+LgdbError: LGDB SSH exit=255 host=fnos-z5 op=mset:
+ssh: Could not resolve hostname fnos-z5
+```
+
+以及更早的：
+
+```
+LgdbError: LGDB SSH exit=1 host=fnos-z5 op=mset:
+ModuleNotFoundError: No module named 'stockdb'
+```
+
+### 23.2 根因：`lgdb_client.py` 两个默认值都是错的
+
+| 常量 | 原默认值 | 问题 | 正确值 |
+| --- | --- | --- | --- |
+| `LGDB_SSH_HOST` | `fnos-z5` | 该 ssh 别名 2026-10-24 被用户重命名为 `fnos`（HostName `10.10.10.10`），旧名解析失败 | **`fnos`** |
+| `LGDB_SDK_DIR` | `/vol1/1000/data/digital/stockdb/pybao` | 该目录下只有 **Windows 版** `3.14t+stockdb.pyd`（PE32+），NAS 是 Linux、python3 无法 import | **`/vol1/1000/appdata/stockdb/pybao`** |
+
+**SDK 路径实测确认**：
+
+```
+$ file /vol1/1000/appdata/stockdb/pybao/stockdb.abi3.so
+ELF 64-bit LSB shared object, x86-64, version 1 (SYSV), stripped
+```
+
+> 注：changelog §15 曾记录正确路径为 `/vol1/1000/data/projects/stockdb/pybao`，
+> 该目录现已不存在（`No such file or directory`），实际位置是 `appdata`。
+
+### 23.3 连带问题：trading venv 缺 polars
+
+`collect_nav_morning._write_local_nav()` 用 polars 写 `data/fund_nav/part.parquet`，
+而 `scripts/trading/.venv` 从未装过 polars：
+
+```
+$ scripts/trading/.venv/bin/python -c "import polars"
+ModuleNotFoundError: No module named 'polars'
+```
+
+**后果**：即使 LGDB 写成功，本地净值表也永远不更新（S10 溢价一直用 10-20/10-21 的旧净值）。
+
+### 23.4 改动
+
+| # | 改动 | 文件 |
+| --- | --- | --- |
+| 1 | `LGDB_SSH_HOST` 默认 `fnos-z5` → `fnos` | `scripts/trading/scripts/lgdb_client.py` |
+| 2 | `LGDB_SDK_DIR` 默认 → `/vol1/1000/appdata/stockdb/pybao` | 同上 |
+| 3 | 注释修正（`fnos-z5 pybao` → `NAS pybao`） | `scripts/trading/scripts/lgdb_writer.py` |
+| 4 | **trading venv 安装 polars 1.44.1**（对齐 backend 版本） | `VIRTUAL_ENV=scripts/trading/.venv uv pip install "polars==1.44.1"` |
+
+**polars 版本必须对齐**：先装了 2.1.0，与 backend（1.44.1）不一致会导致 parquet
+读写兼容风险，已回退到 1.44.1。
+
+### 23.5 验证
+
+**A. 不带环境变量（用新默认值）读写删全通**：
+
+```
+默认 SSH: fnos
+默认 SDK: /vol1/1000/appdata/stockdb/pybao
+len(日k) = 19951433
+资金流水 set OK → 读回正确 → delete OK
+```
+
+**B. 四个脚本实测**：
+
+| 脚本 | 结果 |
+| --- | --- |
+| `collect_nav_morning` | `etf_nav: 写入 15 条`；本地 `part.parquet` **首次成功更新**（75 行 / 最新 2026-10-23） |
+| `collect_margin` | `daily_margin: 写入 4 + 1 条` |
+| `collect_remote_aux` | `✅ 采集完成 2026-10-26` |
+
+**C. LGDB 各表最新日期恢复**：
+
+| 表 | 行数 | 最新 |
+| --- | --- | --- |
+| 基金净值 | 85 | **2026-10-26** |
+| 每日概念 | 1,468 | **2026-10-26** |
+| 每日板块 | 450 | **2026-10-26** |
+| 每日两融 | 8 | 2026-10-23 |
+| 每日龙虎榜 | 304 | 20261020 |
+| **资金流水** | **0** | **空（表已建好，从未写入）** |
+
+**D. 后端全量测试**：3404 passed, 8 skipped, 1 xfailed。
+
+### 23.6 遗留：`资金流水` 表空着
+
+表结构已完整（`lgdb_schema.py:189`）：
+
+```
+主键: (date, seq)
+字段: trade_date / code / name / action / qty / price / amount / fee /
+      cash_balance / position_balance / market / source / updated_at
+```
+
+**这就是「同花顺导出 Excel → 入库」的正确目标表**，比已废弃的 DuckDB 方案好：
+服务在跑、表已建、写入工具现成、与 TSP 读取链路天然集成。
+
+下一步需：①用户导出一份今日成交 Excel 作为解析样本；②写 `import_trades.py`。
+
+### 23.7 回滚
+
+`git checkout scripts/trading/scripts/lgdb_client.py scripts/trading/scripts/lgdb_writer.py`
+（备份副本在 `/tmp/lgdb_client.py.bak`）。polars 可 `uv pip uninstall polars` 移除。

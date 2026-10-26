@@ -98,7 +98,7 @@ def build_entries(spec: LgdbTable, rows: Iterable[Dict[str, Any]]) -> List[Dict[
 def _count_mset_result(result: Any) -> Optional[int]:
     """把 mset 返回值解析为「本次处理的条数」，无法判定时返回 None。
 
-    stockdb SDK 的 pipe.do() 返回形态不稳定（实测 fnos-z5 pybao）：
+    stockdb SDK 的 pipe.do() 返回形态不稳定（实测 NAS pybao）：
       - 单条：int 1
       - 多条：字符串化的逐条结果列表，如 15 条 -> "[\\x01,\\x01,...]"（字符串长度 31）
     对字符串直接取 len() 得到的是字符数而非条数，这正是

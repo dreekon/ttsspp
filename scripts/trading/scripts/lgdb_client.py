@@ -27,10 +27,18 @@ LGDB_URL = os.environ.get("LGDB_URL", "http://10.10.10.15:7899")
 # 写路径不再走 SSH→远端 SDK（.15 是 Windows VM、SSH 不可达），改为 NAS 本机
 # python3 加载 pybao SDK，`stockdb.init(host='.15', port=7899)` 远程直连写入
 # （2026-10-15 实测 mset/set/delete 均可用；.15 HTTP 层仍只读）。
-LGDB_SSH_HOST = os.environ.get("LGDB_SSH_HOST", "fnos-z5")  # SDK 所在主机（NAS）
+# 【2026-10-26 修正】默认值此前两处都是错的，导致所有写库脚本静默失败：
+#   1. LGDB_SSH_HOST 默认 "fnos-z5" —— 该 ssh 别名已于 2026-10-24 用户重命名为
+#      "fnos"（HostName 10.10.10.10），旧名解析失败 → ssh exit=255。
+#   2. LGDB_SDK_DIR 默认 /vol1/1000/data/digital/stockdb/pybao —— 那里只有
+#      Windows 版 3.14t+stockdb.pyd（PE32+），NAS 是 Linux、python3 无法 import。
+#      真正的 ELF 版在 /vol1/1000/appdata/stockdb/pybao/stockdb.abi3.so
+#      （file: ELF 64-bit LSB shared object, x86-64）。
+# 实测（2026-10-26）：len(日k)=19951433 读 OK；资金流水 set/read/delete OK。
+LGDB_SSH_HOST = os.environ.get("LGDB_SSH_HOST", "fnos")  # SDK 所在主机（NAS）
 LGDB_SDK_DIR = os.environ.get(
     "LGDB_SDK_DIR",
-    "/vol1/1000/data/digital/stockdb/pybao",
+    "/vol1/1000/appdata/stockdb/pybao",
 )
 LGDB_SDK_HOST = os.environ.get("LGDB_SDK_HOST", "10.10.10.15")
 LGDB_SDK_PORT = int(os.environ.get("LGDB_SDK_PORT", "7899"))
