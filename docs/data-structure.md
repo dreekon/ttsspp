@@ -45,7 +45,8 @@
 - 口径（2026-10-22 与官方日K 对照 1699 只）：`close` **100% 完全一致**；
   `open` 99.3% / `high` 98.6% / `low` 99.9% / `volume` 99.9% 在 0.5% 误差内。
   差异来源：官方日K 含 09:25 集合竞价极值，分钟根从 09:30 起。
-- 覆盖策略：次日 15:35 `daily_pipeline` 的 `sync_and_persist_etf_daily` 重拉一年窗口，
+- 覆盖策略：次日 **19:00**（2026-10-26 由 15:35 后移，见 changelog §22）`daily_pipeline`
+  的 `sync_and_persist_etf_daily` 重拉一年窗口，
   以 `keep="last"` 覆盖为官方口径（`_optimistic_upsert_partition`）。故 `gtimg_agg` 是
   「盘中可用、收盘近似、次日转正」。
 - `source` 列取值：`gtimg_agg`（当日分钟聚合）/ `lgdb_backfill`（历史回补）。

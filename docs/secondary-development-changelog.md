@@ -1178,3 +1178,106 @@ launchctl kickstart -k gui/$(id -u)/com.tickflow.tsp
 ```
 
 备份 tar 包含升级前全部源码（不含 data）。
+
+## §22 调度时序后移：LGDB 18:00 + TSP 管道 19:00 / 复盘 19:30（2026-10-26）
+
+### 22.1 触发原因：一次手工重跑暴露的时序倒置
+
+2026-10-26 16:30 的 LGDB 定时同步 **彻底失败**：
+
+```
+[16:58:38] sync finished: stalled after 3 retries with NO dir completed
+[16:58:47] orchestrator done rc=6
+```
+
+而 **18:14 手工重跑一次就成功了**（`rc=0`，`data1`/`data2` 都 COMPLETE，
+`delta=+1.9MB` 真实下载）。同一套代码、同一台机器，只差约 1 小时 45 分钟。
+
+**结论：上游当日数据约 18:00 之后才可用，16:30 的定时太早。**
+
+### 22.2 历史证据（近 7 天完成时间）
+
+| 日期 | 启动 | 完成 | 结果 |
+| --- | --- | --- | --- |
+| 10-22 | 16:30 | 16:40 | ✅ 10 分钟 |
+| 10-23 | 16:30 | 17:05 | ✅ 35 分钟 |
+| 10-25 | 16:30 | 16:54 | ⚠️ rc=0 但 3 次重试全空跑 |
+| **10-26** | 16:30 | 16:58 | ❌ **rc=6** |
+| **10-26 手工** | **18:14** | **18:39** | ✅ **rc=0，data1+data2 完成** |
+
+16:30 处于「部分日子够用、部分日子太早」的边缘。
+
+### 22.3 重试机制原来不够
+
+原策略（`stockdb_sync_v5.py`）：
+
+```
+policy: idle 10x30s => retry (max 3, gap 60s); hard downtime cap 60 min
+```
+
+| 参数 | 原值 | 含义 |
+| --- | --- | --- |
+| `IDLE_POLLS` | 10 × 30s | 连续 5 分钟无字节增长即判定停滞 |
+| `STALL_RETRIES` | **3** | 最多重试 3 次 |
+| `RETRY_GAP` | **60s** | 重试间隔 |
+| `MAX_DOWNTIME` | 60 min | stockdb 停机硬上限 |
+
+**总覆盖窗口 ≈ 20 分钟**，远不足以等到 18:00 之后的上游数据。
+
+### 22.4 改动
+
+#### LGDB 侧（Windows `D:\stockdb\stockdb_sync_v5.py`）
+
+| 常量 | 原值 | 新值 | 理由 |
+| --- | --- | --- | --- |
+| `STALL_RETRIES` | 3 | **6** | 窗口 20 → 50 分钟 |
+| `RETRY_GAP` | 60 | **300** | 间隔拉到 5 分钟，契合上游「晚到」特性 |
+| `MAX_DOWNTIME` | 60 min | **75 min** | 新总窗口 65 分钟，60 分钟硬上限会先触发导致重试无效 |
+
+新总窗口 = `5 + 6×(5+5) = 65 分钟`，落在 `MAX_RUNTIME(90min)` 与 `MAX_DOWNTIME(75min)` 之内。
+
+计划任务触发：`16:30` → **`18:00`**（`StartBoundary=2026-10-27T18:00:00`）。
+18:00 启动 + 65 分钟窗口 → 最晚 19:05 仍在重试。
+
+**备份**：`D:\stockdb\stockdb_sync_v5.py.bak-20261026`（20,496 字节，改动前）。
+
+#### TSP 侧（`data/user_data/preferences.json`）
+
+| 项 | 原值 | 新值 |
+| --- | --- | --- |
+| `pipeline_schedule` | 15:35 | **19:00** |
+| `review_schedule` | 15:40 | **19:30** |
+
+### 22.5 新时序
+
+| 任务 | 时间 | 说明 |
+| --- | --- | --- |
+| `instruments` | 09:10 | 盘前维表同步 |
+| `depth` | 15:02 | 五档盘口 |
+| **LGDB 同步** | **18:00** | Windows 任务，重试窗口至 19:05 |
+| **TSP 盘后管道** | **19:00** | LGDB 启动后 60 分钟 |
+| **TSP 复盘** | **19:30** | 管道后 30 分钟 |
+
+### 22.6 验证
+
+| 项 | 结果 |
+| --- | --- |
+| 脚本语法 | `ast.parse` OK，CRLF 未破坏（LF 548 行） |
+| 常量回读 | `STALL_RETRIES=6` / `RETRY_GAP=300` / `MAX_DOWNTIME=75*60` |
+| Windows 任务 | `下次运行时间: 2026/10/27 18:00:00` |
+| TSP 调度器日志 | `pipeline@19:00`、`scheduled_review enabled @19:30 mon-fri` |
+| preferences 复核 | `{'hour': 19, 'minute': 0}` / `{'hour': 19, 'minute': 30}` |
+
+### 22.7 回滚
+
+| 文件 | 回滚方式 |
+| --- | --- |
+| `stockdb_sync_v5.py` | 覆盖回 `stockdb_sync_v5.py.bak-20261026` |
+| Windows 任务时间 | `Set-ScheduledTask` 改回 `2026-10-27T16:30:00` |
+| TSP 调度 | `set_pipeline_schedule(15, 35)`；`review_schedule` 改回 `15:40` |
+
+### 22.8 遗留
+
+`data1`/`data2` 完成后，主目录 `data` 始终 `verify -> not-complete` 且零增长，
+同步程序自判为 `no_new_data`（不是错误）。**推测 `data` 是基础/历史目录，不参与
+每日增量**，但未验证其具体语义。若后续发现该目录确实需要更新，需另行排查。
