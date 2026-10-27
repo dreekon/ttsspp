@@ -1480,3 +1480,107 @@ seq = {成交日期}{成交时间}{成交编号}
 - `import_trades.py` 未接入定时任务 —— **导出需人工操作**，暂不自动化。
 - 交割单的 `资金余额` 与历史成交的 `cash_balance` 口径可能有差异（前者含金自来），
   画资金曲线时需注意。
+
+---
+
+## §25 升级上游 v0.3.17 → v0.3.19（2026-10-27）
+
+### 25.1 升级跨度与内容
+
+上游 v0.3.17 之后发了 **v0.3.18 / v0.3.19** 两个版本，`upstream/main` 只比 v0.3.19
+多 1 个 CI 修复（`b7549521 fix(ci): sync_versions.py 在 Windows runner 崩溃`），
+不涉及运行时代码，故按 **v0.3.19** 合并。
+
+跨度 31 个 commit、126 个文件、+11429/-380 行。6 个功能簇：
+
+| 簇 | 内容 |
+| --- | --- |
+| 仓位策略 | `backtest/position_sizing.py` + `position_policies.py` + `api/position_policies.py` + `PositionPoliciesPanel.tsx`；回测「买入权重 → 自定义策略」 |
+| 策略包 | `services/strategy_bundle.py`；导出/导入 `.zip`（依赖闭包 + 调参 + 信号/因子定义） |
+| 模拟盘绑定即评估 | `strategy/paper_watch.py`；账户绑定策略即注入合成监控规则 |
+| 配置备份迁移 | `services/config_backup.py` + `api/config_backup.py` + `Backup.tsx`；18 类 ZIP |
+| 统一定义目录 | `app/definitions.py`（`JsonDefinitionStore`）+ `api/definitions.py` + `DefinitionPicker.tsx` |
+| 因子/回测提速 | `feature_deps.py`（AST 依赖推导）、`factors/materialize_cache.py`、`factors/py_expr.py`、矩阵共享编码 |
+
+4 条官方缺陷修复：#513 版本单源、#514 symbol 级判坏修数据、#515 TdxQuant Key 熔断、
+#516 内存可观测 + 双上限、#517 盘中快照有界重试。
+
+### 25.2 官方新增 vs 我们的二开（逐项核对，零替代）
+
+| v0.3.19 新增 | 我们的对应外挂 | 是否替代 |
+| --- | --- | --- |
+| `strategy/lots.py` 改走 `JsonDefinitionStore` | `scripts/trading/scripts/sync_positions_to_lots.py` | **否**：接口签名不变，只是持久化收口 |
+| `services/config_backup.py`（18 类配置 ZIP） | `lgdb_backfill_*` / `s10_*` 数据脚本 | **否**：官方备的是**配置**，不碰 kline/分区 |
+| `services/repair_daily.py` + `data_integrity` symbol 级修复 | `intraday_persist` / LGDB 回补 | **否**：上游修 `kline_daily` 快照缺口，我们的 ETF/LOF 走 LGDB |
+| `factors/py_expr.py`（表达式级 Python） | — | 全新 |
+| `strategy/feature_deps.py`（AST 列依赖推导） | — | 全新 |
+
+反向核对：`api_gateway.py` / `api/kline.py` / `instrument_sync` / `index_sync` /
+`intraday_persist` / `api/trades.py` / `scripts/trading/**` —— 上游 **0 处改动**
+（`quote_service.py` 仅 +10/-2 行，为模拟盘事件分流，不改实时行情取数链路）。
+
+### 25.3 冲突实况：0 个
+
+```bash
+git merge --no-commit --no-ff v0.3.19
+→ git diff --name-only --diff-filter=U   # 空
+```
+
+「两边都改过的文件」只有 2 个，且都是追加式改动，自动合并无歧义：
+
+| 文件 | 我们的改动 | 上游的改动 |
+| --- | --- | --- |
+| `backend/app/main.py` | +2 行注册 `trades.router` | +3 个新 router（definitions/position_policies/config_backup）+ paper_watch 启动钩子 |
+| `docs/features.md` | +3 行 S10/交易流水说明 | +12 行新功能说明 |
+
+> 沿用 §21.3 的结论：**别把「两边都改过的文件」当冲突**，必须实跑 `git merge`。
+
+### 25.4 工作区未提交改动的处理（踩坑）
+
+升级时工作区有 9 个未提交文件（交易流水前端页 + ① `api/trades.py` 调整），其中
+3 个与上游改动重叠（`Layout.tsx` / `api.ts` / `queryKeys.ts`），`git merge` 会直接
+拒绝：`error: Your local changes to the following files would be overwritten by merge`。
+
+处理顺序（**必须先备份**，见红线）：
+
+1. `tar czf /tmp/tsp-pre-upgrade-<ts>.tar.gz`（排除 data/node_modules/.git，596MB）
+2. 另有 `/tmp/wt_*` 逐文件副本
+3. `git stash push -u -m "pre-upgrade-v0.3.19-wip"`
+4. merge → 跑测试 → `git commit`
+5. `git stash pop` → 确认 9 个文件全部还原
+
+**本次 stash 首次调用报了 `index.lock` 假错**，重试即成功（真实状态以 `git status`
+为准，别被上一条命令的陈旧输出误导）。
+
+### 25.5 验证结果
+
+| 项 | 结果 |
+| --- | --- |
+| 冲突文件数 | 0 |
+| 后端测试 | **3579 passed** / 8 skipped / 1 xfailed（升级前 3404 passed） |
+| 版本一致性 | `sync_versions.py --check` → v0.3.19 三处一致 |
+| 前端类型检查 | `npx tsc --noEmit` → 0 错误 |
+| 前端构建 | `pnpm build` ✓ |
+| 服务重启 | 12s 起，`/health` → `version: 0.3.19` |
+| 启动日志 | `paper watch synced at startup: 0 strategies`，20:16 后 0 ERROR |
+| 二开端点 | `/api/trades/health` 877 条、`/api/s10/premium` 200、`/api/lots` 200 |
+| 上游新端点 | `/api/backtest/position-policies` 200、`/api/config-backup/export` 返回 ZIP |
+| 开放面契约 | Token 调 `/api/s10/premium` **200**、`/api/s10/config` **403**（红线未破） |
+
+> `/health` 现在多了 `memory` 字段（上游 #516）。注意 **`/api/health` 走前端 SPA 兜底、
+> 返回 HTML**，探活要用根路径 **`/health`**。
+
+### 25.6 新增可用的官方能力（后续可直接复用）
+
+- **配置备份** `GET /api/config-backup/export` —— 多设备迁移，18 类配置打 ZIP。
+- **仓位策略** `GET /api/backtest/position-policies` —— 自定义资金分配规则，写入
+  `data/user_data/position_policies/*.py`，与 `app/backtest/position_sizing.py` 契约对齐。
+- **统一定义目录** `GET /api/definitions` —— 信号/因子定义的统一读面。
+- 以上均**未**加入开放面 `_RULES`（公开暴露属管理面决策，需单独评审）。
+
+### 25.7 遗留
+
+- 临时验证 Token（`tmp-gateway-verify-20261027`）已吊销，记录仍留在
+  `data/user_data/api_tokens.json` 中（`revoked: true`），可忽略。
+- 创建 token 时若传错 `data_dir` 会套出 `data/user_data/user_data/` 目录 ——
+  写库脚本一律用 `from app.config import settings; settings.data_dir`。
