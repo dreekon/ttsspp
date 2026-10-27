@@ -1815,3 +1815,82 @@ git revert <本次 commit>
 # 实时行情关闭：PUT /api/settings/preferences/realtime-quotes {"realtime_quotes_enabled": false}
 # 删除新闻表：DELETE /api/ext-data/news_feed
 ```
+
+---
+
+## §28 新闻热度聚合：news_feed → news_count 扩展表（2026-10-27）
+
+### 28.1 目标
+
+`news_feed`（§27.2）是新闻原文，策略读不到「这只股票今天被提了多少次」。
+本节把它聚合成 `(symbol, date, count)` 时序表，使策略/因子可直接引用。
+
+### 28.2 匹配口径（关键决策）
+
+用维表全称做**精确子串匹配**，宁可漏报不误报。三条约束：
+
+| 约束 | 理由（实测依据） |
+| --- | --- |
+| **名称长度 ≥ 4** | 3 字名共 767 个，混着「机器人」「太阳能」这类通用词。实测「机器人」当日 66 条命中里几乎全指行业概念而非 300024.SZ，误报率极高 |
+| **通用词黑名单** | 即使 ≥4 字，「东方财富」「中国平安」「建设银行」等既是公司名又是常用表达，单列禁用 |
+| **重名标的不参与** | 维表有 16 个名称对应多个 symbol（如「百联股份」→ 600631/600827），无法判定指向，直接跳过而非猜测 |
+
+最终可用名称 **7308 个**（维表 5889 股票 + 2253 ETF/LOF 中筛出）。
+
+### 28.3 新增表与脚本
+
+**表**：`news_count`（`mode=timeseries`，`time_field=date`）
+字段 `symbol / date / count`。写入 **14,627 行**，48 个日分区，覆盖 2026-09-03 ~ 10-27。
+
+**脚本**：`scripts/trading/scripts/build_news_count.py`（`--dry-run` / `--days` / `--batch`）。
+**必须用 trading venv 跑**（系统 python 无 polars）：
+```bash
+scripts/trading/.venv/bin/python3 scripts/trading/scripts/build_news_count.py
+```
+
+**定时任务**：`tb_news_count` 工作日 **22:30**。必须排在各次 `news_collect_seg`
+（08:25/14:00/18:30/22:21）之后，取当日最后一轮 seg 已落盘的时刻。
+job 数 26 → **27**。
+
+### 28.4 踩坑：`/rows` 的参数名是 `start_date`/`end_date`
+
+首版脚本用 `?start=&end=`，接口**静默忽略**（无报错），只返回最新一天分区，
+导致「48 天数据完全相同、每天都是 370 只同样标的」的假结果。
+
+正确参数（`api/ext_data.py:587`）：
+```
+start_date / end_date   # 时序起止日期
+date                    # 单日分区 (alias)
+```
+**教训**：ext-data rows 接口对未知 query 参数不报错，取值异常时先核对参数名。
+
+### 28.5 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `GET /api/ext-data/news_feed/rows?start_date=...` | 1200 行（10-27） |
+| `GET /api/ext-data/news_count/rows?...&sort=count:desc` | 370 行，top 002249.SZ ×12 |
+| 自动带出 name | `{'symbol':'002249.SZ', ..., 'name':'大洋电机'}` |
+| **因子列注册** | `ext_news_count_count`「个股新闻热度·提及次数」出现在 `/api/backtest/factor/columns`（78 列之一） |
+| 定时任务 | `trading scripts jobs registered: 27` |
+
+**因子列自动注册是本改造最大价值**：无需改策略引擎，`news_count` 即可作为
+策略打分项或过滤条件直接引用（与 `ext_gn_ths`/`ext_hy_ths` 同一机制）。
+
+### 28.6 持仓实测（数据稀疏）
+
+| 标的 | 有新闻天数 | 近期 |
+| --- | --- | --- |
+| 603629.SH 利通电子 | 6 天 | 10-26 ×1、10-21 ×4 |
+| 159558.SZ 半导体设备ETF | 3 天 | 最近 09-18 |
+
+**结论**：ETF 几乎不出现在财经新闻里（新闻多为个股/板块视角），
+`news_count` 对 ETF 持仓价值有限，对个股持仓才有意义。
+
+### 28.7 回滚
+
+```bash
+git revert <本次 commit>
+DELETE /api/ext-data/news_count     # 删表（数据在 data/ext_data/news_count/）
+# 从 job 列表移除 ("tb_news_count", ...) 一行
+```

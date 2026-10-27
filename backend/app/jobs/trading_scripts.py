@@ -18,6 +18,7 @@
   22:06 akshare_collect (晚盘补采)
   22:20 collect_remote_aux (大盘/概念/指数)
   22:21 news_collect_seg
+  22:30 build_news_count (新闻热度聚合 → news_count 扩展表)
 """
 from __future__ import annotations
 
@@ -381,6 +382,9 @@ def register_trading_jobs(scheduler) -> None:
         ("tb_akshare_2206", "mon-fri", 22, 6, _venv_py("akshare_collect.py")),
         ("tb_remote_aux_2220", "mon-fri", 22, 20, _venv_py("collect_remote_aux.py")),
         ("tb_news_seg_2221", "mon-fri", 22, 21, _bash("hermes_scripts/news_collect_seg.sh")),
+        # 新闻热度聚合: 必须排在各次 news_collect_seg 之后 (08:25/14:00/18:30/22:21)。
+        # 22:30 取当日最后一轮 seg 已落盘的时刻, 把 news_feed 聚合成 news_count。
+        ("tb_news_count", "mon-fri", 22, 30, _venv_py("build_news_count.py")),
         # 周末复盘 LLM (原 WorkBuddy「A股周末交易复盘」SAT 10:00)
         ("tb_week_review", "sat", 10, 0, _week_review),
         # Agent 记忆/技能体检 (每周一 07:30，只读)
