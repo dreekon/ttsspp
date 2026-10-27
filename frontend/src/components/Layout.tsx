@@ -46,6 +46,7 @@ import {
   PanelLeftOpen,
   Download,
   HardDriveDownload,
+  Receipt,
 } from 'lucide-react'
 import {
   IconDashboard,
@@ -93,6 +94,7 @@ const nav = [
   { to: '/backtest',         label: '回测',     icon: IconBacktest },
   { to: '/regime',           label: '市场环境', icon: IconRegime },
   { to: '/s10',              label: 'S10监控',  icon: Gauge },
+  { to: '/trades',           label: '交易记录', icon: Receipt },
   { to: '/indices',          label: '指数',     icon: IconIndices },
   { to: '/data',             label: '数据',     icon: IconData },
 ] as const

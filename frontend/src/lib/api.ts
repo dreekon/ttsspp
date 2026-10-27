@@ -2491,6 +2491,70 @@ export interface S10StrategyParams {
   rank_gap_switch: number
 }
 
+/** 交易流水（LGDB 资金流水表，由 scripts/trading/scripts/import_trades.py 导入） */
+export interface TradeRecord {
+  date: string
+  trade_date: string
+  code: string
+  name: string
+  action: string
+  qty: number
+  price: number
+  amount: number
+  fee: number
+  cash_balance: number
+  position_balance: number
+  market: string
+  source: string
+  updated_at: string
+  seq: string
+}
+
+export interface TradesResp {
+  items: TradeRecord[]
+  total: number
+  error?: string
+}
+
+export interface TradePosition {
+  code: string
+  name: string
+  qty: number
+  cost_price: number
+  cost_amount: number
+  last_date: string | null
+  cash_balance: number | null
+}
+
+export interface TradePositionsResp {
+  as_of: string
+  items: TradePosition[]
+  count: number
+  total_cost: number
+  cash_balance: number | null
+  note: string
+}
+
+export interface TradeSummaryItem {
+  code: string
+  name: string
+  buy_count: number
+  sell_count: number
+  buy_qty: number
+  sell_qty: number
+  buy_amount: number
+  sell_amount: number
+  fee: number
+  net_qty: number
+  first_date: string | null
+  last_date: string | null
+}
+
+export interface TradesSummaryResp {
+  items: TradeSummaryItem[]
+  count: number
+}
+
 export interface S10PremiumResp {
   items: S10PremiumItem[]
   warn_count: number
@@ -2702,6 +2766,29 @@ export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
 
   /** S10 溢价快照 (二开: api/s10_premium.py, 含动量斜率/候选池排名) */
+  /** 交易流水列表（LGDB 资金流水） */
+  trades: (params?: { start?: string; end?: string; code?: string; action?: string; limit?: number }) => {
+    const q = new URLSearchParams()
+    if (params?.start) q.set('start', params.start)
+    if (params?.end) q.set('end', params.end)
+    if (params?.code) q.set('code', params.code)
+    if (params?.action) q.set('action', params.action)
+    if (params?.limit) q.set('limit', String(params.limit))
+    const qs = q.toString()
+    return request<TradesResp>('/api/trades' + (qs ? '?' + qs : ''))
+  },
+  /** 当前持仓（买卖净额推算） */
+  tradePositions: () => request<TradePositionsResp>('/api/trades/positions'),
+  /** 按标的汇总买卖次数/金额/费用 */
+  tradeSummary: (params?: { start?: string; end?: string }) => {
+    const q = new URLSearchParams()
+    if (params?.start) q.set('start', params.start)
+    if (params?.end) q.set('end', params.end)
+    const qs = q.toString()
+    return request<TradesSummaryResp>('/api/trades/summary' + (qs ? '?' + qs : ''))
+  },
+  /** 交易流水表连通性 */
+  tradesHealth: () => request<{ ok: boolean; rows: number; days: number; first: string | null; last: string | null; error?: string }>('/api/trades/health'),
   s10Premium: () => request<S10PremiumResp>('/api/s10/premium'),
   /** S10 池配置 (管理面, 仅面板会话; 开放面刻意不放开) */
   s10Config: () => request<S10Config>('/api/s10/config'),
