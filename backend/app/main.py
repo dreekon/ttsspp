@@ -48,6 +48,7 @@ from app.api import (
 )
 from app.api import s10_premium
 from app.api import moneyflow
+from app.api import trades
 from app.api import auth as auth_api
 from app.api import settings as settings_api
 from app.api import upgrade_guard as upgrade_guard_api
@@ -642,6 +643,7 @@ app.include_router(intraday.router)
 app.include_router(indices.router)
 app.include_router(s10_premium.router)
 app.include_router(moneyflow.router)
+app.include_router(trades.router)
 app.include_router(overview.router)
 app.include_router(pages_admin.router)
 app.include_router(paper.router)
