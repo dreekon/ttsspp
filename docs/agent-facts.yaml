@@ -3,7 +3,7 @@
 #       只允许引用这里的 key，不允许复制值。值变了只改这一个文件。
 # 校验：backend/.venv/bin/python scripts/ops/memory_audit.py
 meta:
-  updated_at: "2026-10-22"
+  updated_at: "2026-10-27"
   owner: tsp
   note: probe 字段用于自动探活；probe=none 的条目只能靠 stale_markers 兜底。
 
@@ -13,6 +13,16 @@ facts:
     probe: http
     verified_at: "2026-10-22"
     note: "面板本体（uvicorn 直出 SPA）。注意不是公网域名的反代，两者是同一项目的两套应用"
+  tsp.mcp.transport:
+    value: "stdio (mcp-server/src/tsp_mcp_server/server.py → MCPServer.run())"
+    probe: none
+    verified_at: "2026-10-27"
+    note: "TSP 的 MCP 只有一种形态：stdio 薄桥，靠 TSP_BASE + TSP_TOKEN 回打面板开放网关，工具面由 TSP_SCOPES 声明。面板侧不存在 HTTP/SSE 形态的 MCP —— /mcp、/sse、/mcp/sse 均返回 200 但内容是 SPA 的 index.html（openapi.json 342 条路由零 MCP）。判真伪只看两点：content-type 是不是 text/html、openapi 里有没有 mcp 路由。客户端要跨机用时在客户端本机跑桥，别把 stdio 当网络服务去找"
+  tsp.mcp.windows_bridge:
+    value: "E:/AIAgent/tsp/mcp-server"
+    probe: none
+    verified_at: "2026-10-27"
+    note: "WorkBuddy(Windows) 侧的桥副本：.venv 装 mcp 2.3.0 + httpx 0.28.1；客户端配置 C:/Users/fuzha/.workbuddy/mcp.json（type=stdio, command=.venv/Scripts/python.exe, args=[-m, tsp_mcp_server.server], PYTHONPATH=src，TSP_SCOPES 只声明三档只读）。.venv 基于 WorkBuddy 自带 python 3.13.12，客户端升级清掉该版本后需重建 venv。token 明文存在该 mcp.json 内，勿外传"
   tsp.docs.llms_txt:
     value: "https://tsp.shy313.com/llms.txt"
     probe: http
@@ -95,7 +105,9 @@ stale_markers:
   - pattern: "/vol1/\\d+/"
     why: "NAS 卷路径，TSP 已迁出；脚本里残留会导致 mkdir Read-only"
   - pattern: "10\\.10\\.10\\.10:8888"
-    why: "旧 TSP 地址，现为 10.10.10.3:8888"
+    why: "旧 TSP 地址。2026-10-27 复测：NAS 10.10.10.10 已无 8888 监听（TCP connection refused；该机只剩 22 / 8080 miniflux / 3000 gitea），现为 10.10.10.3:8888"
+  - pattern: "8888/mcp|/mcp/sse"
+    why: "TSP 没有 HTTP/SSE 形态的 MCP 端点；这两个路径命中的是 SPA catch-all（200 + text/html，看着像存在实则无用）。真形态是 stdio 薄桥，见 tsp.mcp.transport"
   - pattern: "10\\.10\\.10\\.10:30(18|28)"
     why: "旧 TSP 端口（NAS 3028 / 本机 3018），现统一 8888"
   - pattern: "127\\.0\\.0\\.1:3018"
