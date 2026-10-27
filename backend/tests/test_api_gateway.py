@@ -78,6 +78,40 @@ def test_required_scope_mapping():
     # 前缀混淆不误伤: /api/paperback 不得命中 /api/paper
     assert f("GET", "/api/paperback") is None
 
+    # ── 上游 v0.3.19 扩展面 (definitions / position-policies / config-backup) ──
+    # 读面归 read:analysis (与已开放的 /api/strategies/{id}/source、/bundle 同级)
+    assert f("GET", "/api/definitions") == "read:analysis"
+    assert f("POST", "/api/definitions/smoke") == "read:analysis"      # 只编译不落盘
+    assert f("GET", "/api/backtest/position-policies") == "read:analysis"
+    assert f("GET", "/api/backtest/position-policies/templates") == "read:analysis"
+    assert f("POST", "/api/backtest/position-policies/validate") == "read:analysis"
+    # 单条回显含完整用户代码, 开; 但只能靠带尾斜杠的 GET 规则命中动态段
+    assert f("GET", "/api/backtest/position-policies/up_abc") == "read:analysis"
+    assert f("GET", "/api/config-backup/export") == "read:analysis"
+    # 写面走 write:config, 不得落到 write:ext (后者是「写数据行」, 量级不同)
+    assert f("POST", "/api/backtest/position-policies") == "write:config"
+    assert f("DELETE", "/api/backtest/position-policies/up_abc") == "write:config"
+    assert f("POST", "/api/config-backup/inspect") == "write:config"
+    assert f("POST", "/api/config-backup/apply") == "write:config"
+    # 反向: 写端点绝不能是只读 scope (只读 Token 拿不到代码执行/配置覆写能力)
+    for _m, _p in (
+        ("POST", "/api/backtest/position-policies"),
+        ("DELETE", "/api/backtest/position-policies/up_abc"),
+        ("POST", "/api/config-backup/apply"),
+        ("POST", "/api/config-backup/inspect"),
+    ):
+        assert f(_m, _p) not in ("read:analysis", "read:market", "read:ext"), (_m, _p)
+        assert f(_m, _p) != "write:ext", (_m, _p)
+    # 反向: 未定义方法与未列出子路径不得被前缀连带
+    assert f("PUT", "/api/backtest/position-policies") is None
+    assert f("GET", "/api/backtest/position-policiesx") is None
+    assert f("GET", "/api/config-backup") is None                     # 只开到具体子路径
+    assert f("GET", "/api/config-backup/categories") is None
+    assert f("DELETE", "/api/config-backup/export") is None
+    # 反向: strategies 的写面 (bundle 导入) 仍关闭 —— 读源码开、写源码关
+    assert f("POST", "/api/strategies/bundle/apply") is None
+    assert f("POST", "/api/strategies/bundle/inspect") is None
+
 
 # ── 网关端到端 (真实中间件链) ──────────────────────────────
 @pytest.fixture

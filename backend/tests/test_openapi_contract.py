@@ -93,6 +93,20 @@ EXPECTED_OPEN_ENDPOINTS: set[str] = {
     "GET /api/strategies/{strategy_id}/source",
     # 策略包导出 (bundle): 与 /source 同敏感级, 同为开放层
     "GET /api/strategies/{strategy_id}/bundle",
+    # 上游 v0.3.19 扩展面 (app/api/definitions.py / position_policies.py /
+    # config_backup.py)。读面与上式 /source、/bundle 同敏感级 (均回显用户代码),
+    # 写面走新增的 write:config (写盘即 exec / 可覆写密钥), 刻意不与 write:ext 共用。
+    "GET /api/definitions",
+    "POST /api/definitions/smoke",
+    "GET /api/backtest/position-policies",
+    "GET /api/backtest/position-policies/templates",
+    "GET /api/backtest/position-policies/{policy_id}",
+    "POST /api/backtest/position-policies/validate",
+    "POST /api/backtest/position-policies",
+    "DELETE /api/backtest/position-policies/{policy_id}",
+    "GET /api/config-backup/export",
+    "POST /api/config-backup/inspect",
+    "POST /api/config-backup/apply",
 }
 
 

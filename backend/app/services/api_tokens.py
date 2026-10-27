@@ -33,6 +33,11 @@ SCOPES = (
     "run:backtest",
     "paper:trade",
     "push:wb",
+    # 用户配置面写入 (仓位策略源码 / 配置备份导入)。刻意与 write:ext 分开:
+    # write:ext 写的是扩展数据「行」, 本 scope 写的是「代码与密钥」——
+    # 仓位策略保存即 exec 执行, 配置备份 apply 可覆写偏好与明文密钥,
+    # 量级远高于写一行数据, 不能让勾了 write:ext 的脚本顺带获得。
+    "write:config",
 )
 
 TOKEN_PREFIX = "tsp_"

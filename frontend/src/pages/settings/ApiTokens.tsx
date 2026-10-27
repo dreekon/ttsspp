@@ -10,9 +10,10 @@ const SCOPES: { key: string; label: string; desc: string; default: boolean }[] =
   { key: 'read:market', label: '行情读取', desc: '标的搜索 / 日K / 分时 / 指数 / 市场快照 / S10 溢价快照', default: true },
   { key: 'read:ext', label: '扩展数据读取', desc: '扩展表 rows / values / schema 查询', default: false },
   { key: 'write:ext', label: '扩展数据写入', desc: '向已配置的扩展表程序化写入行数据 (会进入策略/回测数据面, 谨慎授予)', default: false },
-  { key: 'read:analysis', label: '分析结果读取', desc: '策略清单与结果 / 回测报告 / 市场环境 / 告警', default: false },
+  { key: 'read:analysis', label: '分析结果读取', desc: '策略清单与结果 / 回测报告 / 市场环境 / 告警 / 仓位策略与定义目录 / 配置备份导出', default: false },
   { key: 'run:backtest', label: '触发回测', desc: '提交回测 / 策略 / 因子检验任务 (受并发约束)', default: false },
   { key: 'paper:trade', label: '模拟盘交易', desc: '模拟盘读取与下单/撤单 (写操作, 最高敏感)', default: false },
+  { key: 'write:config', label: '用户配置写入', desc: '保存/删除仓位策略 (落盘即执行用户代码) 与导入配置备份 (可覆写偏好与明文密钥); 与「扩展数据写入」分开, 因量级不同', default: false },
 ]
 
 export function SettingsApiTokensPanel() {
@@ -93,7 +94,7 @@ export function SettingsApiTokensPanel() {
                 </label>
               ))}
               <div className="text-[10px] text-muted">
-                扩展表的结构配置/上传/拉取、数据同步、设置等管理接口永不开放给 Token (行数据写入走 write:ext)。调用方式: <span className="font-mono">Authorization: Bearer tsp_...</span>, 默认限流 120 次/分钟, 契约文档 <span className="font-mono text-accent/80">/api/openapi.json?tier=a</span>
+                扩展表的结构配置/上传/拉取、数据同步、设置等管理接口永不开放给 Token (行数据写入走 write:ext; 仓位策略与配置导入走 write:config)。调用方式: <span className="font-mono">Authorization: Bearer tsp_...</span>, 默认限流 120 次/分钟, 契约文档 <span className="font-mono text-accent/80">/api/openapi.json?tier=a</span>
               </div>
             </div>
             <div className="flex gap-2">

@@ -54,6 +54,32 @@ _RULES: list[tuple[str, str, str]] = [
     ("GET", "/api/backtest/factor/columns", "read:analysis"),
     ("GET", "/api/regime", "read:analysis"),
     ("GET", "/api/alerts", "read:analysis"),
+    # 上游扩展面 (app/api/definitions.py + app/api/position_policies.py +
+    # app/api/config_backup.py, v0.3.19 引入)。读面与已开放的
+    # /api/strategies/{id}/source、/bundle 同敏感级 (都回显用户代码), 归 read:analysis。
+    # ⚠️ 全部使用全路径: 前缀写法 ("/api/backtest/position-policies") 会连带放开
+    # 其下的 POST(保存) 与 DELETE, 等于把写权限交给只读 Token。
+    ("GET", "/api/definitions", "read:analysis"),
+    # 导入冒烟: 只做安全校验/结构解析/合成编译, 不落盘 (无写入面)。
+    ("POST", "/api/definitions/smoke", "read:analysis"),
+    ("GET", "/api/backtest/position-policies", "read:analysis"),
+    # 模板是静态常量表, 不读用户数据。
+    ("GET", "/api/backtest/position-policies/templates", "read:analysis"),
+    # 保存前预检: 三关校验 (安全/结构/冒烟), 不落盘。
+    ("POST", "/api/backtest/position-policies/validate", "read:analysis"),
+    # 单条回显: 返回该策略的完整用户代码, 与 /api/strategies/{id}/source 同级。
+    # 必须写全前缀形式才能命中动态段; 只对 GET 生效, POST/DELETE 由下方写规则接管。
+    ("GET", "/api/backtest/position-policies/", "read:analysis"),
+    # 配置备份导出: 内容含策略/监控/偏好, 与 /bundle 同级; 敏感类别 (secrets/auth)
+    # 默认不导出, 必须显式传 categories=secrets 才打包明文密钥。
+    ("GET", "/api/config-backup/export", "read:analysis"),
+    # write:config — 用户配置面写入 (与 write:ext 的「写数据行」刻意分开)
+    # 仓位策略保存: 三关校验全过才落盘, 且落盘即 exec 执行用户代码。
+    ("POST", "/api/backtest/position-policies", "write:config"),
+    ("DELETE", "/api/backtest/position-policies", "write:config"),
+    # 备份导入: inspect 只预览不写; apply 覆写本机配置并热重载引擎, 可含明文密钥。
+    ("POST", "/api/config-backup/inspect", "write:config"),
+    ("POST", "/api/config-backup/apply", "write:config"),
     # run:backtest — 触发计算任务
     ("POST", "/api/screener/run", "run:backtest"),
     ("POST", "/api/screener/run_preset", "run:backtest"),

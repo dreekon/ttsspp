@@ -1584,3 +1584,126 @@ git merge --no-commit --no-ff v0.3.19
   `data/user_data/api_tokens.json` 中（`revoked: true`），可忽略。
 - 创建 token 时若传错 `data_dir` 会套出 `data/user_data/user_data/` 目录 ——
   写库脚本一律用 `from app.config import settings; settings.data_dir`。
+
+---
+
+## §26 开放面扩展：上游 v0.3.19 三个新 API + 新增 `write:config` scope（2026-10-27）
+
+### 26.1 背景
+
+v0.3.19 带来三个新 API 模块，初始**全部未加入** `_RULES`（Tier A 不可见）：
+`definitions`（统一定义目录）、`position-policies`（仓位策略）、`config-backup`（配置备份）。
+用户确认纯内网部署，决定按「读面全开、写面隔离」策略开放。
+
+### 26.2 关键判断修正（记录一次论证失误）
+
+初版论证用「与 `GET /api/strategies/{id}` 标准一致」来论证**不开**
+`GET /api/backtest/position-policies/{id}` —— **这个前提是错的**。
+
+实测纠正：`("GET", "/api/strategies", "read:analysis")` 是**前缀规则**，
+匹配语义 `path == prefix or path.startswith(prefix + "/")` 使其连带命中
+`/api/strategies/{id}`、`/api/strategies/{id}/source`（**完整策略源码**）、
+`/api/strategies/{id}/bundle`（**策略包 ZIP**）。三条早在 2026-09-25
+`7f628816`（0.3.2 开放能力版）就已在开放层，`EXPECTED_OPEN_ENDPOINTS` 里明确标注
+「与 /source 同敏感级，同为开放层」。
+
+用只读 Token 实测确认：`GET /api/strategies/active_limit_gene/source` → **200，
+返回 3187 字节完整 Python 源码**。
+
+因此 `GET /api/backtest/position-policies/{id}`（回显用户代码）**应开**，
+与既有读面标准一致。**教训：论证前先 `required_scope()` 实跑，别靠规则表字面读。**
+
+### 26.3 新增 scope `write:config`
+
+`write:ext` 的语义是「程序化写扩展数据**行**」；本次要开的两类写是
+「写**代码**（保存仓位策略即 `exec` 执行）」与「写**配置与明文密钥**（备份导入）」，
+量级差一到两个数量级，不能共用一个 scope。
+
+```python
+# app/services/api_tokens.py
++    "write:config",
+```
+
+前端 `ApiTokens.tsx` 的 `SCOPES` 同步新增，并补充 `read:analysis` 的说明文案。
+
+### 26.4 规则表变更（11 条，全部全路径）
+
+```python
+# read:analysis — 读面（与 /source、/bundle 同级）
+("GET",  "/api/definitions", "read:analysis"),
+("POST", "/api/definitions/smoke", "read:analysis"),            # 只编译不落盘
+("GET",  "/api/backtest/position-policies", "read:analysis"),
+("GET",  "/api/backtest/position-policies/templates", "read:analysis"),
+("POST", "/api/backtest/position-policies/validate", "read:analysis"),  # 不落盘
+("GET",  "/api/backtest/position-policies/", "read:analysis"),  # 动态段, 仅 GET
+("GET",  "/api/config-backup/export", "read:analysis"),
+
+# write:config — 写面
+("POST",   "/api/backtest/position-policies", "write:config"),
+("DELETE", "/api/backtest/position-policies", "write:config"),
+("POST",   "/api/config-backup/inspect", "write:config"),
+("POST",   "/api/config-backup/apply", "write:config"),
+```
+
+**两条动态段规则的分工要点**：`GET "/api/backtest/position-policies/"`（带尾斜杠）
+只命中子路径；`POST "/api/backtest/position-policies"`（无尾斜杠）同时命中
+列表端点与 `validate` —— 因 `validate` 的**读规则排在写规则之前**，顺序敏感
+使其正确归到 `read:analysis`。删改规则顺序会让 `validate` 误升为 `write:config`。
+
+### 26.5 验证结果
+
+单元层（`tests/test_api_gateway.py` 新增 20 条断言，含正反向）：
+
+| 端点 | 期望 | 实测 |
+| --- | --- | --- |
+| `GET /api/definitions` | `read:analysis` | ✓ |
+| `POST /api/definitions/smoke` | `read:analysis` | ✓ |
+| `POST /api/backtest/position-policies/validate` | `read:analysis` | ✓ |
+| `GET /api/backtest/position-policies/up_abc` | `read:analysis` | ✓ |
+| `POST /api/backtest/position-policies` | `write:config` | ✓ |
+| `DELETE /api/backtest/position-policies/up_abc` | `write:config` | ✓ |
+| `POST /api/config-backup/apply` | `write:config` | ✓ |
+| `PUT /api/backtest/position-policies` | `None` | ✓ |
+| `GET /api/backtest/position-policiesx` | `None`（不误伤） | ✓ |
+| `POST /api/strategies/bundle/apply` | `None`（写源码仍关） | ✓ |
+
+端到端（重启后真 Token 实测）：
+
+| 场景 | 结果 |
+| --- | --- |
+| `read:analysis` Token：GET definitions / policies / templates / export | **200** |
+| `read:analysis` Token：POST policies / apply | **403** |
+| `read:analysis` Token：GET `/{id}` 回显代码 | **200** |
+| `read:analysis` Token：DELETE `/{id}` | **403** |
+| `write:config` Token：GET definitions / export | **403** |
+| `write:config` Token：POST 保存实体策略 | **200** `{"ok":true}` |
+| `write:config` Token：DELETE 删除 | **200** |
+| 无 Token | **401** |
+
+测试：后端 **3579 passed**（无回归）、`test_openapi_contract` 快照同步后通过、
+前端 `tsc --noEmit` 0 错误。重启后 0 ERROR。
+
+### 26.6 遗留与风险
+
+- **`GET /api/strategies` 的前缀规则过宽**（连带放开源码与 bundle）。本次**未改动**——
+  那是上游 0.3.2 定下的开放层，收紧属破坏性契约变更，需单独评审。已知风险：
+  只读 Token 可拉全部策略源码。
+- `position-policies` 的 POST 落盘即 `exec`，唯一防护是 AST 黑名单，上游注释明写
+  「AST 名单不是真正的沙箱」。`write:config` 只能限制「谁」能调，不能提高「调用后」的安全性。
+- 验证用临时 Token（4 个 `tmp-*`）已全部 `revoke_token` 吊销，记录留在
+  `data/user_data/api_tokens.json` 中为 `revoked: true`；探针策略 `up_gwprobe` 已删除。
+
+### 26.7 回滚方式
+
+```bash
+# 1. 还原规则表与 scope（本次改动仅 4 个文件）
+git revert <本次 commit>
+# 2. 重启生效（网关是进程内规则表，不重启不生效）
+launchctl kickstart -k gui/$(id -u)/com.tickflow.tsp
+# 3. 确认回滚后仍 403
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8888/api/definitions   # 期望 401
+```
+
+改动面：`backend/app/services/api_gateway.py`、`backend/app/services/api_tokens.py`、
+`backend/tests/test_openapi_contract.py`、`backend/tests/test_api_gateway.py`、
+`frontend/src/pages/settings/ApiTokens.tsx`、本节文档。
