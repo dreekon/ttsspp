@@ -1707,3 +1707,111 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8888/api/definitions  
 改动面：`backend/app/services/api_gateway.py`、`backend/app/services/api_tokens.py`、
 `backend/tests/test_openapi_contract.py`、`backend/tests/test_api_gateway.py`、
 `frontend/src/pages/settings/ApiTokens.tsx`、本节文档。
+
+---
+
+## §27 新闻入扩展数据表 + lots 前缀修复（2026-10-27）
+
+### 27.1 lots 前缀 bug（上游 v0.3.19 引入的隐含约束）
+
+**症状**：`data/user_data/lots/pos_<symbol>.json` 文件内容完整、已落盘，但
+`lots.load_all()` 与 `GET /api/lots` 均返回空 —— 文件被**静默忽略，零告警**。
+
+**根因**：上游把 lots 收口到 `JsonDefinitionStore`：
+
+```python
+_LOT_STORE = JsonDefinitionStore(
+    "user_data/lots", glob_pattern="lot_*.json", label="lot", normalize=normalize_lot
+)
+```
+
+`load_all` 只认 `lot_*.json`，而 `save_one` 写的是 `{id}.json` ——
+**写用 id、读只认 `lot_` 前缀**。影响面不止脚本：任何非 `lot_` 前缀 id 经
+`POST /api/lots` 写入后同样读不到。
+
+**修法**：`sync_positions_to_lots.py` 的 `LOT_ID_PREFIX` 由 `pos_` 改为 **`lot_pos_`**
+（`lot_pos_603629_sh` = 18 字符，满足 `ID_RE` 与 `_MAX_ID_LEN = 40 - 2`）。
+旧文件备份至 `data/.backup/lots-pos-prefix-20261027/`。
+
+**连带**：改前缀后旧 `pos_*_p` 监控规则成为孤儿（规则数 4→2，新旧各一套重复）。
+已备份至 `data/.backup/monitor-rules-orphan-20261027/` 并删除，重启后仅剩
+`lot_pos_159558_sz_p` / `lot_pos_603629_sh_p` 两条。
+
+**同类脚本缺陷**：`--help` 抛 `ValueError: unsupported format character '?' (0xff08)` ——
+argparse 的 `help=` 走 %-格式化，字面 `%` 必须写 `%%`。已修。
+
+### 27.2 新闻入扩展数据表 `news_feed`
+
+**背景**：Miniflux RSS 抓取自 10-19 起已并入 TSP 调度
+（`tb_news_seg_1400/1830` + `tb_news_input_0830/1840`），运行正常，产物是
+`scripts/trading/news/raw/seg/YYYY-MM-DD_HHMM.json` 裸文件 —— **策略/监控/因子都读不到**。
+
+**新增表**：`news_feed`（`mode=timeseries`，`time_field=published_at`）
+字段 `date/published_at/category/feed_title/title/url/summary/hash`。
+写入 **67,762 行**，48 个日分区，覆盖 2026-09-03 ~ 10-27，hash 全唯一。
+
+**新增脚本**：`scripts/trading/scripts/import_news_to_ext.py`（幂等，`--dry-run` / `--days` / `--batch`）。
+
+**踩坑（关键）**：首次导入 74,113 条只落 1,204 行（每天 1 行）。
+根因是 `write_ext_parquet` 的去重键固定为 `symbol`：
+```python
+key: str | list[str] = "symbol" if "symbol" in df.columns else df.columns[0]
+if tf and tf in df.columns:          # 只有配置了 pull.time_field 才会变成 [symbol, tf]
+    key = [key, tf]
+```
+所有新闻的 `symbol` 都是占位值 `NEWS` → 整日被 `unique(keep="last")` 收敛成 1 行。
+修法：给该表配置 `pull.time_field = published_at`（走
+`PUT /api/ext-data/{id}/pull`，注意 `PUT /api/ext-data/{id}` 的 `UpdateExtReq` **不含 pull 字段**）。
+坏分区已归档 `data/.backup/news_feed-bad-dedup-20261027/`。
+
+### 27.3 能力评估：哪些"新功能改造"实际做不到
+
+诚实记录，避免后续重复评估：
+
+| 设想 | 结论 |
+| --- | --- |
+| ext-data timeseries 落新闻 | ✅ 已实现（本节） |
+| 监控规则按新闻关键词推送 | ❌ **架构不支持**：`MonitorRuleEngine._match_conditions` 只读行情 enriched 帧的列（close/change_pct/signal_*），新闻在 `ext_data` 中不在该帧内。`monitor_ext_fields` 是**给已产出告警附标签**（概念/行业），不参与条件判断 |
+| 新闻情绪 → market_level 表 | ⚠️ 可行但需情绪打分；AI 网关 `stream:false` 不可用，简单词典方案准确率有限 |
+| 新闻因子进 definitions | ⚠️ 新闻行无 symbol（仅 URL/标题/摘要），需先做实体识别，工作量与准确率均不确定 |
+| 新闻源配置进 config_backup | ❌ 18 个备份类别中无 ext_data 的 pull 配置；Miniflux URL/token 硬编码在 `miniflux_search.py` |
+
+### 27.4 实时行情恢复
+
+`realtime_quotes_enabled` 实测为 `False`，导致监控引擎整段不执行
+（`quote_service` 的 `if stock_ready: engine.evaluate(...)` 不进入）。
+
+**排查澄清**：`TickFlow mode=none` 但 `realtime_data_provider=fuyao`，
+`realtime_mode()` 走插件分支返回 `full_market`，`is_realtime_allowed()=True` ——
+**权限一直正常**，只是 preferences 里的开关是 False。
+
+**已开启**（`PUT /api/settings/preferences/realtime-quotes`）：实测 21:49:47 启用，
+轮询 6.0s，21:49:58 拉取 5579 股票 + 2085 ETF + 8 指数（10.4s），
+21:50:19「收盘 最终行情同步完成，进入休盘态」。
+
+**重要的设计澄清（不是 bug）**：监控评估只在连续竞价时段进行——
+```python
+morning   = 9:30 <= t <= 11:30
+afternoon = 13:00 <= t <= 15:00
+```
+`_is_continuous_trading()` 注释明确「排除集合竞价、午间与 15:00 后收盘缓冲，
+不对竞价/收盘后的陈旧价告警」。故 21:50 查 `/api/alerts` 为空**是正确行为**，
+明日 9:30 起才会真正评估。
+
+**规则命中已验证**（离线喂帧）：
+```
+[stock] 命中 lot_pos_603629_sh_p  利通电子  price=73.55
+[etf]   命中 lot_pos_159558_sz_p  半导体设备ETF  price=0.751
+```
+注意两条规则 `asset_type` 不同（stock / etf），需**分别**喂不同资产类型的帧才会命中——
+首次测试用全 stock 帧只命中 1 条，属设计使然。
+
+### 27.5 回滚
+
+```bash
+git revert <本次 commit>
+# lots 回退：恢复 data/.backup/lots-pos-prefix-20261027/ 的 pos_*.json
+#           并把 sync_positions_to_lots.py 的 LOT_ID_PREFIX 改回 "pos_"
+# 实时行情关闭：PUT /api/settings/preferences/realtime-quotes {"realtime_quotes_enabled": false}
+# 删除新闻表：DELETE /api/ext-data/news_feed
+```

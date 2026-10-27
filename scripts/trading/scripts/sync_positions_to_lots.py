@@ -39,7 +39,11 @@ import urllib.request
 from pathlib import Path
 
 TSP_BASE = os.environ.get("TSP_BASE", "http://127.0.0.1:8888")
-LOT_ID_PREFIX = "pos_"
+# 必须与 backend/app/strategy/lots.py 的存储匹配模式 lot_*.json 一致。
+# 上游 v0.3.19 把 lots 收口到 JsonDefinitionStore 并固定 glob="lot_*.json"，
+# 而 save_one 写的是 {id}.json —— 即「写用 id、读只认 lot_ 前缀」。
+# 因此 id 必须以 lot_ 开头，否则文件写进去了但 load_all 永远读不到。
+LOT_ID_PREFIX = "lot_pos_"
 
 
 def _token() -> str | None:
@@ -90,8 +94,9 @@ def fetch_lots() -> list[dict]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="把当前持仓同步为 TSP 批次（止盈止损监控）")
-    ap.add_argument("--target-pct", type=float, default=10.0, help="止盈 %（默认 10）")
-    ap.add_argument("--stop-pct", type=float, default=8.0, help="止损 %（默认 8）")
+    # argparse 的 help 走 %-格式化，字面百分号必须写成 %%
+    ap.add_argument("--target-pct", type=float, default=10.0, help="止盈 %%（默认 10）")
+    ap.add_argument("--stop-pct", type=float, default=8.0, help="止损 %%（默认 8）")
     ap.add_argument("--dry-run", action="store_true", help="只打印不写入")
     ap.add_argument("--remove", action="store_true", help="删除本脚本建的批次")
     ap.add_argument("--leverage-ok", action="store_true",
