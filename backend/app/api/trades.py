@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 import time
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -42,6 +43,12 @@ _TABLE = "资金流水"
 
 # 资金类流水（无证券代码）的占位 code
 CASH_CODE = "CASH"
+
+# 本地 parquet（读侧主源）。LGDB 是备份。
+# 为什么本地优先: LGDB 的 keys/vals 是全库前缀扫描（库内约 2000 万 key），
+# 实测单次查询 45~75 秒；且每日 18:00 同步期间 stockdb 停机 15+ 分钟完全不可用。
+# 与 data/fund_nav/part.parquet 同架构：本地主 + 远端备。
+_LOCAL_PARQUET = Path(__file__).resolve().parents[3] / "data" / "user_trades" / "part.parquet"
 
 # 操作名。历史成交导出用「买入/卖出」，交割单用「证券买入/证券卖出」，
 # 两版共存过一段时间，故两种写法都要认。
@@ -105,8 +112,43 @@ def _parse_key(key: str) -> tuple[str, str] | None:
     return parts[1], ":".join(parts[2:])
 
 
+def _load_local() -> list[dict]:
+    """读本地 parquet（主源）。文件不存在/损坏返回 []。"""
+    import polars as pl
+
+    if not _LOCAL_PARQUET.exists():
+        return []
+    try:
+        df = pl.read_parquet(_LOCAL_PARQUET)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("本地 user_trades parquet 读取失败: %s", e)
+        return []
+    if df.is_empty():
+        return []
+    out = df.to_dicts()
+    for r in out:
+        for k in ("date", "trade_date"):
+            v = r.get(k)
+            if hasattr(v, "isoformat"):
+                r[k] = v.isoformat()
+    out.sort(key=lambda r: (str(r.get("date")), str(r.get("seq"))))
+    return out
+
+
 def _load_all() -> list[dict]:
-    """读全表 → record 列表（按 date 升序、seq 升序）。失败返回 []。"""
+    """读全表 → record 列表（按 date 升序、seq 升序）。
+
+    本地 parquet 优先（毫秒级）；本地缺失才回退 LGDB 逐条 get（慢，45~75s）。
+    """
+    local = _load_local()
+    if local:
+        return local
+    logger.warning("本地 user_trades 为空，回退 LGDB（慢，约 45-75s）")
+    return _load_all_lgdb()
+
+
+def _load_all_lgdb() -> list[dict]:
+    """LGDB 全表读取（回退路径）。"""
     with httpx.Client() as c:
         keys = _lgdb_keys(c, _TABLE)
         if not keys:
@@ -128,18 +170,20 @@ def _load_all() -> list[dict]:
 
 @router.get("/health")
 def trades_health() -> dict:
-    """LGDB 资金流水表连通性 + 规模。"""
-    with httpx.Client() as c:
-        keys = _lgdb_keys(c, _TABLE)
-    if keys is None:
-        return {"ok": False, "error": "LGDB 无响应"}
-    days = sorted({p[0] for p in (_parse_key(k) for k in keys) if p})
+    """本地 parquet 规模 + 数据来源。不再查 LGDB（keys 要 45-75s）。"""
+    recs = _load_local()
+    if not recs:
+        return {"ok": False, "rows": 0, "days": 0, "first": None, "last": None,
+                "source": "none",
+                "error": f"本地 {_LOCAL_PARQUET} 不存在或为空，请先跑 import_trades.py"}
+    days = sorted({str(r.get("date")) for r in recs if r.get("date")})
     return {
-        "ok": bool(keys),
-        "rows": len(keys),
+        "ok": True,
+        "rows": len(recs),
         "days": len(days),
         "first": days[0] if days else None,
         "last": days[-1] if days else None,
+        "source": "local_parquet",
     }
 
 

@@ -55,6 +55,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 JZZ_CODE = "132001"
 SOURCE = "ths_trades"
 
+# 本地 parquet（读侧主源）。LGDB 是备份 + 原始归档。
+# 为什么本地优先: LGDB 的 keys/vals 是全库扫描（约 2000 万 key），单次查询
+# 实测 45~75 秒；且每日 18:00 同步期间 stockdb 会停机 15+ 分钟，完全不可用。
+# 落本地后读侧毫秒级，与 data/fund_nav/part.parquet 同架构。
+LOCAL_PARQUET = Path(__file__).resolve().parents[3] / "data" / "user_trades" / "part.parquet"
+
 # 列索引（对照表头）
 C_DATE, C_TIME, C_CODE, C_NAME, C_ACTION = 0, 1, 2, 3, 4
 C_QTY, C_PRICE, C_AMOUNT = 5, 6, 7
@@ -166,6 +172,29 @@ def to_records(
     return list(dedup.values()), stats
 
 
+def write_local(records: list[dict]) -> int:
+    """把记录并入本地 parquet（按 date+seq 去重保最新）。返回总行数。"""
+    import polars as pl
+
+    LOCAL_PARQUET.parent.mkdir(parents=True, exist_ok=True)
+    new = pl.DataFrame(records, schema_overrides={
+        "date": pl.Utf8, "trade_date": pl.Utf8, "code": pl.Utf8, "name": pl.Utf8,
+        "action": pl.Utf8, "qty": pl.Float64, "price": pl.Float64, "amount": pl.Float64,
+        "fee": pl.Float64, "cash_balance": pl.Float64, "position_balance": pl.Float64,
+        "market": pl.Utf8, "source": pl.Utf8, "updated_at": pl.Utf8, "seq": pl.Utf8,
+    })
+    if LOCAL_PARQUET.exists():
+        old = pl.read_parquet(LOCAL_PARQUET)
+        merged = pl.concat([old, new], how="diagonal_relaxed")
+    else:
+        merged = new
+    merged = merged.unique(subset=["date", "seq"], keep="last").sort(["date", "seq"])
+    tmp = LOCAL_PARQUET.with_suffix(".parquet.tmp")
+    merged.write_parquet(tmp)
+    tmp.replace(LOCAL_PARQUET)      # 原子替换，避免读侧读到半个文件
+    return merged.height
+
+
 def write_lgdb(records: list[dict]) -> int:
     from lgdb_client import make_client
 
@@ -207,8 +236,16 @@ def main() -> int:
         print("\n[dry-run] 未写库")
         return 0
 
-    n = write_lgdb(records)
-    print(f"\n✅ 已写入 LGDB `资金流水`: {n} 条")
+    # 本地优先：读侧（/api/trades）用本地，LGDB 写失败不影响主链路
+    total = write_local(records)
+    print(f"\n✅ 本地 {LOCAL_PARQUET.relative_to(Path(__file__).resolve().parents[3])}: "
+          f"共 {total} 条（本次并入 {len(records)}）")
+
+    try:
+        n = write_lgdb(records)
+        print(f"✅ 已写入 LGDB `资金流水`: {n} 条")
+    except Exception as e:  # noqa: BLE001 — LGDB 是备份，失败不回滚本地
+        print(f"⚠️ LGDB 写入失败（本地已落盘，不影响读侧）: {e}")
     return 0
 
 
