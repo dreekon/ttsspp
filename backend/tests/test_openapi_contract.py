@@ -97,6 +97,10 @@ EXPECTED_OPEN_ENDPOINTS: set[str] = {
     # config_backup.py)。读面与上式 /source、/bundle 同敏感级 (均回显用户代码),
     # 写面走新增的 write:config (写盘即 exec / 可覆写密钥), 刻意不与 write:ext 共用。
     "GET /api/definitions",
+    # v0.3.24 新增: 资源目录 (strategy/signal/factor 清单)。由既有
+    # ("GET", "/api/definitions", ...) 前缀规则连带命中, 与目录读面同级。
+    # 写端点 (resources/export|inspect) 均为 POST, 不在规则表内, 仍 403。
+    "GET /api/definitions/resources",
     "POST /api/definitions/smoke",
     "GET /api/backtest/position-policies",
     "GET /api/backtest/position-policies/templates",

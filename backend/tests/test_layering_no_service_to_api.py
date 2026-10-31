@@ -37,6 +37,9 @@ ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         ("app/services/extend_history.py", "app.api.data"),
         ("app/services/quote_service.py", "app.api.overview"),
         ("app/services/quote_service.py", "app.api.screener"),
+        # 上游 v0.3.24 新增: 数据完整性修正后同时失效 regime 缓存, 与既有
+        # quote_service → api.overview 同一模式 (官方架构, 非我们引入)
+        ("app/services/quote_service.py", "app.api.regime"),
     }
 )
 

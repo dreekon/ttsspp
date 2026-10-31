@@ -222,6 +222,10 @@ def run_now(
     universe = _resolve_universe(capset, repo)
     emit("resolve_universe", 10, f"标的池规模:{len(universe)} 只")
 
+    # 已知异常不能先进入指标计算, 再在末尾才报失败。修补与自检页面共用链路。
+    from app.services.integrity_check import repair_known_data
+    repair_known_data(repo, capset, on_progress=emit)
+
     # Step 1: 日 K 同步
     #   override_start_date 传入 → 强制 batch 拉取 [override_start_date ~ today] (数据修正)
     #   付费档 + 今天有数据 → 实时行情接口拉一次覆写（1请求全市场）
@@ -250,6 +254,7 @@ def run_now(
             integrity_issues = data_integrity.scan_recent_integrity(
                 repo.store.data_dir, today=today,
             )
+            integrity_issues = [i for i in integrity_issues if i.table in data_integrity.active_daily_tables()]
             if integrity_issues:
                 stale_day = data_integrity.earliest_issue_day(integrity_issues, ("kline_daily",))
                 etf_stale_day = data_integrity.earliest_issue_day(integrity_issues, ("kline_etf_daily",))
@@ -548,7 +553,12 @@ def run_now(
     pull_index = _prefs.get_pipeline_pull_index()
     pull_etf = _prefs.get_pipeline_pull_etf()
 
-    if capset.has(Cap.KLINE_DAILY_BATCH) and (pull_index or pull_etf):
+    from app.data_providers import custom as custom_sources
+    daily_provider = _prefs.get_daily_data_provider()
+    daily_allowed = capset.has(Cap.KLINE_DAILY_BATCH) or (
+        daily_provider != "tickflow" and custom_sources.provider_has_dataset(daily_provider, "daily")
+    )
+    if daily_allowed and (pull_index or pull_etf):
         _types = []
         if pull_index:
             _types.append("指数")
@@ -628,9 +638,19 @@ def run_now(
                     d.name[5:] for d in etf_dir.glob("date=*")
                     if d.is_dir() and d.name.startswith("date=") and len(d.name) == 15
                 ) if etf_dir.exists() else []
-                if etf_dates:
+                # 数据修正 (override_start_date) 时强制用传入起点 —— 上游 v0.3.24 语义,
+                # 修正就是来补数据的, 不得被下面的"覆盖不足则回补"逻辑改写。
+                if override_start_date is not None:
+                    etf_start = override_start_date
+                elif etf_stale_day is not None:
+                    # 已知坏分区: 精准从最早坏日开始。
+                    # 必须先于下面的「覆盖不足 1 年则回补」判定 —— 否则回补会把起点
+                    # 拉到一年前 (更早), 后续 `etf_start > etf_stale_day` 的前移条件
+                    # 永不成立, 修复场景退化成盲扫一年 (2253 只 ETF 全量重拉)。
+                    etf_start = etf_stale_day
+                elif etf_dates:
                     latest_enriched = _date.fromisoformat(etf_dates[-1])
-                    # 同时检查 raw daily 最早交易日, 取较早者作为起点
+                    # 二开保留: 同时检查 raw daily 最早交易日, 取较早者作为起点
                     etf_daily_dir = repo.store.data_dir / "kline_etf_daily"
                     etf_daily_dates = sorted(
                         d.name[5:] for d in etf_daily_dir.glob("date=*")
@@ -644,7 +664,7 @@ def run_now(
                     min_start = today - _td(days=365)
                     etf_start = min(earliest_point, min_start)
                 else:
-                    # 首次空: 回补至少 3 年
+                    # 首次空: 回补至少 3 年 (二开保留, 上游为 1 年)
                     etf_start = today - _td(days=365 * 3)
                 # 同指数: 完整性修复时把 ETF 起点提前到最早坏日
                 if etf_stale_day is not None and etf_start > etf_stale_day:
@@ -896,14 +916,17 @@ def run_now(
             from app.services import data_integrity as _di
 
             remaining_issues = _di.scan_recent_integrity(repo.store.data_dir, today=today)
+            checked_tables = set(_di.active_daily_tables())
+            remaining_issues = [i for i in remaining_issues if i.table in checked_tables]
             if remaining_issues:
                 stage_errors.append(
                     f"数据修复后完整性仍不通过: {_di.describe_issues(remaining_issues)}"
-                    f" (剩余 {len(remaining_issues)} 个坏分区, 多为数据源拉取失败;"
-                    " 可稍后重试或到 数据→修正数据 手动执行)"
+                    f" (剩余 {len(remaining_issues)} 个不完整分区;"
+                    " 请查看同步日志, 或到 数据→修正数据 手动执行)"
                 )
                 logger.warning(
-                    "integrity: post-repair scan found %d remaining issues", len(remaining_issues),
+                    "integrity: post-repair scan found %d remaining issues: %s",
+                    len(remaining_issues), _di.describe_issues(remaining_issues),
                 )
         except Exception as e:  # noqa: BLE001
             logger.warning("integrity: post-repair scan failed (soft): %s", e)

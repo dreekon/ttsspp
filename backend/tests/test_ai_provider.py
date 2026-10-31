@@ -770,6 +770,9 @@ def test_resolve_macos_codex_command_finds_bundled_cli(tmp_path, monkeypatch):
     cli.chmod(0o755)
 
     monkeypatch.setattr(ai_provider, "_MACOS_SYSTEM_APPLICATIONS", tmp_path)
+    # 宿主机若在 /opt/homebrew/bin 或 /usr/local/bin 装了真实 codex, 会先于
+    # tmp 目录命中, 使断言失真 (本机 /usr/local/bin/codex 真实存在)。
+    monkeypatch.setattr(ai_provider, "_MACOS_CODEX_BIN_DIRS", ())
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
 
     assert ai_provider._resolve_macos_codex_command() == str(cli)
