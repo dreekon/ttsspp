@@ -1894,3 +1894,209 @@ git revert <本次 commit>
 DELETE /api/ext-data/news_count     # 删表（数据在 data/ext_data/news_count/）
 # 从 job 列表移除 ("tb_news_count", ...) 一行
 ```
+
+## §29 升级上游 v0.3.19 → v0.3.24（2026-10-30 ~ 10-31，两轮合并）
+
+### 29.1 背景
+
+上游在 10-30 连发 v0.3.23、v0.3.24 两版。用户按既有流程要求「根据我们之前的
+原则来升级和解决冲突」。两轮分别合到 tag，不追未发版 commit。
+
+| 轮次 | tag | commit | 跨度 |
+| --- | --- | --- | --- |
+| 第一轮 | v0.3.23 | `02712af0` | 79 文件 / +3258−416 |
+| 第二轮 | v0.3.24 | `c54efda2` | 128 文件 / +7809−1012 |
+
+v0.3.23 时 `upstream/main` 还有 3 个未发版 commit（`b8f1ebaa` 挖掘锁 /
+`e2c84dbe` 龙虎榜 null / `2d629197` 回测口径 + X_OK），当时一度面临
+「只合 tag 还是 cherry-pick X_OK」的选择；v0.3.24 一次性把这 3 个都发了，
+该选择题自动消失。
+
+合并提交：`9cf0193d`（v0.3.23）、`6bc28008`（v0.3.24）。
+
+### 29.2 v0.3.19 → v0.3.24 上游主要变化
+
+| 簇 | 内容 |
+| --- | --- |
+| 数据完整性 | 日K自检、精准修补、数据版本管理、`/api/data/status` 忙时读旧缓存 |
+| 性能 | DuckDB 读并发（cursor 独立连接 + 信号量）；DDL 收口 `repo.refresh_view`（持 `_ddl_lock`） |
+| 扩展数据 | 序列粒度 `granularity`（auto/intraday/daily），`series` 端点支持 `days` |
+| 回测 | 成交口径大修（移动止损峰值、跌停封板拦截、除权日涨停参考价、夏普 ddof=1）；`force` 强制重跑 |
+| 资源 | 策略/信号/因子资源包导入导出（`/api/definitions/resources*`） |
+| AI | Codex CLI 工具调用、401 识别加词边界、自定义可执行路径校验可执行位 |
+| 桌面 | 单实例锁、跳过迁移时补捞 preferences/secrets |
+| 修复 | 龙虎榜 thscode 为 null 崩溃、挖掘旧格式锁、Data 页 busy 降级不再整页崩 |
+
+### 29.3 冲突处理（实测 3 个，非预估）
+
+预估「两边都改过」的文件有 4 个（`Layout.tsx`/`api.ts`/`kline_sync.py`/
+`daily_pipeline.py`），但 `Layout.tsx` 与 `api.ts` 上游均为**追加式**改动，
+git 自动合并成功。真正冲突 3 个：
+
+| 文件 | 冲突性质 | 解法 |
+| --- | --- | --- |
+| `.gitignore` | 两边各自追加忽略规则 | 两边都保留（LoopX/记忆/交易脚本 + 上游 `relicensing/`） |
+| `backend/app/services/kline_sync.py` | 上游重构了我们的实现 | 见 29.4 |
+| `backend/app/jobs/daily_pipeline.py` | ETF 起点计算两套语义 | 见 29.5 |
+
+### 29.4 `kline_sync.py`：视图刷新收口与 ETF 分表
+
+上游把运行期视图重建统一收口到 `repo.refresh_view(name, glob)`
+（`backend/app/tickflow/repository.py`），持 `_ddl_lock` 修复并发
+Catalog write-write conflict，且允许在 `finally` 中 `cursor.close()`。
+但其调用点写法**写死** `"kline_minute"`。
+
+二开必须按 `asset_type` 取表名（`_minute_table()`：股票 `kline_minute` /
+ETF `kline_etf_minute`）。若照抄上游，ETF 分钟K会被刷进股票视图，读侧按
+`asset_type="etf"` 查不到数据。
+
+**解法：保留我们的表名选择，改用上游的 refresh_view。**
+
+```python
+d = repo.store.data_dir.as_posix()
+view_name = _minute_table(asset_type)
+repo.refresh_view(view_name, f"{d}/{view_name}/**/*.parquet")
+```
+
+连带影响：`backend/tests/test_minute_etf_routing.py`（二开自建测试，上游无此
+文件）原本 mock `repo.db.execute` 捕获 SQL 字符串，改造后需捕获
+`repo.refresh_view` 的 `(name, glob)` 实参。断言语义不变（表名按 asset_type、
+glob 指向对应目录），另加一条「glob 必须含 `/kline_etf_minute/`」防止只对表名。
+
+**排查提示**：全仓 `refresh_view(` 调用点有 9 处，其余 8 处（`kline_daily`、
+`instruments`、`kline_enriched` 等）与 asset_type 无关，无需改造。
+
+### 29.5 `daily_pipeline.py`：ETF 回补起点（C 方案）
+
+ETF 日K 起点有三套语义：
+
+| 场景 | 上游 v0.3.24 | 二开（源自 `5bca7768`，基线 v0.3.8） |
+| --- | --- | --- |
+| 有 `override_start_date` | 用 override | 用 override |
+| 无 override，enriched 有日期 | `etf_dates[-1]`（最新） | `min(最早 daily, 最新 enriched, today−365)` |
+| 无 override，enriched 空 | `today − 365` | `today − 365*3` |
+
+上游新测试 `test_etf_repair_fills_missing_days_before_latest_enriched[False-False]`
+断言「修复场景下从最早坏日（`etf_stale_day`）开始」，实测二开逻辑下拿到
+2025-10-30 而非 2026-10-28 —— 因为二开把起点拉到一年前（更早），
+后续 `if etf_start > etf_stale_day: etf_start = etf_stale_day` 的前移条件
+永不成立。
+
+**后果**：每次 ETF 数据修正都从一年前盲扫 2253 只 ETF，而实际只坏了 1~2 天。
+
+**C 方案（用户明确选择）**：`etf_stale_day` 优先于二开回补分支。
+
+```python
+if override_start_date is not None:
+    etf_start = override_start_date
+elif etf_stale_day is not None:      # 新增：已知坏分区，精准修
+    etf_start = etf_stale_day
+elif etf_dates:
+    ...二开原有回补逻辑...
+else:
+    etf_start = today - _td(days=365 * 3)
+```
+
+选择理由：上游测试的诉求是「修复场景要从最早坏日开始」，二开逻辑的价值在
+「日常场景防止数据覆盖不足」。C 兼顾两者，改动 3 行，且避免每次升级都撞同一
+个冲突（B 方案改测试会留下永久技术债；A 方案删回补会丢掉「LOF/ETF 日K 漏补」
+的既有保护）。
+
+### 29.6 守卫与契约同步
+
+| 守卫 | 变更 | 理由 |
+| --- | --- | --- |
+| `backend/tests/test_layering_no_service_to_api.py` | `ALLOWLIST` 增 `("app/services/quote_service.py", "app.api.regime")` | 上游 v0.3.24 数据完整性修正后同时失效 regime 缓存，与既有 `api.overview` 同模式，属官方架构非我们引入。棘轮语义是「只禁新增」，故需登记 |
+| `backend/tests/test_openapi_contract.py` | 增 `GET /api/definitions/resources` | 被既有 `("GET", "/api/definitions", "read:analysis")` 前缀规则连带放开，属只读资源目录，与目录读面同级 |
+
+**开放面安全性实测**（`required_scope()` 实跑，不只看规则表）：
+
+| 端点 | scope |
+| --- | --- |
+| `GET /api/definitions/resources` | `read:analysis`（连带放开） |
+| `POST /api/definitions/resources` | `None` → 403 |
+| `POST /api/definitions/resources/export` | `None` → 403 |
+| `POST /api/definitions/resources/export/preview` | `None` → 403 |
+| `POST /api/definitions/resources/inspect` | `None` → 403 |
+
+**写面未扩大**：resources 的写端点全是 POST，不在规则表内。
+
+### 29.7 测试修复（均先验证在纯上游 tag 复现，非本合并引入）
+
+| 文件 | 问题 | 处理 |
+| --- | --- | --- |
+| `test_minute_etf_routing.py` | **二开自建测试**，mock 旧实现 `db.execute` | 改捕 `refresh_view` 实参 → 7 passed |
+| `test_kline_sync_failed_out.py` | 上游新增测试未隔离宿主 `daily_data_provider=fuyao`，走自定义源分支绕开 mock | 加 `monkeypatch.setattr(kline_sync.preferences, "get_daily_data_provider", lambda: "tickflow")` → 2 passed |
+| `test_ai_provider.py` | 宿主 `/usr/local/bin/codex` 真实存在抢先命中；v0.3.23 实现只查 `is_file()` 未校验 `X_OK` | 加 `_MACOS_CODEX_BIN_DIRS` mock（v0.3.24 已含 X_OK 修复）→ 58 passed |
+
+**已知偶发（非本次引入）**：`test_screener_run_all_progressive.py::test_run_all_second_run_orders_by_recorded_timings`
+连跑 3 次 2 红 1 绿，纯上游 v0.3.24 同文件 8 passed。依赖执行时序，属既有 flaky。
+
+### 29.8 从 NAS 迁移来的无记录逻辑
+
+`daily_pipeline.py` 的 ETF 回补逻辑（覆盖不足 1 年回补、首次空回补 3 年）
+来自 `5bca7768`（2026-10 迁移，基线 v0.3.8），**changelog 此前无任何记录**，
+意图靠代码注释推断。本次通过 C 方案明确了它与上游 `etf_stale_day` 的优先级，
+后续若再遇冲突可参照 29.5。
+
+### 29.9 验证结果
+
+| 项 | 结果 |
+| --- | --- |
+| 后端全量测试 | **3831 passed / 8 skipped / 1 xfailed**（185s） |
+| 前端 `tsc --noEmit` | 0 错 |
+| 前端 `pnpm build` | ✓ 14.12s |
+| 版本三处一致 | `VERSION` / `backend/pyproject.toml` / `backend/app/__init__.py` = 0.3.24 |
+| 服务重启 | 20s 起，`/health` version 0.3.24，**0 ERROR** |
+| 启动日志 | `trading scripts jobs registered: 27`、`monitor engine loaded: 2 rules`、`paper watch synced at startup: 0 strategies` |
+| 页面 | `/` `/trades` `/settings` `/backtest` `/s10` 全 200 |
+| 二开端点 | `/api/lots`、`/api/definitions`、`/api/trades/health` 均 200 |
+
+### 29.10 操作踩坑
+
+1. **`git merge --abort` 会失败**：若 merge 期间手改过测试文件，abort 报
+   `Entry '<file>' not uptodate. Cannot merge.` +
+   `fatal: Could not reset index file to revision 'HEAD'.`，merge 状态卡住。
+   **绕行：`git add -A` 后直接 `git commit` 完成该次 merge，不要再试 abort。**
+   动手前先把待保文件 `cp` 到 `/tmp/keep_*`。
+2. **探活必须用 `/health` 不是 `/api/health`**：后者被 SPA 兜底返回 HTML。
+3. **每次 `uv run`（含跑 pytest）都会重写 `backend/uv.lock`**，把 `revision`
+   5→3 并把 version 拉到当前版本，提交前须 `git checkout -- backend/uv.lock`。
+4. **判断「是不是我们引入的失败」必须先导出纯上游跑一遍**：
+   `git archive <tag> | tar x -C /tmp/wt && cd /tmp/wt/backend && uv run pytest ...`
+   本次 3 个测试修复全靠这一步定性。
+
+### 29.11 独立故障：LGDB 直连挂掉（非升级引起）
+
+升级完成后 `/api/s10/premium` 卡死 60s+，日志连续
+`S10 动量: LGDB 日k <code> 读取失败 (3 次): timed out`。
+
+**诊断**：LGDB 直连 `10.10.10.15:7899` 超时（`HTTP 000`），桥
+`10.10.10.10:3021/health` 正常 200。进一步：
+`ping 10.10.10.15` 100% 丢包，但 **SSH（`ssh win10ltsc`）与 RDP 3389 可用**，
+445/7899/17709 超时 —— 主机活着，是服务进程不在。
+
+**根因**：Windows 侧 `tasklist | findstr stockdb` 无输出，`schtasks /query
+/tn stockdb-service` 任务存在但未运行。
+
+**恢复**：
+
+```bash
+ssh win10ltsc "schtasks /run /tn stockdb-service"
+# 约 30s 后 curl http://10.10.10.15:7899/?cmd=len&t=日k&json=1 → 200
+```
+
+恢复后 `tasklist` 见 `stockdb.exe`，`len = 19,981,771`，
+`/api/s10/premium` 从 60s 超时变为 **0.78s 返回 200**。
+
+**排查要点**：ping 不通不代表主机挂了（Windows 默认禁 ICMP），
+先试 3389/22 判断主机存活，再查服务进程。
+
+### 29.12 回滚
+
+```bash
+git revert -m 1 6bc28008   # 撤销 v0.3.24
+git revert -m 1 9cf0193d   # 撤销 v0.3.23
+```
+
+备份：`/tmp/tsp-pre-upgrade-v0.3.23-20261030-183348.tar.gz`（300M）。
