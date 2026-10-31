@@ -70,13 +70,18 @@ def _run_sync(monkeypatch, data_dir: Path, asset_type: str, df: pl.DataFrame):
     repo = MagicMock()
     repo.store.data_dir = data_dir
     repo._write_lock = Lock()
+    # v0.3.23 起运行期视图刷新统一走 repo.refresh_view (持 _ddl_lock, 修并发
+    # Catalog write-write conflict), 不再直连 db.execute。测试改为捕获 refresh_view
+    # 的 (name, glob) 实参 —— 断言语义不变: 表名必须按 asset_type 选。
+    refreshed: list[tuple[str, str]] = []
+    repo.refresh_view = lambda name, glob: refreshed.append((name, glob)) or True
     db_execute = MagicMock()
     repo.db.execute = db_execute
 
     written = kline_sync.sync_and_persist_minute(
         [df["symbol"][0]], repo, MagicMock(), asset_type=asset_type,
     )
-    return written, db_execute
+    return written, refreshed
 
 
 # ----------------------------------------------------------------------------
@@ -114,20 +119,23 @@ def test_sync_and_persist_minute_stock_writes_kline_minute(monkeypatch, tmp_path
 
 
 def test_etf_refreshes_etf_view(monkeypatch, tmp_path: Path) -> None:
-    _, db_execute = _run_sync(monkeypatch, tmp_path, "etf", _minute_df("510300.SH"))
+    _, refreshed = _run_sync(monkeypatch, tmp_path, "etf", _minute_df("510300.SH"))
 
-    sqls = [str(call.args[0]) for call in db_execute.call_args_list if call.args]
-    assert any("CREATE OR REPLACE VIEW kline_etf_minute" in s for s in sqls), (
-        f"未刷新 kline_etf_minute 视图; 实际 SQL: {sqls}"
+    names = [n for n, _g in refreshed]
+    assert "kline_etf_minute" in names, (
+        f"未刷新 kline_etf_minute 视图; 实际刷新: {refreshed}"
     )
+    # glob 必须指向 ETF 目录, 不能是股票目录
+    etf_glob = dict(refreshed).get("kline_etf_minute", "")
+    assert "/kline_etf_minute/" in etf_glob, f"ETF 视图 glob 指向错误: {etf_glob}"
 
 
 def test_stock_refreshes_kline_minute_view(monkeypatch, tmp_path: Path) -> None:
-    _, db_execute = _run_sync(monkeypatch, tmp_path, "stock", _minute_df("600519.SH"))
+    _, refreshed = _run_sync(monkeypatch, tmp_path, "stock", _minute_df("600519.SH"))
 
-    sqls = [str(call.args[0]) for call in db_execute.call_args_list if call.args]
-    assert any("CREATE OR REPLACE VIEW kline_minute" in s for s in sqls)
-    assert not any("CREATE OR REPLACE VIEW kline_etf_minute" in s for s in sqls)
+    names = [n for n, _g in refreshed]
+    assert "kline_minute" in names, f"未刷新 kline_minute 视图; 实际刷新: {refreshed}"
+    assert "kline_etf_minute" not in names, "股票轮误刷 ETF 视图"
 
 
 # ----------------------------------------------------------------------------
