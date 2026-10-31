@@ -109,6 +109,7 @@ def test_etf_adj_window_without_file_uses_history_start(tmp_path):
 
 
 def test_etf_adj_window_with_file_continues_from_last_event(tmp_path):
+    """最新事件日早于回看窗口时, 从它续拉 (不能跳过中间可能的缺口)。"""
     path = tmp_path / "all.parquet"
     pl.DataFrame(
         {
@@ -117,7 +118,9 @@ def test_etf_adj_window_with_file_continues_from_last_event(tmp_path):
             "ex_factor": [1.05, 1.10],
         }
     ).write_parquet(path)
-    got = index_sync.etf_adj_factor_window_start(path, datetime(2025, 3, 4))
+    got = index_sync.etf_adj_factor_window_start(
+        path, datetime(2025, 3, 4), now=datetime(2026, 10, 31)
+    )
     assert got == datetime(2026, 1, 15, 0, 0)
 
 
@@ -169,3 +172,58 @@ def test_sync_adj_factor_etf_custom_empty_falls_back_to_tickflow(tmp_path, monke
     assert affected == [ETF]
     stored = pl.read_parquet(tmp_path / "adj_factor_etf" / "all.parquet")
     assert stored["ex_factor"][0] == pytest.approx(EX_FACTOR)
+
+
+def test_etf_adj_window_has_lookback_protection(tmp_path):
+    """窗口起点必须保留回看窗口, 不能只信 "最新事件日"。
+
+    回归: LGDB 回补把本地因子表的最新事件日推到 2026-10-27 后,
+    旧的 window_start 返回 10-27, TickFlow 下次只拉 10-27 之后;
+    10-28~10-31 真实发生但本地未记录的拆分就此永久漏掉。
+    """
+    from datetime import timedelta
+
+    adj = tmp_path / "all.parquet"
+    pl.DataFrame(
+        {
+            "symbol": [ETF],
+            "trade_date": [date(2026, 10, 27)],
+            "ex_factor": [3.0],
+        },
+        schema={"symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64},
+    ).write_parquet(adj)
+
+    now = datetime(2026, 10, 31, 14, 30)
+    history_start = datetime(2004, 1, 1)
+    start = index_sync.etf_adj_factor_window_start(adj, history_start, now=now)
+
+    # 必须回看到 30 天前, 而不是停在最新事件日 10-27
+    assert start < datetime(2026, 10, 27)
+    assert start == now - timedelta(days=index_sync.ETF_ADJ_LOOKBACK_DAYS)
+
+
+def test_etf_adj_window_uses_latest_event_when_older_than_lookback(tmp_path):
+    """最新事件日早于回看窗口时, 仍从它续拉 (不能丢掉长期无事件后的早期缺口)。"""
+    adj = tmp_path / "all.parquet"
+    pl.DataFrame(
+        {
+            "symbol": [ETF],
+            "trade_date": [date(2026, 1, 5)],
+            "ex_factor": [1.25],
+        },
+        schema={"symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64},
+    ).write_parquet(adj)
+
+    start = index_sync.etf_adj_factor_window_start(
+        adj, datetime(2004, 1, 1), now=datetime(2026, 10, 31, 14, 30)
+    )
+    assert start == datetime(2026, 1, 5)
+
+
+def test_etf_adj_window_falls_back_without_file(tmp_path):
+    """没有因子文件时与日K历史对齐。"""
+    history_start = datetime(2004, 1, 1)
+    start = index_sync.etf_adj_factor_window_start(
+        tmp_path / "missing.parquet", history_start, now=datetime(2026, 10, 31)
+    )
+    assert start == history_start

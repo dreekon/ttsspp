@@ -520,12 +520,26 @@ def _load_etf_factors(repo: KlineRepository) -> pl.DataFrame:
         return pl.DataFrame()
 
 
-def etf_adj_factor_window_start(adj_path, history_start: datetime) -> datetime:
+#: 除权拉取的强制回看天数。见 etf_adj_factor_window_start 的 "漏窗" 说明。
+ETF_ADJ_LOOKBACK_DAYS = 30
+
+
+def etf_adj_factor_window_start(
+    adj_path, history_start: datetime, now: datetime | None = None
+) -> datetime:
     """ETF 除权拉取窗口起点。
 
     本地还没有因子文件时与日K历史对齐 (调用方传入 today-365 或最早分区日),
-    不要只拉最近 30 天: 拆分落在窗口外则全年日K都不复权。已有文件则从最新
-    事件日续拉。
+    不要只拉最近 30 天: 拆分落在窗口外则全年日K都不复权。
+
+    已有文件时从 max(最新事件日, now - ETF_ADJ_LOOKBACK_DAYS) 续拉。
+
+    "从最新事件日续拉" 单独使用会**永久漏窗**: 若外部渠道 (LGDB 回补、
+    数据修复工具、手工导入) 往本地因子表写入了比 TickFlow 更靠近今天的事件,
+    最新事件日就被推到那天, 下一次 TickFlow 同步只拉那之后 —— 而它们之间
+    真实发生、但本地还没记录的拆分, 从此再也不会被拉到 (除非手动跑全量)。
+    强制回看 N 天让窗口始终覆盖最近一段时间, 代价只是重复拉取已被
+    _merge_adj_factor_store 幂等去重的少量数据。
     """
     if not adj_path.exists():
         return history_start
@@ -542,6 +556,11 @@ def etf_adj_factor_window_start(adj_path, history_start: datetime) -> datetime:
         stored = datetime.combine(max_date.date(), datetime.min.time())
     else:
         stored = datetime.combine(max_date, datetime.min.time())
+    now = now or datetime.now()
+    lookback_start = now - timedelta(days=ETF_ADJ_LOOKBACK_DAYS)
+    if stored > lookback_start:
+        # 最新事件日比回看起点还新, 直接用它没有回看保护, 取更早的回看起点
+        return lookback_start
     return stored
 
 
