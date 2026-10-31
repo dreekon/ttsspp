@@ -475,8 +475,10 @@ def s10_premium(request: Request):
     items = []
     # ── 动量口径 (15 日加权斜率 / ATR14 / 候选池排名) ──────────────
     # 与 14:50 实盘信号脚本 s10_live_signal.py 同一套公式 (原语在 services.s10_momentum)。
-    # 数据源是 LGDB 日k 而非本地 kline_etf_daily: 后者对 LOF(501225/160723) 近日常缺分区。
+    # 数据源优先本地 kline_etf_daily (已完整覆盖 LOF 501225/160723), LGDB 日k 仅作兜底,
+    # 避免 LGDB 数十秒级断连时整块动量面板不可用。
     # 只做只读展示, 不参与溢价告警判定; 取不到日k的标的 slope/rank 为 null (fail-closed)。
+    repo = getattr(request.app.state, "repo", None)
     _mom: dict[str, dict] = {}
     try:
         _mom_prices = {}
@@ -485,12 +487,12 @@ def s10_premium(request: Request):
             _q = quote_by_symbol.get(f"{_c}.{_ex.upper()}")
             if isinstance(_q, dict) and _q.get("last_price") is not None:
                 _mom_prices[_c] = _q["last_price"]
-        _mom = s10_momentum.compute(sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"])), _mom_prices)
+        _mom = s10_momentum.compute(sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"])), _mom_prices,
+                                    repo=repo)
     except Exception as e:  # noqa: BLE001
         logger.warning("S10 动量计算失败 (slope/rank 置空): %s", e)
 
     # 名称解析: 统一走 repo.get_name_map (股票/ETF/指数维表, 进程内 memo)
-    repo = getattr(request.app.state, "repo", None)
     symbols_need = sorted({(f"{c}.SZ" if c[0] in "0123" else f"{c}.SH") for c in cfg["pool"]})
     try:
         name_by_symbol = repo.get_name_map(symbols_need) if repo is not None else {}

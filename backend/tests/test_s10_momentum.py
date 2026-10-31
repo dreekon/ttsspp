@@ -137,3 +137,129 @@ def test_strategy_params_match_signal_script_constants():
         "atr_period": 14, "atr_multiplier": 2.0, "atr_min_stop": 0.85,
         "top_n": 3, "rank_gap_switch": 0.15,
     }
+
+
+# ── 本地 kline_etf_daily 优先 / LGDB 兜底 ─────────────────────────────
+def _local_rows(closes: list[float], *, start: date = date(2026, 1, 1)) -> list[dict]:
+    """构造本地表形态的行 (date 为 date 对象, 无 pct_chg)。"""
+    return [
+        {"date": start + timedelta(days=i), "close": c,
+         "high": c * 1.01, "low": c * 0.99}
+        for i, c in enumerate(closes)
+    ]
+
+
+def _patch_local(monkeypatch, rows_by_code: dict[str, list[dict] | None]):
+    def fake_local(code: str, repo, today=None):
+        return rows_by_code.get(code)
+
+    monkeypatch.setattr(m, "_rows_from_local", fake_local)
+
+
+def test_compute_prefers_local_daily_over_lgdb(monkeypatch):
+    """本地有可用序列 → 走 local_daily，且完全不碰 LGDB。"""
+    _patch_local(monkeypatch, {"AAAAAA": _local_rows([10.0] * 20)})
+    _patch(monkeypatch, {"AAAAAA": None})  # LGDB 不可用也必须有结果
+
+    out = m.compute(["AAAAAA"], {}, today=date(2026, 1, 20), repo=object())["AAAAAA"]
+    assert out["basis"] == "local_daily"
+    assert out["slope"] == pytest.approx(0.0, abs=1e-9)
+    assert out["kline_date"] == "2026-01-20"
+
+
+def test_compute_falls_back_to_lgdb_when_local_missing(monkeypatch):
+    """本地取不到（缺数据/停更/缺日）→ 回落 LGDB，basis 标 lgdb_daily。"""
+    _patch_local(monkeypatch, {"AAAAAA": None})
+    _patch(monkeypatch, {"AAAAAA": _rows([10.0] * 20)})
+
+    out = m.compute(["AAAAAA"], {}, today=date(2026, 1, 20), repo=object())["AAAAAA"]
+    assert out["basis"] == "lgdb_daily"
+    assert out["slope"] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_compute_local_and_lgdb_produce_same_slope(monkeypatch):
+    """同一份价格序列，两条取数路径的斜率必须一致（口径不漂移的护栏）。"""
+    closes = [10.0 + i * 0.1 for i in range(20)]
+    rows_lg = _rows(closes)
+    # 用相邻 close 反推 pct_chg，与本地路径的反推口径一致
+    for i, r in enumerate(rows_lg):
+        r["pct_chg"] = None if i == 0 else (closes[i] / closes[i - 1] - 1) * 100
+    _patch(monkeypatch, {"AAAAAA": rows_lg})
+
+    today = date(2026, 1, 20)
+    # 只在这一步挂上本地数据，算完立刻还原：这样 repo=None 时才是真正的 LGDB 路径
+    with monkeypatch.context() as mp:
+        _patch_local(mp, {"AAAAAA": _local_rows(closes)})
+        local = m.compute(["AAAAAA"], {}, today=today, repo=object())["AAAAAA"]
+    lgdb = m.compute(["AAAAAA"], {}, today=today, repo=None)["AAAAAA"]
+
+    assert local["basis"] == "local_daily"
+    assert lgdb["basis"] == "lgdb_daily"
+    assert local["slope"] == pytest.approx(lgdb["slope"], abs=1e-9)
+    assert local["atr14"] == pytest.approx(lgdb["atr14"], abs=1e-9)
+
+
+def test_compute_unavailable_when_both_sources_fail(monkeypatch):
+    """本地与 LGDB 都取不到 → fail-closed，slope/rank 为 None，不猜。"""
+    _patch_local(monkeypatch, {"AAAAAA": None})
+    _patch(monkeypatch, {"AAAAAA": None})
+
+    out = m.compute(["AAAAAA"], {}, today=date(2026, 1, 20), repo=object())["AAAAAA"]
+    assert out["basis"] == "unavailable"
+    assert out["slope"] is None and out["rank"] is None
+
+
+def test_local_rows_rejects_stale_and_short_sequences(monkeypatch):
+    """本地最后一根过旧 / 行数不足 → 返回 None（交给 LGDB 兜底）。"""
+    class _FakeDF:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def is_empty(self):
+            return not self._rows
+
+        def sort(self, _col):
+            return self
+
+        def tail(self, n):
+            self._rows = self._rows[-n:]
+            return self
+
+        def to_dicts(self):
+            return list(self._rows)
+
+    class _FakeRepo:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def get_daily_asset(self, *_a, **_kw):
+            return _FakeDF(self._rows)
+
+    today = date(2026, 10, 31)
+    # 过旧：最后一根在 7 天以外
+    stale = _local_rows([10.0] * 20, start=date(2026, 9, 1))
+    assert m._rows_from_local("AAAAAA", _FakeRepo(stale), today) is None
+    # 行数不足
+    short = _local_rows([10.0] * 5, start=date(2026, 10, 20))
+    assert m._rows_from_local("AAAAAA", _FakeRepo(short), today) is None
+    # 无 repo
+    assert m._rows_from_local("AAAAAA", None, today) is None
+
+
+def test_is_contiguous_detects_missing_trading_day():
+    """末尾窗口缺交易日必须判为不连续（2026-10-22 空洞场景）。"""
+    # 中间缺 10-22（周三，交易日）
+    days = [date(2026, 10, 20), date(2026, 10, 21), date(2026, 10, 23), date(2026, 10, 24)]
+    assert m._is_contiguous(days) is False
+    # 连续交易日（含正常周末间隔）
+    ok = [date(2026, 10, 22), date(2026, 10, 23), date(2026, 10, 26), date(2026, 10, 27)]
+    assert m._is_contiguous(ok) is True
+    # 少于 2 个点无法判定
+    assert m._is_contiguous([date(2026, 10, 22)]) is False
+
+
+def test_symbol_of_maps_exchange_suffix():
+    assert m._symbol_of("159915") == "159915.SZ"
+    assert m._symbol_of("588000") == "588000.SH"
+    assert m._symbol_of("511880") == "511880.SH"
+    assert m._symbol_of("501225") == "501225.SH"
