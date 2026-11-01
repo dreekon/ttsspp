@@ -27,15 +27,39 @@ import time
 from datetime import date, timedelta
 from pathlib import Path
 
+import polars as pl
+
 # 复用单进程脚本的实现，避免两套逻辑漂移
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lgdb_daily_ext_backfill as base  # noqa: E402
 
 
 def trading_days(d0: date, d1: date) -> list[str]:
-    out, cur = [], d0
+    """[d0, d1] 内的交易日 (YYYY-MM-DD)。
+
+    优先用权威日历表；日历没覆盖到的部分（早于 2006 或晚于最近收盘日）退化为
+    跳周末近似 —— 回补脚本对休市日多试一次只是白拉一个空分区，代价可接受，
+    但**已经覆盖到的区间不再猜**：2026 年跳周末会把 19 个节假日当交易日。
+    """
+    from app.services import trading_calendar
+
+    data_dir = Path(__file__).resolve().parents[3] / "data"
+    df = trading_calendar.load(data_dir)
+    out: list[str] = []
+    cur = d0
+    known: set[date] | None = None
+    if df is not None:
+        known = set(df.filter(pl.col("is_open"))["date"].to_list())
+        lo, hi = df["date"].min(), df["date"].max()
+    else:
+        lo = hi = None
+
     while cur <= d1:
-        if cur.weekday() < 5:
+        if known is not None and lo is not None and hi is not None and lo <= cur <= hi:
+            hit = cur in known
+        else:
+            hit = cur.weekday() < 5  # 日历不覆盖 → 保留旧近似
+        if hit:
             out.append(cur.strftime("%Y-%m-%d"))
         cur += timedelta(days=1)
     return out

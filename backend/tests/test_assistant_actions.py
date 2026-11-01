@@ -357,14 +357,21 @@ def test_check_data_coverage_fresh_data_has_few_issues(tmp_path: Path) -> None:
 
 
 def test_biz_days_behind_counts_workdays_after_latest_up_to_today() -> None:
+    """落后天数按**交易日历**计，不是按周一~周五。
+
+    2026-09-25 是中秋节休市，所以「9-24 的数据在 9-26 落后 1 天」这个直觉
+    其实不成立 —— 9-25 根本不是交易日，9-24 就是当周最后一个交易日。
+    老用例按工作日近似断言它为 1，正是本次引入日历表要修掉的错误。
+    """
     from datetime import date as date_cls
 
-    fri, sat, sun, mon = (date_cls(2026, 9, d) for d in (25, 26, 27, 28))
-    assert assistant_tools._biz_days_behind("2026-09-25", sat) == 0  # 周五数据, 周六不落后
-    assert assistant_tools._biz_days_behind("2026-09-25", sun) == 0
-    assert assistant_tools._biz_days_behind("2026-09-25", mon) == 1  # 周一的日K还没有
-    assert assistant_tools._biz_days_behind("2026-09-24", sat) == 1  # 缺周五
-    assert assistant_tools._biz_days_behind("2026-09-25", fri) == 0
+    thu, sat, sun, mon = (date_cls(2026, 9, d) for d in (24, 26, 27, 28))
+    mid_autumn = date_cls(2026, 9, 25)
+    assert assistant_tools._biz_days_behind("2026-09-24", sat) == 0  # 9-25 休市，9-24 即当周尾
+    assert assistant_tools._biz_days_behind("2026-09-24", sun) == 0
+    assert assistant_tools._biz_days_behind("2026-09-24", mon) == 1  # 9-28 周一的日K还没有
+    assert assistant_tools._biz_days_behind("2026-09-24", thu) == 0
+    assert assistant_tools._biz_days_behind("2026-09-25", mid_autumn) == 0  # 休市日本身不算落后
 
 
 def test_check_data_coverage_weekend_with_friday_data_has_no_lag_issue(

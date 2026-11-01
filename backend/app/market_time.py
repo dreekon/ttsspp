@@ -7,8 +7,12 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time as dt_time, timedelta, timezone
+from pathlib import Path
 
 CN_TZ = timezone(timedelta(hours=8))
+
+# backend/app/market_time.py -> repo/data
+_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
 # A 股交易时段 (北京时间): 上午 9:30-11:30 (120 分钟) + 下午 13:00-15:00 (120 分钟) = 240 分钟
 _TRADING_TOTAL_MINUTES = 240
@@ -31,7 +35,14 @@ def cn_today() -> date:
 def in_continuous_session(now: datetime | None = None) -> bool:
     """A股连续竞价时段 (北京时间): 9:30-11:30 / 13:00-15:00, 仅工作日。"""
     now = now or cn_now()
-    return now.weekday() < 5 and (
+    if now.weekday() >= 5:
+        return False  # 周末零成本直判，不读盘
+    from app.services import trading_calendar
+
+    verdict = trading_calendar.is_trading_day(now.date(), _DATA_DIR)
+    if verdict is False:
+        return False  # 节假日：日历明确说休市
+    return (
         _MORNING_START <= now.time() <= _MORNING_END
         or _AFTERNOON_START <= now.time() <= _AFTERNOON_END
     )

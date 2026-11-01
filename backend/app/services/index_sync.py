@@ -10,11 +10,13 @@ import logging
 import gc
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import polars as pl
 
 from app.indicators.pipeline import compute_enriched
 from app.services import kline_sync, preferences
+from app.services.lgdb_endpoint import LGDB_URL as _LGDB_URL
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
 from app.tickflow.rate_limits import chunked, min_batch, resolve_limit, sleep_between_batches
@@ -39,8 +41,8 @@ _FUND_SYMBOL_PREFIXES = (
 # 已覆盖全部 383 只 (0.05s), 全量 5265 分区要 3.2s 且结果相同。
 _FUND_SCAN_PARTITIONS = 60
 
-# LGDB 净值/日K 服务的 key 前缀与地址 (与 services/s10_momentum.py 同源)
-_LGDB_URL = "http://10.10.10.15:7899"
+# LGDB 净值/日K 服务的 key 前缀与地址: 地址统一由 services/lgdb_endpoint 提供
+# (2026-11-01 读服务迁到 NAS, 原直连地址已停服 -> 502)。
 
 
 def _quotes_to_index_instruments(resp) -> pl.DataFrame:
@@ -218,15 +220,27 @@ def _fetch_fund_names(symbols: list[str]) -> dict[str, str]:
 
 
 def _recent_trading_days(count: int) -> list[str]:
-    """最近 count 个「可能已入库」的交易日 (YYYYMMDD), 跳过周末。
+    """最近 count 个交易日 (YYYYMMDD), 优先取权威日历, 日历不可用时退化为跳周末。
 
-    不查交易日历: 这只用于 LGDB key 探测, 命不中就换下一个, 多试一天的成本
-    是 0.01s 级; 引入日历依赖反而更脆。
+    这只用于 LGDB key 探测, 命不中就换下一个, 多试一天成本 0.01s 级 —— 所以
+    退化路径是可以接受的。但**节假日撞上是真实损失**: 2026 年跳周末会把 19 个
+    节假日当交易日 (春节 5 天/国庆 5 天等), 长假期里连续多天探测全部落空。
+    有日历表时直接用日历, 没有才走旧的近似。
     """
     from datetime import date, timedelta
 
+    from app.services import trading_calendar
+
+    today = date.today()
+    data_dir = Path(__file__).resolve().parents[3] / "data"  # backend/app/services/x.py -> repo/data
+    days = trading_calendar.trading_days(
+        today - timedelta(days=count * 3 + 10), today, data_dir
+    )
+    if len(days) >= count:
+        return [d.strftime("%Y%m%d") for d in days[-count:]]
+
     out: list[str] = []
-    day = date.today()
+    day = today
     while len(out) < count:
         if day.weekday() < 5:
             out.append(day.strftime("%Y%m%d"))

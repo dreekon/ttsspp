@@ -52,7 +52,8 @@ import threading
 import httpx
 import polars as pl
 
-LGDB_URL = "http://10.10.10.15:7899"
+from app.services.lgdb_endpoint import LGDB_URL
+
 TABLE = "kline_minute"
 SOURCE_TAG = "lgdb"
 WORKERS = 16
@@ -226,11 +227,9 @@ def main() -> int:
     elif args.start:
         d0 = date.fromisoformat(args.start)
         d1 = date.fromisoformat(args.end) if args.end else d0
-        cur = d0
-        while cur <= d1:
-            if cur.weekday() < 5:
-                days.append(cur.strftime("%Y%m%d"))
-            cur += timedelta(days=1)
+        from app.services.lgdb_ext_backfill_mp import trading_days as _trading_days
+
+        days.extend(d.replace("-", "") for d in _trading_days(d0, d1))
     else:
         raise SystemExit("请给出 --start/--end 或 --dates")
 

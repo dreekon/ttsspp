@@ -996,6 +996,14 @@ def _biz_days_behind(latest_iso: str | None, today: date) -> int:
         latest = date.fromisoformat(str(latest_iso)[:10])
     except ValueError:
         return 0
+    from app.services import trading_calendar
+
+    # backend/app/custom/assistant/tools.py -> 上溯 4 级才是仓库根
+    cal_dir = Path(__file__).resolve().parents[4] / "data"
+    days = trading_calendar.trading_days(latest + timedelta(days=1), today, cal_dir)
+    if days or trading_calendar.load(cal_dir) is not None:
+        # 有日历就按真交易日数（节假日不该算作「落后」）
+        return len(days)
     count = 0
     cur = latest
     while cur < today:
