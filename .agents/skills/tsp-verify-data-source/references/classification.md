@@ -34,9 +34,9 @@ TSP 的名称**都在三份维表的 `name` 列**。但 LOF 曾经是例外（�
 补名时只能取 LGDB 日K 行自带的 `name`：
 
 ```bash
-# ✅ 直连 .15:7899 的 cmd=get 才带 name 字段
-curl -s "http://10.10.10.15:7899/?cmd=keys&t=%E6%97%A5k:501225&json=1"   # 取末键
-curl -s "http://10.10.10.15:7899/?cmd=get&t=%E6%97%A5k:501225:20261020&json=1"
+# ✅ 直连 NAS 7899 的 cmd=get 才带 name 字段
+curl -s "http://10.10.10.10:7899/?cmd=keys&t=%E6%97%A5k:501225&json=1"   # 取末键
+curl -s "http://10.10.10.10:7899/?cmd=get&t=%E6%97%A5k:501225:20261030&json=1"
 # ❌ 走适配层 3021 的 /daily 不返回 name
 ```
 

@@ -30,6 +30,14 @@ AI 客户端 ⇄ stdio JSON-RPC ⇄ mcp-server（本仓库 mcp-server/）⇄ HTT
 Token 明文**不进 yml**：`~/.dsh/secrets/tsp-mcp.env`（0600）→ 由
 `~/.local/bin/tsp-mcp-bridge` 读取后 exec 启动。仓库改动可提交，接线不可提交。
 
+⚠️ `server.py` 里 `BASE = os.environ.get("TSP_BASE", <上游文档的旧端口示例>)` —— **这个默认值是错的**
+（本实例 TSP 在 **8888**，默认值是旧版本遗留）。`~/.dsh/secrets/tsp-mcp.env` 已 `export TSP_BASE=http://127.0.0.1:8888`，
+**重建桥或换机器时必须照抄这三行**，漏了就是所有工具返回「连接失败」。同理 `TSP_TOKEN` / `TSP_SCOPES` 也只从环境来，默认 scope 仅
+`read:market,read:ext,read:analysis`（不含 `run:backtest`、`write:ext`、`write:config`）。
+
+工具注册方式是 **`@mcp.tool()` 装饰器包在 `if _has(scope):` 分支里**（不是声明式清单），加工具就照抄相邻
+工具的形状；`_has()` 决定「暴露不暴露」，网关 `_RULES` 决定「能不能调」——两层别混。
+
 ## 关键判定一：参数名必须与后端 Query 名一致
 
 **未知参数会被静默忽略**，不报错、不警告，直接回落到后端默认值。

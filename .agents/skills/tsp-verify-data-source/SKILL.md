@@ -63,9 +63,11 @@ TSP 的分类**只由维表决定**（`repository.py::resolve_asset_type`）：�
 
 | 维表 | 行数 | 决定 |
 |---|---|---|
-| `data/instruments/instruments.parquet` | 5888 | 默认 `stock` |
-| `data/instruments_etf/instruments_etf.parquet` | **2037** | 在此表内 → `etf`（含 383 只 LOF，2026-10-23 并入） |
-| `data/instruments_index/instruments_index.parquet` | 599 | 在此表内 → `index` |
+| `data/instruments/instruments.parquet` | 沪深京股票 | 默认 `stock` |
+| `data/instruments_etf/instruments_etf.parquet` | 纯 ETF + 手工并入的 LOF/REIT | 在此表内 → `etf` |
+| `data/instruments_index/instruments_index.parquet` | 指数 | 在此表内 → `index` |
+
+（行数每天变，别写死；要数量就现场 `pl.read_parquet(...).height`。表内是否含 LOF 才是关键判据。）
 
 判定某标的归类：`pl.read_parquet('data/instruments_etf/instruments_etf.parquet')` 查 symbol 是否在内。
 名称都在维表的 `name` 列；只有维表里没有的（LOF 曾是例外）才需去 LGDB 取 —— **只有直连 `.15:7899` 的
@@ -74,11 +76,29 @@ TSP 的分类**只由维表决定**（`repository.py::resolve_asset_type`）：�
 **交易期间的分钟K 走实时**：股票与 ETF/LOF 同一条 gtimg 链路。别用「根数阈值」区分低流动性与停牌
 （停牌标的近期根数也少），可靠信号是**日K 有无**。详见 [`references/classification.md`](references/classification.md)。
 
-## LGDB「7899 不通」：先分清是同步期还是真挂了
+## LGDB 端点：读服务在 **NAS `10.10.10.10:7899`**，不在 `.15`
 
-**7899 在每日同步期间必然不通**（编排脚本第一步就是停服释放 LevelDB 锁），故此探针在同步窗口报 FAIL 属**正常**。
-判定顺序：ping 主机 → 看 `stockdb`/`数据更新` 进程 → 看 `.part` 数量与字节数（**目录 mtime 变化不算进度**）。
-完整命令与结论表见 [`references/lgdb-sync.md`](references/lgdb-sync.md)。
+2026-11-01 起读服务迁到 NAS。`.15`（Windows 采集机）只做「下载 + 备份」，**它的 7899 常年不启动，
+这是设计不是故障**。所以：
+
+- **查数据用 `10.10.10.10:7899`**。代码里统一走 `backend/app/services/lgdb_endpoint.py`，
+  可用环境变量 `LGDB_URL` 覆盖。
+- **`.15:7899` 返回 502 / 拒绝连接属预期**，不要据此判读「服务挂了」，也**不要**去启它 ——
+  `stockdb-service` 计划任务已删除，`.15` 上没有 7899 的启动入口。
+- **NAS 7899 不通才叫故障**：`systemctl is-active stockdb` + 看
+  `/vol1/1000/appdata/stockdb/stockdb.service.log`。同步窗口内 NAS 的 stockdb 会被
+  `nas_daily_sync.sh` 短暂停掉（演练约 12 秒），窗口内报 FAIL 属正常。
+
+⚠️ **`ping` 100% 丢包 ≠ 主机挂了** —— Windows 默认禁 ICMP。判活用 TCP：
+`nc -z 10.10.10.15 22`（采集机）或 `curl` NAS 的 7899。
+
+**别只看桥 3021 `/health`** —— 桥自身健康不代表上游 7899 活着（2026-10-31 就是桥 200 而 7899 全超时，
+表现为 `/api/s10/premium` 卡 60s、日志刷 `S10 动量: LGDB 日k <code> 读取失败 (3 次): timed out`）。
+
+### 大表查询会超过默认超时
+
+`cmd=len&t=日k` 全表实测 **10 秒**（1 亿级键）。用默认 10s 超时会假性失败，
+代码里应设 `httpx.Timeout(15.0, read=120.0)`。单只标的查询是毫秒级，不受影响。
 
 ## 三步判定流程
 

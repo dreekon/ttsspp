@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -87,6 +88,13 @@ if not getattr(sys, "frozen", False):
     from app.logfile import attach_rotating_log
 
     attach_rotating_log("backend.log", max_mb=10, backup_count=3)
+
+# 逐请求 INFO 会把 stderr 刷到 GB 级 (gtimg 分钟K 逐只请求); 需要时用
+# LOG_HTTPX_DEBUG=1 临时恢复。实测 data/tsp-stderr.log 已达 821MB,
+# 尾部 50MB 采样 95% 以上是 httpx 的逐请求行。
+if not os.environ.get("LOG_HTTPX_DEBUG"):
+    for _noisy in ("httpx", "httpcore"):
+        logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 
 @asynccontextmanager

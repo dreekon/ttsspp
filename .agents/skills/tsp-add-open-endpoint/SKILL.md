@@ -43,10 +43,10 @@ grep -n "@router" backend/app/api/<模块>.py
 
 `backend/app/services/api_gateway.py` 的 `_RULES`（顺序敏感，具体规则在前）。
 
-scope 全集在 `backend/app/services/api_tokens.py` 的 `SCOPES`：
-`read:market` / `read:ext` / `write:ext` / `read:analysis` / `run:backtest` / `paper:trade` / `push:wb`。
+scope 全集在 `backend/app/services/api_tokens.py` 的 `SCOPES`（**8 个，含 admin 外的全部**，抄之前先看一眼，别凭记忆）：
+`read:market` / `read:ext` / `write:ext` / `read:analysis` / `run:backtest` / `paper:trade` / `push:wb` / **`write:config`**。
 
-**scope 选择**：行情价格类 → `read:market`；策略/回测结果/环境/告警 → `read:analysis`；扩展表 → `read:ext`。不要为单点需求新开 scope（要同步改前端 `ApiTokens.tsx` 与文档）。
+**scope 选择**：行情价格类 → `read:market`；策略/回测结果/环境/告警/只读配置 → `read:analysis`；扩展表 → `read:ext`；写「代码或密钥」（仓位策略源码、配置备份 apply）→ `write:config`，**绝不复用 `write:ext`**。不要为单点需求随意新开 scope（新开要同步改前端 `ApiTokens.tsx`、`docs/`，并说明为何不能复用现有档）。
 
 ### 2. 加规则并写清理由
 

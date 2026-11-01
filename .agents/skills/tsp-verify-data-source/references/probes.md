@@ -64,13 +64,15 @@ EOF
 
 ### 4. LGDB —— 表里有没有、当日键是否存在
 
+读服务在 **NAS（`10.10.10.10:7899`）**，`.15` 的 7899 已停止、不要再探。
+
 ```bash
-# 表存在性 + 规模
-curl -s --max-time 10 "http://10.10.10.15:7899/?cmd=len&t=%E6%97%A5k&json=1"; echo
+# 表存在性 + 规模（全表 len 实测约 10s，--max-time 给足）
+curl -s --max-time 60 "http://10.10.10.10:7899/?cmd=len&t=%E6%97%A5k&json=1"; echo
 # 取字典序末键（正确姿势），不要硬拼当日键
-curl -s --max-time 10 "http://10.10.10.15:7899/?cmd=keys&t=%E5%9F%BA%E9%87%91%E5%87%80%E5%80%BC&json=1" | tail -c 300
-# 反例：当日键必然返 []
-curl -s --max-time 10 "http://10.10.10.15:7899/?cmd=get&t=%E6%97%A5k:513100:$(date +%Y-%m-%d)&json=1"
+curl -s --max-time 15 "http://10.10.10.10:7899/?cmd=keys&t=%E5%9F%BA%E9%87%91%E5%87%80%E5%80%BC&json=1" | tail -c 300
+# 日期键格式是 YYYYMMDD 不是 YYYY-MM-DD，带横线必然返 []
+curl -s --max-time 15 "http://10.10.10.10:7899/?cmd=get&t=%E6%97%A5k:513100:20261030&json=1"
 ```
 
 判据：`len` 返回整数 → 表存在；`get` 当日键返回 `[]` 是**正常**，不是故障。
