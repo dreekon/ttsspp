@@ -43,7 +43,8 @@ from pathlib import Path
 import httpx
 import polars as pl
 
-LGDB_URL = "http://10.10.10.15:7899"
+from app.services.lgdb_endpoint import LGDB_URL
+
 STOCK_T = "kline_daily"   # 股票
 ETF_T = "kline_etf_daily"   # ETF + LOF (2026-10-23 起)
 # 2026-10-23: kline_fund_daily_ext 已废弃, LOF 并入 instruments_etf 后

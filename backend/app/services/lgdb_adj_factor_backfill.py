@@ -36,7 +36,8 @@ from pathlib import Path
 import httpx
 import polars as pl
 
-LGDB_URL = "http://10.10.10.15:7899"
+from app.services.lgdb_endpoint import LGDB_URL
+
 TARGET = "adj_factor/all.parquet"
 
 SCHEMA = {

@@ -48,21 +48,21 @@ facts:
     value: "https://github.com/shy3130/tick-stock-panel.git"
     probe: none
   tsp.scheduler.job_count:
-    value: 26
+    value: 28
     probe: command
     # 2026-10-23 修正: 注册日志写在 data/tsp-stderr.log（不是 backend.log），
     # 旧探针 grep 的是一个永远不存在的字符串 → 恒 FAIL。日志由 launchd 把
     # uvicorn 的 stderr 重定向而来，重启后行号会变，故用 tail -1。
     command: "grep -aoE 'trading scripts jobs registered: [0-9]+' /Users/admin/projects/tsp/data/tsp-stderr.log | tail -1 | grep -oE '[0-9]+$'"
-    verified_at: "2026-10-23"
+    verified_at: "2026-10-31"
   tsp.data.dir:
     value: "/Users/admin/projects/tsp/data"
     probe: path
   lgdb.endpoint:
-    value: "10.10.10.15:7899"
+    value: "10.10.10.10:7899"
     probe: tcp
-    verified_at: "2026-10-23"
-    note: "LGDB (Windows 10 LTSC / PVE VM 10015, D:/stockdb)。**7899 在每日同步期间必然不通** —— 编排脚本第一步就是 schtasks /end stockdb-service 停服释放 LevelDB 锁, 同步完成才重启。故 TCP 探针在同步窗口报 FAIL 属正常, 判断'是否真挂了'要看 .15 上 stockdb/数据更新 进程是否还在 (详见 skill tsp-verify-data-source)。主机 ping 通即非网络问题。"
+    verified_at: "2026-11-01"
+    note: "LGDB 读服务已迁至 NAS (10.10.10.10:7899, Linux 版 stockdb, 数据格式与 Windows 版兼容)。**原 10.10.10.15:7899 已降为备份机且常态不可用**: 同步期间停服释放 LevelDB 锁, 且编排器 stockdb_sync_v5.py 已设 STOCKDB_AUTOSTART=0 同步结束不自启 —— 故 .15 返 502/拒连属预期, 不是故障, 不要据此判读服务挂了。判断读服务只看 10.10.10.10:7899 (实测 cmd=len&t=日k 返 19981771, 与 .15 停服前一致)。代码统一走 backend/app/services/lgdb_endpoint.py, 可用环境变量 LGDB_URL 覆盖。"
   nas.host:
     value: "10.10.10.10"
     probe: tcp_port

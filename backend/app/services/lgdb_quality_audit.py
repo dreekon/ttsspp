@@ -36,7 +36,6 @@ Markdown 报告 + 控制台摘要。
 from __future__ import annotations
 
 import argparse
-import json
 import random
 import statistics
 import sys
@@ -47,7 +46,9 @@ from pathlib import Path
 
 import httpx
 
-LGDB_URL = "http://10.10.10.15:7899"
+from app.services.lgdb_date_index import index_cache_path, load_date_index
+from app.services.lgdb_endpoint import LGDB_URL
+
 _TLS = threading.local()
 REL_TOL = 1e-4
 
@@ -64,13 +65,19 @@ def _client() -> httpx.Client:
 
 
 def load_index() -> dict[str, list[str]]:
-    for p in [
-        Path(__file__).resolve().parents[3] / "data" / ".cache" / "lgdb_daily_index.json",
-        Path("/tmp/lgdb_daily_index.json"),
-    ]:
-        if p.is_file():
-            return json.loads(p.read_text(encoding="utf-8"))
-    raise SystemExit("缺少日期索引缓存，先跑一次 lgdb_daily_ext_backfill.py")
+    """date(YYYYMMDD) -> [code]；缓存过期/缺失/损坏则重建 (实现在 `lgdb_date_index`)。
+
+    2026-11-01 修两处:
+    1. 原实现「第一个存在的文件直接返回」, 从不校验时效 —— 审计会拿着可能已断更
+       多日的索引安静跑完, 结论不可信 (与 ext/ohlcv 同一缺陷)。
+    2. 原实现缓存缺失时 `raise SystemExit`, 连重建都不试。现统一走
+       `load_date_index`: 过期→重建, 缺失/损坏→重建, 重建失败→降级+WARNING。
+    """
+    return load_date_index(
+        get_client=_client,
+        lgdb_url=LGDB_URL,
+        cache_path=index_cache_path(),
+    )
 
 
 def vals(key: str):

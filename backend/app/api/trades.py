@@ -1,7 +1,7 @@
 """/api/trades — 交易流水 (LGDB `资金流水` 表)。
 
 数据来源: `scripts/trading/scripts/import_trades.py` 把同花顺导出的资金流水
-Excel 写入 LGDB `10.10.10.15:7899` 的 `资金流水` 表（主键 `(date, seq)`）。
+Excel 写入 LGDB 的 `资金流水` 表（主键 `(date, seq)`）。
 本模块只读，不提供写入端点 —— 导入走脚本，避免误操作改坏账目。
 
 ## 表结构（15 字段，见 scripts/trading/scripts/lgdb_schema.py）
@@ -19,7 +19,7 @@ Excel 写入 LGDB `10.10.10.15:7899` 的 `资金流水` 表（主键 `(date, seq
 
 ## 为什么带重试
 
-`10.10.10.15:7899` 会**间歇性返回空 body**（与 s10_premium 同一问题，实测
+LGDB 直连会**间歇性返回空 body**（与 s10_premium 同一问题，实测
 同一请求连发几次结果在正常 JSON 与 0 字节之间随机跳）。单次失败会导致列表
 整页空白，故 keys / get 都带短重试。
 """
@@ -34,11 +34,12 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, Query
 
+from app.services.lgdb_endpoint import LGDB_URL
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/trades", tags=["trades"])
 
-LGDB_URL = "http://10.10.10.15:7899"
 _TABLE = "资金流水"
 
 # 资金类流水（无证券代码）的占位 code

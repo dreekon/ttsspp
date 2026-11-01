@@ -19,7 +19,8 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-LGDB_URL = "http://10.10.10.15:7899"
+from app.services.lgdb_endpoint import LGDB_URL
+
 try:
     from app.config import settings as _settings
 

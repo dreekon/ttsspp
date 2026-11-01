@@ -4,7 +4,7 @@
 实盘信号的唯一权威口径）。页面只做只读展示，不参与交易决策；参数若要改，必须先改
 交易脚本并重跑回测，再同步本文件的常量。
 
-数据源 = **本地 `kline_etf_daily` 优先，LGDB `日k`（10.10.10.15:7899）兜底**。
+数据源 = **本地 `kline_etf_daily` 优先，LGDB `日k`（LGDB 直连）兜底**。
 
 历史背景：早期本地表对 LOF（501225/160723）近几年长期缺分区，故只读 LGDB。该缺陷
 已在 LOF 回补（`load_index(max_age_days=1)` 修复 + 95 只 LOF 补进维表）后消失，实测
@@ -26,6 +26,8 @@ from datetime import date, datetime, timedelta
 
 import httpx
 
+from app.services.lgdb_endpoint import LGDB_URL
+
 logger = logging.getLogger(__name__)
 
 # ── 策略参数（与 s10_live_signal.py 逐项对齐，改动须同步交易脚本）────────
@@ -39,7 +41,6 @@ TOP_N = 3                # 持仓跌出前 N 名 → 切换
 RANK_GAP_SWITCH = 0.15   # 第 2~3 名与第 1 名斜率差距 > 15% → 切换
 KLINE_LIMIT = 60         # 取最近 60 根日K（ATR14/ADX 预热足够）
 
-LGDB_URL = "http://10.10.10.15:7899"
 _CACHE_TTL = 600.0       # 日K 历史盘后才会变，10 分钟缓存足够（页面 30s 轮询）
 _CACHE: dict[str, tuple[float, list[dict]]] = {}
 

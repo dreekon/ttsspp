@@ -48,7 +48,9 @@ from pathlib import Path
 import httpx
 import polars as pl
 
-LGDB_URL = "http://10.10.10.15:7899"
+from app.services.lgdb_date_index import load_date_index
+from app.services.lgdb_endpoint import LGDB_URL
+
 TABLE = "kline_daily"
 WORKERS = 12
 
@@ -148,42 +150,24 @@ def _index_cache_path() -> Path:
 
 
 def _load_daily_index() -> dict[str, list[str]]:
-    """date(YYYYMMDD) -> [code]，复用 ext 回补生成的索引缓存。"""
+    """date(YYYYMMDD) -> [code]，复用 ext 回补生成的索引缓存。
+
+    2026-11-01: 原来「缓存存在就 json.load 直接返回」, 从不校验时效 —— 与
+    `lgdb_daily_ext_backfill` 那份是同一个缺陷的拷贝, 索引缺当日键时 `_process_day`
+    直接把该日标成 `no-lgdb` 静默跳过。现统一走 `lgdb_date_index.load_date_index`
+    (mtime 过期判定 / 缺失损坏重建 / 重建失败降级用旧缓存)。
+    """
     global _DAILY_INDEX
     if _DAILY_INDEX is not None:
         return _DAILY_INDEX
-    cache = _index_cache_path()
-    if cache.is_file():
-        try:
-            import json as _json
 
-            with cache.open(encoding="utf-8") as f:
-                _DAILY_INDEX = _json.load(f)
-            print(f"  复用日期索引缓存 ({len(_DAILY_INDEX)} 天)")
-            return _DAILY_INDEX
-        except Exception:  # noqa: BLE001
-            pass
-    print("  拉取 LGDB 日k 全表 keys 构建索引（约 14s）...")
-    r = _client().get(
-        LGDB_URL, params={"cmd": "keys", "t": "日k", "json": "1"}, timeout=600.0
+    idx = load_date_index(
+        get_client=_client,
+        lgdb_url=LGDB_URL,
+        cache_path=_index_cache_path(),
     )
-    r.raise_for_status()
-    idx: dict[str, list[str]] = {}
-    for k in r.json():
-        if not isinstance(k, str):
-            continue
-        p = k.split(":")
-        if len(p) >= 3:
-            idx.setdefault(p[2], []).append(p[1])
-    _DAILY_INDEX = idx
-    try:
-        import json as _json
-
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        with cache.open("w", encoding="utf-8") as f:
-            _json.dump(idx, f)
-    except Exception:  # noqa: BLE001
-        pass
+    if idx:                       # 空索引不写全局缓存, 让后续调用还能再试
+        _DAILY_INDEX = idx
     return idx
 
 

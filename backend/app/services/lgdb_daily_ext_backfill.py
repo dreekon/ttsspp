@@ -31,6 +31,7 @@ LGDB amount 与 TSP amount 一致。
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -41,7 +42,11 @@ import httpx
 import polars as pl
 import threading
 
-LGDB_URL = "http://10.10.10.15:7899"
+from app.services.lgdb_date_index import load_date_index
+from app.services.lgdb_endpoint import LGDB_URL
+
+logger = logging.getLogger(__name__)
+
 TABLE = "kline_daily_ext"          # 股票（与 kline_daily 对齐）
 ETF_TABLE = "kline_etf_daily_ext"  # ETF（与 kline_etf_daily 对齐）
 # 2026-10-23: kline_fund_daily_ext 已废弃, LOF/封闭基金并入 kline_etf_daily_ext
@@ -226,46 +231,41 @@ def symbols_for_day(ymd: str, limit: int | None = None) -> list[str]:
 _DAILY_INDEX: dict[str, list[str]] | None = None
 
 
-def _load_daily_index() -> dict[str, list[str]]:
-    """date(YYYYMMDD) -> [code, ...]，优先读磁盘缓存。"""
+def _load_daily_index(max_age_days: int = 1) -> dict[str, list[str]]:
+    """date(YYYYMMDD) -> [code, ...]；缓存过期则重建 (实现在 `lgdb_date_index`)。
+
+    2026-11-01 修 —— ext 表断更 4 个交易日却毫无告警
+    ----------------------------------------------
+    原实现「缓存文件存在就 json.load 直接返回」, **从不看 mtime**。实测缓存
+    mtime 停在 2026-10-26 18:44, 内容最新日期键只到 20261026, 而 `kline_daily`
+    已到 2026-10-30 —— kline_daily_ext 静默断更 4 个交易日。
+
+    为什么毫无告警: `daily_pipeline` 每天 19:00 调 `backfill_dates([today])`
+    → `symbols_for_day('20261029')` 在索引里查不到该日期键 → 返回 `[]`
+    → `_process_day` 直接 return, **既不报错也不写分区**, 于是管道日志只看得到
+        ext 回补: 1 天, 股票 5991 只 / ETF 7725 只
+        ext 回补完成: 0 行, 失败 0, 写入 {'stock': 0, 'etf': 0}
+    两条日志仅隔 0.002 秒 —— 一个请求都没发, 却长得像「今天没数据」。故同时在
+    `backfill_dates()` 里对「0 只 / 0 行」打 WARNING, 补齐这条观测缺口。
+
+    过期判据 (mtime, 而非「缓存最新日 < 本地最新分区」) 与降级策略见
+    `lgdb_date_index.load_date_index` 的模块 docstring —— 同一份逻辑现由
+    ext / ohlcv / quality_audit 三处共用, 避免再次各改各的漏。
+
+    空索引 (无缓存且重建失败) **不写 `_DAILY_INDEX` 全局缓存**, 让后续日期还能再试。
+    """
     global _DAILY_INDEX
     if _DAILY_INDEX is not None:
         return _DAILY_INDEX
 
-    cache = _index_cache_path()
-    if cache.is_file():
-        try:
-            import json as _json
-
-            with cache.open(encoding="utf-8") as f:
-                _DAILY_INDEX = _json.load(f)
-            print(f"  复用日期索引缓存: {cache} ({len(_DAILY_INDEX)} 天)")
-            return _DAILY_INDEX
-        except Exception:  # noqa: BLE001
-            pass
-
-    print("  拉取 LGDB 日k 全表 keys 构建日期索引（约 14s）...")
-    r = _client().get(
-        LGDB_URL, params={"cmd": "keys", "t": "日k", "json": "1"}, timeout=600.0
+    idx = load_date_index(
+        max_age_days,
+        get_client=_client,
+        lgdb_url=LGDB_URL,
+        cache_path=_index_cache_path(),
     )
-    r.raise_for_status()
-    idx: dict[str, list[str]] = {}
-    for k in r.json():
-        if not isinstance(k, str):
-            continue
-        parts = k.split(":")
-        if len(parts) >= 3:
-            idx.setdefault(parts[2], []).append(parts[1])
-
-    _DAILY_INDEX = idx
-    try:
-        import json as _json
-
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        with cache.open("w", encoding="utf-8") as f:
-            _json.dump(idx, f)
-    except Exception as e:  # noqa: BLE001
-        print(f"  索引缓存写入失败(不影响运行): {e}")
+    if idx:
+        _DAILY_INDEX = idx
     return idx
 
 
@@ -324,6 +324,15 @@ def backfill_dates(
         ymd = d.replace("-", "")
         codes = symbols_for_day(ymd, limit)
         if not codes:
+            # 本次事故最直接的教训: 索引缺当日键 → 返回 [] → 静默 return。
+            # 日志只剩「0 行 0 失败」, 看着像「今天没有数据」, 实际是一个请求
+            # 都没发。这里必须显式告警, 否则下次还会静默断更。
+            msg = (
+                f"ext 回补 {d}: 索引中无该日期键 (ymd={ymd}), 可能索引过期 —— "
+                f"本日 0 只可补, 未写入任何分区"
+            )
+            logger.warning(msg)
+            log(msg)
             return d, 0, 0, {}
         rows: list[dict] = []
         fails = 0
@@ -335,6 +344,14 @@ def backfill_dates(
                 except Exception:  # noqa: BLE001
                     fails += 1
         if not rows:
+            # 有代码却一行没拿到: 要么 LGDB 不可达, 要么该日数据尚未入库。
+            # 同样必须告警 —— 「0 行」绝不等于「已是最新」。
+            msg = (
+                f"ext 回补 {d}: {len(codes)} 只标的全部取数失败或无数据 "
+                f"(失败 {fails}), 未写入任何分区"
+            )
+            logger.warning(msg)
+            log(msg)
             return d, 0, fails, {}
         df = pl.DataFrame(rows)
         cls_map = {s: classify(s, stock_set, etf_set) for s in df["symbol"].unique()}
@@ -364,6 +381,15 @@ def backfill_dates(
             for k, v in info.items():
                 agg[k] = agg.get(k, 0) + v
     log(f"ext 回补完成: {total_rows} 行, 失败 {total_fails}, 写入 {agg}")
+    if total_rows == 0 and dates:
+        # 「0 行」不是「已是最新」的同义词。把结论钉在汇总行之后, 避免又出现
+        # 「0 行 0 失败」被当成正常而断更 4 个交易日无人发现。
+        msg = (
+            f"ext 回补 {len(dates)} 天全部 0 行 —— 请检查上方的逐日 WARNING。"
+            f"常见原因: 日期索引过期 / LGDB 不可达 / 该日数据尚未入库"
+        )
+        logger.warning(msg)
+        log(msg)
     return {"days": len(dates), "rows": total_rows, "fails": total_fails, "written": agg}
 
 

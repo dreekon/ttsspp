@@ -19,6 +19,7 @@ import polars as pl
 from fastapi import APIRouter, Request
 
 from app.services import s10_events, s10_momentum
+from app.services.lgdb_endpoint import LGDB_URL
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,6 @@ WIN_RATE_NOTE = {
     "513100": "溢价>10%后20日胜率30%/均值-2.9% (2026-08-07回测)",
 }
 
-LGDB_URL = "http://10.10.10.15:7899"
 _NAV_TABLE = "基金净值"
 # 本地净值表 (首选数据源, 由采集脚本双写维护; LGDB 仅作回退)
 _NAV_LOCAL_PATH = Path(__file__).resolve().parents[3] / "data" / "fund_nav" / "part.parquet"
@@ -139,7 +139,7 @@ def _gtimg_code_for(code: str) -> str | None:
 def _lgdb_keys(client: httpx.Client, table: str, *, attempts: int = 3) -> list | None:
     """LGDB keys 查询, 带重试。
 
-    10.10.10.15:7899 的 LGDB 桥会**间歇性返回空 body** (同一请求连发几次, 结果
+    LGDB 直连 (桥接服务) 会**间歇性返回空 body** (同一请求连发几次, 结果
     在 68KB 正常 JSON 与 0 字节之间随机跳)。单次失败曾导致 S10 溢价页部分标的
     拿不到昨收 → 「今日涨跌」列整列 null (10 只里 4 只), 且每轮轮询缺的还不是
     同一批, 表现为涨跌幅忽有忽无。
@@ -226,7 +226,7 @@ def _load_navs() -> dict[str, dict]:
     """净值表 → {code: {date, nav, acc_nav, src}}。**本地优先, LGDB 回退**。
 
     本地: data/fund_nav/part.parquet (由采集脚本双写维护), 读盘 <10ms。
-    LGDB: 10.10.10.15:7899「基金净值」表 — 降级为回退, 仅在本地缺失/为空时兜底。
+    LGDB: 「基金净值」表 — 降级为回退, 仅在本地缺失/为空时兜底。
     进程内缓存 _NAV_TTL (净值日内不变)。
     """
     global _NAV_CACHE, _NAV_CACHE_TS

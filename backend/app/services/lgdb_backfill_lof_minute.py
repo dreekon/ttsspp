@@ -55,7 +55,8 @@ from pathlib import Path
 
 import httpx
 
-LGDB_URL = "http://10.10.10.15:7899"
+from app.services.lgdb_endpoint import LGDB_URL
+
 SOURCE_TAG = "lgdb"
 
 # 上游 ETF 列表不覆盖的基金码段（LOF / REIT / 科创板基金）
