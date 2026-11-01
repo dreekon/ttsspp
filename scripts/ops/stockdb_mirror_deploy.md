@@ -62,28 +62,32 @@ LevelDB 运行时对 9 个文件持有 Windows 独占锁：
 schtasks /create /tn "stockdb-http-mirror" /tr "C:\Users\administrator\run_http_mirror.bat" `
   /sc onstart /ru SYSTEM /rl HIGHEST /f
 
-# 2. 每日数据更新（编排器 + manifest + ready）
-schtasks /create /tn "stockdb-daily-update" /tr "D:\stockdb\_daily_sync.bat" `
+# 2. 每日数据更新（交易日闸门 → 编排器 → manifest → ready），带守护重试
+#    入口是 _daily_sync_loop.py 而不是 .bat：失败会每 30 分钟重试，
+#    直到 ready 反映今天或越过次日 09:00 的绝对截止
+schtasks /create /tn "stockdb-daily-update" /tr "D:\stockdb\_run_daily_loop.bat" `
   /sc daily /st 16:20 /ru SYSTEM /rl HIGHEST /f
 
-# 3. 7899 不再需要（读服务已迁 NAS）
+# 3. 同步观测探针（只读采样，每 30 分钟）—— 回答「盘中有没有增量」
+schtasks /create /tn "stockdb-sync-probe" /tr "D:\stockdb\_run_probe.bat" `
+  /sc minute /mo 30 /ru SYSTEM /rl HIGHEST /f
+
+# 4. 7899 不再需要（读服务已迁 NAS）
 schtasks /change /tn "stockdb-service" /disable
 ```
 
-`_daily_sync.bat`：
-```bat
-@echo off
-cd /d D:\stockdb
-set PY=C:\Users\Administrator\AppData\Local\Programs\Python\Python314\python.exe
-"%PY%" D:\stockdb\stockdb_sync_v5.py
-if errorlevel 1 goto :fail
-"%PY%" C:\Users\administrator\genman2.py >> D:\stockdb\_genman.log 2>&1
-if errorlevel 1 goto :fail
-"%PY%" C:\Users\administrator\make_ready.py
-exit /b 0
-:fail
-exit /b 1
-```
+**三个脚本的分工**（仓库里都在 `scripts/ops/stockdb_mirror/`）：
+
+| 文件 | 部署到 `.15` | 作用 |
+| :--- | :--- | :--- |
+| `sync_gate.py` | `D:\stockdb\sync_gate.py` | 交易日闸门 + 只读探针，三模式共用 |
+| `daily_sync.bat` | `D:\stockdb\_daily_sync.bat` | 跑一轮完整流程 |
+| `daily_sync_loop.py` | `D:\stockdb\_daily_sync_loop.py` | 守护重试，直到今天有 ready |
+| `make_ready.py` | `C:\Users\administrator\make_ready.py` | **按 manifest 指纹**决定写不写 ready |
+
+**`make_ready.py` 的指纹校验不能省。** 原版无条件写 ready，而编排器
+rc=0 也包含「重试 6 次后放弃、零字节增长」这种情况 —— 照写就会让 NAS
+同步一次，用旧数据覆盖掉好的数据。现在只有 manifest 的 sha256 变了才写。
 
 **`stockdb_sync_v5.py` 的改动**（`D:\stockdb\stockdb_sync_v5.py.bak-20261101-0055` 是原版）：
 ```python
