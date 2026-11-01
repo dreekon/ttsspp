@@ -58,7 +58,8 @@ REPORTER = os.environ.get("REPORT_AUTHOR", "tsp-cron")
 CN = ZoneInfo("Asia/Shanghai")
 
 # .15 stockdb (LGDB 兼容接口) —— 分钟线与分时图的上游
-STOCKDB = os.environ.get("STOCKDB_URL", "http://10.10.10.15:7899")
+# 读服务已迁到 NAS 本地（2026-11-01），.15 的 7899 不再常驻
+STOCKDB = os.environ.get("STOCKDB_URL", "http://10.10.10.10:7899")
 
 # 就绪门槛: 低于此认为当日尚未落完 (留足停牌/新股余量, 不必取满 5567)
 MIN_DAILY_ROWS = 4000
@@ -66,7 +67,15 @@ MIN_MINUTE_SYMBOLS = 4000
 DAILY_FINAL_AT = dtime(15, 0)   # 与 quote_service._FINAL_BOUNDARY["close_final"] 对齐
 MINUTE_FINAL_AT = dtime(14, 57)
 
-WAIT_DEADLINE = os.environ.get("REPORT_DEADLINE", "18:00")  # --wait 的最晚等待时刻
+# .15 Windows 侧 HTTP 镜像 (8000) —— 数据更新的源头与就绪信号发布点
+WIN_MIRROR = os.environ.get("WIN_MIRROR_URL", "http://10.10.10.15:8000")
+# 交易日闭市后超过这个小时数仍无当日 ready 信号 → 判当日未更新
+READY_GRACE_HOURS = int(os.environ.get("READY_GRACE_HOURS", "12"))
+MARKET_CLOSE_AT = dtime(15, 0)
+
+# --wait 的最晚等待时刻。日K 实测落盘 19:00~19:38（主流水线 19:00 启动），
+# 原 18:00 比数据到达早近 2 小时，导致每天报告必然显示「日K 缺口」。
+WAIT_DEADLINE = os.environ.get("REPORT_DEADLINE", "19:50")
 POLL_SECONDS = int(os.environ.get("REPORT_POLL_SECONDS", "300"))
 
 WEEK = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -266,6 +275,33 @@ def s10_today(today: date) -> dict:
     return {"exists": True, "count": cnt, "last": last}
 
 
+def sync_ready_probe(today: date) -> dict:
+    """探 .15:8000 的 sync_ready.json —— 数据更新是否完成。
+
+    .15 的每日流程跑完（云端下载 + 生成 manifest）后才写这个文件，
+    所以它是「源头已就绪」的唯一可信信号：下载失败或 manifest 生成失败都不会写。
+    返回 {"ok": bool, "iso": str|None, "age_hours": float|None, "error": str|None}
+    """
+    url = f"{WIN_MIRROR}/sync_ready.json"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "tsp-data-report"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+        import json as _json
+
+        info = _json.loads(raw)
+        iso = str(info.get("iso") or "")
+        ts = int(info.get("ts") or 0)
+        if not iso:
+            return {"ok": False, "iso": None, "age_hours": None, "error": "sync_ready.json 缺少 iso"}
+        ready_dt = datetime.fromtimestamp(ts, CN) if ts else None
+        age = (now() - ready_dt).total_seconds() / 3600.0 if ready_dt else None
+        same_day = bool(ready_dt and ready_dt.date() == today)
+        return {"ok": same_day, "iso": iso, "age_hours": age, "error": None, "dt": ready_dt}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "iso": None, "age_hours": None, "error": str(exc)[:120]}
+
+
 def stockdb_probe() -> dict:
     """探 .15:7899 日K/分钟K 两个端点 (只判可达与体量, 不解析私有二进制)。"""
     out = {}
@@ -316,6 +352,7 @@ def build_report(today: date, ready: bool, d: dict, m: dict) -> tuple[str, str]:
     integ = integrity_issue_list()
     s10 = s10_today(today)
     sb = stockdb_probe()
+    rd = sync_ready_probe(today)
 
     # ---- 状态判定 ----
     if not d.get("exists"):
@@ -355,10 +392,40 @@ def build_report(today: date, ready: bool, d: dict, m: dict) -> tuple[str, str]:
         txt = ", ".join(f"{k}×{v}" for k, v in reasons.items())
         side.append(f"今日同步任务失败 {len(failed_jobs)} 次 ({txt})")
 
+    # 数据更新就绪信号：.15 每日流程跑完才写，是「源头已就绪」的唯一可信凭据
+    close_dt = datetime.combine(today, MARKET_CLOSE_AT, tzinfo=CN)
+    grace_dt = close_dt + timedelta(hours=READY_GRACE_HOURS)
+    # 只有当巡检日就是今天时，才有「闭市后超时」的概念；补跑历史日不做超时判定
+    deadline_applies = nowdt.date() == today
+    if rd.get("error"):
+        if deadline_applies and nowdt >= grace_dt:
+            core.append(
+                f"数据更新就绪信号读取失败（{rd['error']}），闭市后已超 {READY_GRACE_HOURS}h"
+            )
+        else:
+            side.append(f"数据更新就绪信号读取失败（{rd['error']}）")
+    elif rd.get("ok"):
+        side.append(f"数据更新已就绪（sync_ready {rd['iso']}）")
+    else:
+        last = rd.get("iso") or "无"
+        hours = rd.get("age_hours")
+        age_txt = f"，距上次 {hours:.1f}h" if hours is not None else ""
+        if deadline_applies and nowdt >= grace_dt:
+            core.append(
+                f"今日数据未更新：sync_ready 仍是 {last}{age_txt}，"
+                f"闭市后已超 {READY_GRACE_HOURS}h"
+            )
+        elif deadline_applies:
+            side.append(
+                f"今日数据尚未更新（sync_ready={last}{age_txt}），{READY_GRACE_HOURS}h 宽限期内"
+            )
+        else:
+            side.append(f"{today} 非当日巡检，跳过就绪超时判定（sync_ready={last}）")
+
     if sb["daily"].get("status") != 200:
-        core.append("stockdb .15:7899 日K 端点不可达")
+        core.append("stockdb NAS:7899 日K 端点不可达")
     elif sb["minute"].get("status") != 200:
-        side.append("stockdb .15:7899 分钟K 端点不可达 (日K 端点正常)")
+        side.append("stockdb NAS:7899 分钟K 端点不可达 (日K 端点正常)")
 
     if integ:
         side.append(f"完整性扫描发现 {len(integ)} 个问题分区 (见下)")
@@ -447,14 +514,40 @@ def build_report(today: date, ready: bool, d: dict, m: dict) -> tuple[str, str]:
     )
     lines.append("")
 
+    # 一(补)、数据更新就绪信号
+    lines.append("## 数据更新就绪信号（.15 → NAS）")
+    lines.append("")
+    if rd.get("error"):
+        lines.append(f"- **读取失败**：{rd['error']}")
+    elif rd.get("ok"):
+        lines.append(f"- **今日已就绪**：sync_ready = `{rd['iso']}`")
+    else:
+        lines.append(f"- **今日未就绪**：sync_ready = `{rd.get('iso') or '无'}`")
+    if rd.get("age_hours") is not None:
+        lines.append(f"- 距上次就绪信号：{rd['age_hours']:.1f} 小时")
+    lines.append(
+        f"- 判定口径：交易日闭市（{MARKET_CLOSE_AT:%H:%M}）后 {READY_GRACE_HOURS} 小时内视为宽限期，"
+        f"超时未见当日信号判为「数据未更新」"
+    )
+    lines.append("")
+
     # 二、链路探针
     lines.append("## 二、数据链路探针")
     lines.append("")
     lines.append("| 链路 | 探针 | 结果 | 状态 |")
     lines.append("|---|---|---|---|")
+    # 数据更新就绪信号优先展示（源头是否把数据准备好了）
+    if rd.get("error"):
+        lines.append(f"| 数据更新就绪（.15:8000） | GET sync_ready.json | {rd['error']} | 缺口 |")
+    elif rd.get("ok"):
+        lines.append(f"| 数据更新就绪（.15:8000） | GET sync_ready.json | `{rd['iso']}` | 正常 |")
+    else:
+        lines.append(
+            f"| 数据更新就绪（.15:8000） | GET sync_ready.json | 未更新（`{rd.get('iso') or '无'}`） | 缺口 |"
+        )
     for label, key, name in (
-        ("stockdb 日K（.15:7899）", "daily", "GET 日k:600702"),
-        ("stockdb 分钟K（.15:7899）", "minute", "GET 分钟k:600702"),
+        ("stockdb 日K（NAS:7899）", "daily", "GET 日k:600702"),
+        ("stockdb 分钟K（NAS:7899）", "minute", "GET 分钟k:600702"),
     ):
         r = sb[key]
         if r.get("status") == 200:
