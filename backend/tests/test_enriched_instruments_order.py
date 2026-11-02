@@ -20,6 +20,7 @@ from pathlib import Path
 import polars as pl
 
 from app.indicators import pipeline
+from app.enriched_generation import EnrichedGenerationSnapshot
 from app.tickflow.repository import DataStore, KlineRepository
 
 _LATEST = "2026-01-15"
@@ -72,7 +73,14 @@ def _build_repo(
 
     monkeypatch.setattr(repo, "_latest_enriched_date_duckdb", lambda: date(2026, 1, 15))
     monkeypatch.setattr(repo, "_build_live_agg", lambda latest: None)
+    # v0.3.26 起读路径用区间版本快照 (get_enriched_generation_snapshot), 写路径
+    # 仍以 get_matrix_data_generation 做换代比对。两者必须给同一个 token, 否则
+    # _refresh_enriched_impl 会判「刷新期间数据换代」并丢弃缓存。
     monkeypatch.setattr(repo, "get_matrix_data_generation", lambda asset_type="stock": "gen")
+    monkeypatch.setattr(
+        repo, "get_enriched_generation_snapshot",
+        lambda asset_type="stock": EnrichedGenerationSnapshot("gen", "gen"),
+    )
 
     # compute 返回原始帧 (无 name/shares), 让 JOIN 成为唯一补全来源。
     def _fake_compute(df_hist, data_dir, instruments=None, historical_shares=None,
