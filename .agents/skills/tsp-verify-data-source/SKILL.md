@@ -85,8 +85,8 @@ TSP 的分类**只由维表决定**（`repository.py::resolve_asset_type`）：�
   可用环境变量 `LGDB_URL` 覆盖。
 - **`.15:7899` 返回 502 / 拒绝连接属预期**，不要据此判读「服务挂了」，也**不要**去启它 ——
   `stockdb-service` 计划任务已删除，`.15` 上没有 7899 的启动入口。
-- **NAS 7899 不通才叫故障**：`systemctl is-active stockdb` + 看
-  `/vol1/1000/appdata/stockdb/stockdb.service.log`。同步窗口内 NAS 的 stockdb 会被
+- **NAS 7899 不通才叫故障**：`systemctl is-active stockdb` + `journalctl -u stockdb -n 50 --no-pager`
+  （NAS 上是 systemd journal，**没有独立的 `.service.log` 文件**）。同步窗口内 NAS 的 stockdb 会被
   `nas_daily_sync.sh` 短暂停掉（演练约 12 秒），窗口内报 FAIL 属正常。
 
 ⚠️ **`ping` 100% 丢包 ≠ 主机挂了** —— Windows 默认禁 ICMP。判活用 TCP：

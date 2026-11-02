@@ -3,7 +3,7 @@
 """
 backfill_delisted.py — 一次性回填退市股票清单（749只）到远程 StockDB
 
-数据源：LGDB KV 服务 http://10.10.10.15:7899（HTTP GET 直查，无鉴权）
+数据源：LGDB KV 服务 http://10.10.10.10:7899（HTTP GET 直查，无鉴权）
 - 请求：?cmd=vals&t=退市&k1=all:  （注意 k1 必须是 "all:" 带冒号，实测 k1=all 返回空）
 - 返回：JSON 数组，749 个 6 位股票代码，**含重复**（同一 code 可能多条），去重后唯一 339 只
 
@@ -16,6 +16,7 @@ backfill_delisted.py — 一次性回填退市股票清单（749只）到远程 
 结束打印 count 总数，要求 = 749
 """
 import logging
+import os
 import time
 import urllib.parse
 
@@ -23,7 +24,7 @@ import requests
 
 log = logging.getLogger(__name__)
 
-LGDB_URL = "http://10.10.10.15:7899"
+LGDB_URL = os.environ.get("LGDB_URL", "http://10.10.10.10:7899")
 STOCKDB_URL = "http://10.10.10.10:8000"
 EXPECTED_COUNT = 339  # LGDB 原始 749 条含重复，去重后唯一 339 只
 

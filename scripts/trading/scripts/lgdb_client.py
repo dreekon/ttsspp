@@ -22,8 +22,12 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import requests
 
-LGDB_URL = os.environ.get("LGDB_URL", "http://10.10.10.15:7899")
-# 【2026-10-15 修正】LGDB 主源已从 .10:7899 迁至 .15:7899（10-14 用户指令）。
+LGDB_URL = os.environ.get("LGDB_URL", "http://10.10.10.10:7899")
+# 【2026-11-01 修正】读服务随主源回迁 NAS：LGDB 读端点由 10.10.10.15:7899 改回
+#   10.10.10.10:7899（.15 降为备份并已停服，实测 .15 返回 HTTP 502）。
+#   下方 LGDB_URL / LGDB_SDK_HOST 两处默认值同步更新；环境变量仍优先，
+#   备份机切回只需 export LGDB_URL=... 不用改代码。
+# 【2026-10-15 修正】LGDB 主源曾从 .10:7899 迁至 .15:7899（10-14 用户指令）。
 # 写路径不再走 SSH→远端 SDK（.15 是 Windows VM、SSH 不可达），改为 NAS 本机
 # python3 加载 pybao SDK，`stockdb.init(host='.15', port=7899)` 远程直连写入
 # （2026-10-15 实测 mset/set/delete 均可用；.15 HTTP 层仍只读）。
@@ -40,7 +44,7 @@ LGDB_SDK_DIR = os.environ.get(
     "LGDB_SDK_DIR",
     "/vol1/1000/appdata/stockdb/pybao",
 )
-LGDB_SDK_HOST = os.environ.get("LGDB_SDK_HOST", "10.10.10.15")
+LGDB_SDK_HOST = os.environ.get("LGDB_SDK_HOST", "10.10.10.10")
 LGDB_SDK_PORT = int(os.environ.get("LGDB_SDK_PORT", "7899"))
 
 
@@ -81,7 +85,7 @@ import traceback
 sys.path.insert(0, __SDK_DIR__)
 import stockdb
 
-# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁至 .15 后必须显式 init）
+# 直连 LGDB 主机（旧版默认连 localhost；LGDB 迁出本机后必须显式 init）
 rd = stockdb.init(host=__SDK_HOST__, port=int(__SDK_PORT__), socket_timeout=8)
 
 
@@ -309,10 +313,11 @@ class LgdbClient:
 
     def _run_remote(self, payload: Dict[str, Any]) -> Any:
         """SDK 写/删：SSH 到 NAS（SDK 所在主机），由 NAS python3 加载 pybao SDK
-        并 `stockdb.init(host=.15)` 远程直连 LGDB 执行写入。
+        并 `stockdb.init(host=<LGDB_SDK_HOST>)` 远程直连 LGDB 执行写入。
 
-        旧实现连接的 .10:7899 已于 2026-10-14 删除；.15 是 Windows VM 无法 SSH，
-        但 SDK init() 支持远程 host 参数（2026-10-15 实测 mset/set/delete 可用）。
+        沿革：2026-10-14 旧实现连接的 .10:7899 曾被删除，主源迁至 .15（Windows VM，
+        SSH 不可达，但 SDK init() 支持远程 host 参数，2026-10-15 实测 mset/set/delete
+        可用）；2026-11-01 读服务随主源回迁 NAS，SDK 直连目标随之改回 .10:7899。
         payload {"op": "set"|"mset"|"delete", ...}，返回值结构与旧版一致。
         """
         source = _REMOTE_SOURCE_TEMPLATE.replace(

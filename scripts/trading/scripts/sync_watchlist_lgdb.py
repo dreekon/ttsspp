@@ -6,7 +6,7 @@
 (~/Library/Containers/cn.com.10jqka.macstockPro/Data/Documents/cloud_store/
  blockstock_*/public/*.dat, 二进制 plist, 客户端运行期间分钟级刷新)。
 
-写入: LGDB (10.10.10.15:7899) 表 `同花顺自选`,
+写入: LGDB (10.10.10.10:7899) 表 `同花顺自选`,
 key = group_id:code, value = {group_id, group_name, code, updated_at}。
 全量替换语义: 写入最新导出(同 key 覆盖), 再删除已从客户端消失的旧 key
 (防止移出的股票残留)。--keep-stale 可跳过删除。

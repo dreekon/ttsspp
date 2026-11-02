@@ -128,6 +128,30 @@ TSP 当前接入了 **5 个数据源** + **1 个外部候选**。下表是「**�
 
 > 🔴 **红线**：绝不能拿 LGDB 的 `close` 覆盖 TSP 的 `close`，否则除权日之前所有 MA/MACD/BOLL 上移 2.37%，15 年历史断层。
 
+#### 3.1.1 「前复权对不对」的验证方法（别用 `close == raw_close` 判）
+
+**`close == raw_close` 只在「最后一个除权事件之后」成立**，拿它当一致性判据会得出相反结论：
+
+| 分区 | 总行数 | `close != raw_close` |
+| :--- | :-: | :-: |
+| 2026-10-30（末日） | 5570 | **0**（000001.SZ 末次除权 2026-09-24，因子已退化为 1） |
+| 2026-10-19 | 5838 | 130 |
+| 2021-11-17 | 4695 | 3761 |
+
+末日恰好相等是**设计结果，不是一致性证明**。
+
+**正确判据**：`close == raw_close / prod(ex_factor where trade_date > D)`。实测 2015-06-15 / 2021-11-17 / 2026-10-19 三个跨年代分区，最大相对误差 **0.000000%**。抽查 000001.SZ 2000-01-04：`prod(事件>D)=5.821094` → `1/5.821094=0.1717890`，`raw_close=18.29` → `close=18.29/5.821094=3.1420209`，与磁盘值 3.14202093 吻合。
+
+> ⚠️ `adj_factor.ex_factor` 是**非累积**单次事件因子，前复权要按 `D` 之后所有事件连乘。当累积因子当单次用会得到荒谬的复权价。
+
+#### 3.1.2 `pre_close` 与「前一日 close」的差 ≠ 错
+
+`kline_daily_ext.pre_close` 是**已按当日除权调整**的前收，直接拿它与前一交易日的 `close` 比会看到偏差：
+
+**实测 2026-10-30**：5520 行可比对，**11 行不相等**（000728/000807/000958/002249/002941/300788/301003/601878/603630/688409 等）。这 11 行**全部**在 `adj_factor` 里有 2026-10-30 的除权事件（派息 0.05~0.887 元）。按 `前收×(1+送股)−派息` 复算后**偏差 0**。
+
+> 判据：`pre_close != prev_close` 时先查当日 `adj_factor`，**别当数据错误**。不查就报「口径不一致」是误报。
+
 ### 3.2 LGDB 自身矛盾（已验证）
 
 LGDB 的 `close` 是不复权，但 `pre_close` 是**复权后**的。
@@ -530,8 +554,13 @@ curl -H "Cookie: $COOKIE" http://127.0.0.1:8888/api/settings/data-sources
 
 | 声称 | 实际 | 位置 |
 | :--- | :--- | :--- |
-| 存在 `services/gtimg_realtime.py` | **文件不存在**，2026-10-26 已删除（重复劳动，少做 688 单位修正）。ETF 实时实际走 `quote_service._fetch_etf_realtime_via_bridge()` | `docs/data-structure.md` §一 |
-| 「ETF 已覆盖全市场 2085/2152 只」 | 与 `AGENTS.md` 的「只接 S10 池 11 只、`etf_symbol_count=0`」矛盾。按代码路径判断，桥已覆盖全市场，AGENTS.md 那条判断过期 | `docs/data-structure.md` vs `AGENTS.md` |
+| 存在 `services/gtimg_realtime.py` | **文件不存在**，2026-10-26 已删除（重复劳动，少做 688 单位修正）。ETF 实时实际走 `quote_service._fetch_etf_realtime_via_bridge()` | `docs/data-structure.md` §一（**2026-11-02 已改正**） |
+| 「ETF 已覆盖全市场 2085/2152 只」 | 分母 2152 是 2026-10-26 旧值（现维表 2267）；分子 2085 连显式口径都不是。且覆盖率有 A/B/C 三档口径不能混用 | `docs/data-structure.md` §一（**2026-11-02 已改为三档口径说明 + 指向探针**） |
+| `AGENTS.md` 探活写 `curl :8888/api/health` | 该路径**没有对应路由**，落到 SPA 兜底 `main.py:766` 的 `/{full_path:path}` → 返 **200 + text/html**。`curl -f` 会把它当成功，**即使后端已挂**。真端点是 `GET /health`（200 + application/json + version）。讽刺的是 `main.py:579` 的 `AUTH_WHITELIST_EXACT` 里列了 `/api/health` | `AGENTS.md` L28（**待修**） |
+| 「前端 N 个 API 调用，100% 有后端路由」 | 静态路径提取得 241 条唯一模板，**其中 1 条无后端路由**：`api.watchlistQuotes` → `/api/watchlist/quotes`（带 cookie 实测返 200 但 body 是 SPA 的 index.html）。该方法是**上游自带死代码**——无任何组件调用，v0.3.25 上游也有，非二开引入 | `frontend/src/lib/api.ts:3598` |
+| 「`etf_symbol_count` 恒为 0」 | 已失效：`quote_service.py:964` 赋 `len(etf_records)`，生产路径 A 口径下非 0，且随桥抖动而变 | `docs/data-structure.md` §六（**2026-11-02 已改正**） |
+
+> 判「某路径是不是真端点」的通用方法：`curl -o /dev/null -w '%{content_type}'`。返 `text/html` 就是 SPA 兜底，不是端点——**状态码 200 不能作为判据**。
 
 ---
 

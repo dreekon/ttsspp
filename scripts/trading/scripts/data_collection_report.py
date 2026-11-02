@@ -69,7 +69,7 @@ def get_db_count(table, d):
     return 0
 
 
-LGDB_HOST = os.environ.get("LGDB_HOST", "10.10.10.15:7899")
+LGDB_HOST = os.environ.get("LGDB_HOST", "10.10.10.10:7899")
 
 
 def recent_trading_days(n=3, end=None):
@@ -236,7 +236,7 @@ def main():
         reachable, detail = probe_lgdb()
         lines.append("   诊断: " + detail)
         if not reachable:
-            lines.append("   [修复] LGDB 端点不通，先查 10.10.10.15:7899 上的 stockdb 进程/端口")
+            lines.append("   [修复] LGDB 端点不通，先查 10.10.10.10:7899 上的 stockdb 进程/端口")
         else:
             lines.append("   [说明] 端点可达但表未更新 = 上游同步未跑，不是查询侧问题")
     lines.append("")

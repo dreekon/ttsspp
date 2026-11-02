@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "updatedAt": "2026-11-01",
+  "dshSession": {
+    "sessionId": "tsp-ops-session-a",
+    "title": "TSP 运维定时任务-A",
+    "cwd": "/Users/admin",
+    "permission": "danger-full-access"
+  },
+  "wecomTarget": "wecom:woJjdZUAAANWp5DaiX0wagxHoPPngQGA",
+  "tasks": [
+    {
+      "n": 1,
+      "title": "TSP-系统健康检查",
+      "kind": "script",
+      "script": "/Users/admin/.hermes/scripts/system_health_check.sh",
+      "cron": "30 16 * * 1-5",
+      "timeZone": "Asia/Shanghai",
+      "hermesJobId": "7c8efa44a453",
+      "hermesState": "paused"
+    },
+    {
+      "n": 2,
+      "title": "TSP-SKILL机械检测",
+      "kind": "script",
+      "script": "/Users/admin/.hermes/scripts/cleanup_skills.sh",
+      "cron": "0 3 */3 * *",
+      "timeZone": "Asia/Shanghai",
+      "hermesJobId": "dc55e3cefda3",
+      "hermesState": "paused"
+    },
+    {
+      "n": 3,
+      "title": "TSP-周日雷达周报",
+      "kind": "agent",
+      "cron": "0 21 * * 0",
+      "timeZone": "Asia/Shanghai",
+      "hermesJobId": "9010bca25379",
+      "hermesState": "paused"
+    },
+    {
+      "n": 4,
+      "title": "TSP-Skill深度分析",
+      "kind": "agent",
+      "cron": "30 3 */3 * *",
+      "timeZone": "Asia/Shanghai",
+      "hermesJobId": "d821e0832ae1",
+      "hermesState": "paused"
+    },
+    {
+      "n": 5,
+      "title": "TSP-记忆Skill过期审计",
+      "kind": "script",
+      "script": "/Users/admin/.hermes/scripts/memory_skill_audit.py",
+      "cron": "20 4 */3 * *",
+      "timeZone": "Asia/Shanghai",
+      "hermesJobId": "6c18e9c72d47",
+      "hermesState": "paused"
+    },
+    {
+      "n": 6,
+      "title": "TSP-记忆Skill语义复核",
+      "kind": "agent",
+      "cron": "10 7 */3 * *",
+      "timeZone": "Asia/Shanghai",
+      "hermesJobId": "a7f60a3b2551",
+      "hermesState": "paused"
+    },
+    {
+      "n": 7,
+      "title": "TSP-日志轮转",
+      "kind": "script",
+      "script": "/Users/admin/.hermes/scripts/tsp_rotate_logs.sh",
+      "cron": "10 6 * * *",
+      "timeZone": "Asia/Shanghai",
+      "hermesJobId": "e3a5353b069b",
+      "hermesState": "paused"
+    }
+  ],
+  "rollback": {
+    "hermes": "hermes cron resume <jobId>   # 逐个恢复 7 个 job",
+    "dsh": "python3 scripts/ops/dsh_schedule_migrate.py delete-task --title <标题>",
+    "note": "Hermes 侧是可恢复的 pause，不是删除；DSH 侧删除后需重跑 migrate 重建"
+  }
+}

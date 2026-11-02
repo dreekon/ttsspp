@@ -42,8 +42,11 @@ facts:
     probe: path
     verified_at: "2026-10-20"
   tsp.repo.branch:
-    value: "port/nas-a-tier"
-    probe: none
+    value: "main-custom"
+    probe: command
+    command: "git -C /Users/admin/projects/tsp branch --show-current"
+    verified_at: "2026-11-02"
+    note: "2026-11-02 实测。历史名 port/nas-a-tier → upstream/v0.3.17 → 现 main-custom。**分支名不含版本号**，判版本只看 VERSION / git describe --tags。此前 probe=none + 陈旧值导致该字段两个月无人发现漂移，曾让多个 agent 误判项目仍在 v0.3.17。"
   tsp.git.upstream:
     value: "https://github.com/shy3130/tick-stock-panel.git"
     probe: none
@@ -67,6 +70,37 @@ facts:
     value: "10.10.10.10"
     probe: tcp_port
     port: 22
+  lgdb.bridge:
+    value: "http://10.10.10.10:3021/health"
+    probe: http
+    verified_at: "2026-11-01"
+    note: "LGDB 适配层桥 (bridge.py, root 进程, 代码不在本仓库)。TSP 实际调用这一层而非直连 7899。端点 /daily /minute /adj_factor /moneyflow /realtime /health, 必须 POST + symbols/start_time/end_time (GET 返 404)。2026-11-01 实测 /health 返 lgdb_connected=true。"
+  eltdx.gateway:
+    value: "http://127.0.0.1:8775/health"
+    probe: http
+    verified_at: "2026-11-02"
+    note: "eltdx(通达信) 本地网关, 唯一 import eltdx 的进程, launchd com.tickflow.tsp.eltdx 常驻。端口**必须是 8775**: 8765 被 Hermes(hermes_feishu_card.runner) 占用且会返回它自己的 /health, 照方案原稿填 8765 会测到别人。端点 /health /limit-board?date=YYYYMMDD /market-mood?date=YYYYMMDD, date 一律必填(防回补跨分区污染)。改端口要同步改 plist 与两张 ext_data 表的 config.json url。backend 永不 import eltdx(Non-Commercial 许可 + Mach-O x86_64 原生库 + import 即连通达信)。"
+  data_source.eltdx_tables:
+    value: "data/ext_data/ext_limit_board + data/ext_data/ext_market_mood"
+    probe: path
+    verified_at: "2026-11-02"
+    note: "两张 eltdx 扩展表(通道 B, PullScheduler 每日 18:40/18:42)。数据边界不同: 涨停明细可回溯到 2015 年, 市场情绪汇总**只有 2019-10-28 起**(更早网关返 404, 回补会每天一个失败)。limit_type 实测 0=跌停/1=涨停/3=炸板。ext_limit_board 有 symbol 列故去重键是 symbol; ext_market_mood 是 market_level 表无 symbol, 去重键退化成首列 date —— 加字段时不要动首列。"
+  data_source.routing:
+    value: "/Users/admin/projects/tsp/data/user_data/preferences.json"
+    probe: path
+    verified_at: "2026-11-01"
+    note: "当前生效的数据源路由读自该文件: daily=fuyao, adj_factor=fuyao, realtime=fuyao, financial=fuyao, minute=lgdb, full_minute=lgdb。对应能力注册表见 backend/app/data_providers/capabilities.py 的 CAPABILITY_REGISTRY (7 项: daily/adj_factor/realtime/minute/depth5/financial/full_minute)。已知问题: full_minute 指向 lgdb 语义不匹配 (当日恒空)。"
+  data_source.etf_instruments_count:
+    value: 2267
+    probe: command
+    command: "backend/.venv/bin/python -c \"import polars as pl;print(pl.read_parquet('/Users/admin/projects/tsp/data/instruments_etf/instruments_etf.parquet').height)\""
+    verified_at: "2026-11-01"
+    note: "ETF+LOF 合并维表行数 (2026-10-23 LOF 并入 instruments_etf)。2026-11-01 实测 gtimg 实时对这批返回 2219 只有效 (字段完整率 100%, 0 失败), 差额 48 只为退市/暂停, 非能力缺失。"
+  data_source.fuyao_api_key:
+    value: "/Users/admin/projects/tsp/data/user_data/secrets.json"
+    probe: path
+    verified_at: "2026-11-01"
+    note: "fuyao 插件密钥存在 (该文件含 fuyao_api_key, 值勿外传)。tdxquant 的 TDXQUANT_API_KEY **未配置** → 该插件灰显不可切换, 五档盘口当前无源。stocksdk 需 Node 运行时且 Docker 默认不打包 (INCLUDE_STOCKSDK=0)。"
   workbuddy.automations.active:
     value: 1
     probe: command
@@ -78,15 +112,17 @@ facts:
     command: "crontab -l 2>/dev/null | grep -vc '^#' || echo 0"
     verified_at: "2026-10-20"
   hermes.cron.total:
-    value: 7
+    value: 8
     probe: command
     command: "python3 -c \"import json,os;d=json.load(open(os.path.expanduser('~/.hermes/cron/jobs.json')));j=d.get('jobs',d);print(len(j))\" 2>/dev/null || echo -1"
-    verified_at: "2026-10-23"
+    verified_at: "2026-11-01"
+    note: "2026-11-01 DSH 迁移后为 8 个（原 7 个 + 后续新增 1 个），全部 pause（enabled=false），已由 DSH 原生 schedule 接管。恢复用 hermes cron resume <id>，不手改 jobs.json。"
   hermes.cron.enabled:
-    value: 7
+    value: 0
     probe: command
     command: "python3 -c \"import json,os;d=json.load(open(os.path.expanduser('~/.hermes/cron/jobs.json')));j=d.get('jobs',d);i=list(j.values()) if isinstance(j,dict) else j;print(sum(1 for x in i if x.get('enabled')))\" 2>/dev/null || echo -1"
-    verified_at: "2026-10-23"
+    verified_at: "2026-11-01"
+    note: "0 = 8 个 job 全部 pause（迁 DSH 后刻意停用）。这里不是故障：Hermes cron 只做跨进程运维监控，业务调度归 TSP APScheduler。"
   workbuddy.automations.undeleted:
     value: 1
     probe: command

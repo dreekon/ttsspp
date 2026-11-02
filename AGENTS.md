@@ -23,30 +23,38 @@
 | 项 | 值 / 命令 |
 | :--- | :--- |
 | 真源 | `10.10.10.3`（macOS nuc10，黑苹果 Intel i7-10710U / 32GB）`/Users/admin/projects/tsp` |
+| **当前版本** | **以 `cat VERSION` 为准**。分支名 `main-custom` **不含版本号**（2026-11-01 前叫 `upstream/v0.3.17`，名字是 10-26 创建时的历史残留，曾被误判成「项目还在 v0.3.17」）。判断版本只看 `cat VERSION` / `git describe --tags` |
 | 判活 | `launchctl print gui/$(id -u)/com.tickflow.tsp`（**`launchctl list \| grep tickflow` 查不到属正常**） |
 | 重启 | `launchctl kickstart -k gui/$(id -u)/com.tickflow.tsp`，等 `curl :8888/api/health` 返 200（enriched 重算 4~10s） |
 | 跑测试 | `cd backend && uv run --quiet --with pytest --with pytest-asyncio python -m pytest tests -q`（**venv 内无 pytest**） |
-| 前端构建 | `pnpm install && pnpm build`；类型检查 `npx tsc --noEmit` |
+| 前端构建 | **必须 `cd frontend`** 再 `pnpm install && pnpm build`；类型检查 `npx tsc --noEmit`。**仓库根的 `package.json` 只有占位 `test` 脚本，在根跑 `pnpm build` 会报 `Command "build" not found`**，且 `pnpm install` 会在根生成 `package.json`/`pnpm-lock.yaml` 两个垃圾文件 |
 | 日志 | `data/tsp-stdout.log` / `data/tsp-stderr.log` |
 | 登录 | `POST /api/auth/login` 换 cookie `tf_session`；明文 token 在 `data/user_data/auth.json`→`sessions`。**失败 5 次锁 IP 5 分钟** |
 
 ## 数据源一句话分工
 
-| 数据 | 来源 |
-| :--- | :--- |
-| 股票实时行情 | fuyao（aicubes.cn） |
-| **ETF/LOF 实时价** | **gtimg**（qt.gtimg.cn）—— fuyao 快照只含股票、TickFlow 是 Free 档，两者都拿不到。**当前只接了 S10 池 11 只，全市场 ETF 实时仍缺**（`etf_symbol_count=0`） |
-| 基金净值 | **本地** `data/fund_nav/part.parquet`（LGDB 回退） |
-| 股票日K/复权/财务 | fuyao dump |
-| 分钟K | gtimg 盘中 + LGDB 盘后（北交所无官方 OHLC，只有 buffer 合成） |
-| **ETF 日K（历史）** | **LGDB 回补脚本**（`lgdb_backfill_lof_etf.py`，2005 起 5264 分区）—— **不是 TickFlow**；当日盘中无 ETF 日K |
+> 2026-11-01 实测复核。**易变计数不要写死在本表**——覆盖只数会变，以 `docs/agent-facts.yaml` 与实测为准。
+
+| 数据 | 来源 | 备注 |
+| :--- | :--- | :--- |
+| 股票实时行情 / 日K / 复权 / 财务 | **fuyao**（aicubes.cn，同花顺官方 API） | 走插件路由 `backend/app/plugins/fuyao/`；密钥 `FUYAO_API_KEY` 已配 |
+| **ETF/LOF 实时价** | **gtimg**（qt.gtimg.cn） | fuyao 快照只含股票、TickFlow 是 Free 档，两者都拿不到。**已覆盖全市场**：2026-11-01 实测维表 2267 只 → gtimg 返回 2219 只有效（字段完整率 100%，0 失败），差额为退市/暂停非能力缺失。实现 `services/gtimg_realtime.py` |
+| 分钟K（股票） | gtimg 盘中 + LGDB 盘后 | 北交所无官方 OHLC，只有 buffer 合成（判缺口看 `source` 不看行数） |
+| 分钟K（ETF/LOF） | gtimg | `kline_etf_minute/` |
+| **ETF 日K（历史）** | **LGDB 回补脚本**（`lgdb_backfill_lof_etf.py`） | **不是 TickFlow**；当日盘中由 `intraday_persist.py` 分钟聚合写 `gtimg_agg`，次日转正 |
+| 历史日K / 净值 / 板块 / 情绪 等 | **LGDB**（NAS `10.10.10.10:7899`，TSP 唯一读源，经 `3021` 适配层） | 端点真源 `services/lgdb_endpoint.py`，**新增取数代码从这里取** |
+| 五档盘口 | **tdxquant**（通达信 TdxAiData） | 需 `TDXQUANT_API_KEY`，**当前未配置 → 灰显不可切换** |
+| 交易日历 | 通达信日历 → `data/trading_calendar/` | 独立表，服务 `backend/app/services/trading_calendar.py` |
+
+**当前生效路由**（`data/user_data/preferences.json`）：`daily`/`adj_factor`/`realtime`/`financial` → fuyao；`minute`/`full_minute` → lgdb。
+注意 `full_minute` 指向 lgdb 语义有问题（当日恒空），见遗留待办。
 
 ## 需要细节时读这些
 
 | 想知道什么 | 读哪里 |
 | :--- | :--- |
 | **数据结构、字段口径、gtimg/LGDB 接口细节、本地目录布局、净值表结构** | **[`docs/data-structure.md`](docs/data-structure.md)** |
-| 开放面到底有哪 65 个端点 | `curl "http://127.0.0.1:8888/api/openapi.json?tier=a"`（**规则表是唯一契约源**） |
+| 开放面有哪些端点 | `curl "http://127.0.0.1:8888/api/openapi.json?tier=a"`（**规则表是唯一契约源**；端点数会随二开增长，别在文档里写死数字——2026-11-01 实测 77） |
 | 网关 scope 规则 | `backend/app/services/api_gateway.py` 的 `_RULES` |
 | LGDB 表名与字段定义 | `scripts/trading/scripts/lgdb_schema.py` |
 | 二开变更历史与回滚方式 | `docs/secondary-development-changelog.md` |
@@ -61,6 +69,6 @@
 - 🔴 **开放面加规则必须用全路径，不能用前缀**。匹配语义是 `path == prefix or path.startswith(prefix + "/")`，写 `/api/s10` 会连带放开 `/api/s10/config` 这种写端点。契约快照测试 `tests/test_openapi_contract.py` 会拦下无意识变更。
 - 🔴 **归档/删除脚本前必须全仓 grep 引用**。删任务 ≠ 只删注册，还要删调用点。
 - 🔴 **`git read-tree --reset -u` / `checkout -- .` / `stash drop` 前必须 `tar czf` 备份**（曾静默丢 5 个已改文件）。
-- 🔴 **不要在 NAS（10.10.10.10）改代码**。那里只是 5.0G 回滚副本，服务已 inactive。
-- 🔴 **`app/services/**` 不得新增反向 `import app.api`**。守卫是「只禁新增」棘轮，不是清零（上游自有 4 处倒挂）。
+- 🔴 **不要在 NAS（10.10.10.10）改代码**。那里是**数据读服务 + 采集端**（stockdb 7899 / 桥 3021），代码真源只有本机 `/Users/admin/projects/tsp`；NAS 上无 TSP 服务单元（2026-11-01 实测 `tsp` unit 不存在、旧的 `/vol1/1000/appdata/tsp` 副本已清理）。
+- 🔴 **`app/services/**` 不得新增反向 `import app.api`**。守卫是「只禁新增」棘轮，不是清零（上游自有 **5 处**倒挂，见 `tests/test_layering_no_service_to_api.py` 的 `ALLOWLIST`：v0.3.9 的 4 处 + v0.3.24 新增 `quote_service → api.regime`）。
 - 🔴 **全路径 vs 前缀、当日键、polars 按位置对齐** —— 这三个坑的具体机理见 `docs/data-structure.md` 与 `.workbuddy/memory/MEMORY.md`，改数据代码前先看。

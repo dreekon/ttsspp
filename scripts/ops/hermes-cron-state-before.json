@@ -1,0 +1,58 @@
+{
+  "6b2b23bccf68": {
+    "enabled": true,
+    "name": "长任务进度watchdog（5分钟，有变化才报）",
+    "no_agent": true,
+    "schedule_display": "*/5 8-23 * * *",
+    "script": "longtask_watchdog.sh"
+  },
+  "6c18e9c72d47": {
+    "enabled": true,
+    "name": "记忆/Skill 过期审计(L1机械)",
+    "no_agent": true,
+    "schedule_display": "20 4 */3 * *",
+    "script": "memory_skill_audit.py"
+  },
+  "7c8efa44a453": {
+    "enabled": true,
+    "name": "系统健康检查（每日16:30）",
+    "no_agent": true,
+    "schedule_display": "30 16 * * 1-5",
+    "script": "system_health_check.sh"
+  },
+  "9010bca25379": {
+    "enabled": true,
+    "name": "周日雷达周报",
+    "no_agent": false,
+    "schedule_display": "0 21 * * 0",
+    "script": null
+  },
+  "a7f60a3b2551": {
+    "enabled": true,
+    "name": "记忆/Skill 语义复核(L2智能)",
+    "no_agent": false,
+    "schedule_display": "10 7 */3 * *",
+    "script": null
+  },
+  "d821e0832ae1": {
+    "enabled": true,
+    "name": "Skill深度分析(3天一次)",
+    "no_agent": false,
+    "schedule_display": "30 3 */3 * *",
+    "script": null
+  },
+  "dc55e3cefda3": {
+    "enabled": true,
+    "name": "SKILL 机械检测(3天一次)",
+    "no_agent": true,
+    "schedule_display": "0 3 */3 * *",
+    "script": "cleanup_skills.sh"
+  },
+  "e3a5353b069b": {
+    "enabled": true,
+    "name": "TSP 日志轮转（每日06:10）",
+    "no_agent": true,
+    "schedule_display": "10 6 * * *",
+    "script": "tsp_rotate_logs.sh"
+  }
+}

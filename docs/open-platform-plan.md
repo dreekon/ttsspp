@@ -159,6 +159,24 @@
 - **日期**: 全部 `YYYY-MM-DD` / ISO 时间戳, 北京时间口径（与内部一致, 不做时区换算）。
 - **金额单位**: 元; 比例: 百分数数值（与各域现状一致, 契约文档逐一标注, 不强行统一）。
 
+### 5.8 规则表的两处必须知道的行为（2026-11-02 实测）
+
+**规则表分两张，不是一张**：`api_gateway._RULES`（全路径/前缀 + 方法）与 `_SUFFIX_RULES`（**后缀**匹配，仅 `POST …/ingest → write:ext`，限定在 `/api/ext-data/` 下）。说「规则条数」时要说明是否含后缀表。
+
+**「无越权」不能简单下结论，得分三种情况**（对 `app.main:app` 全部 405 个 `/api` method×path 逐个跑 `required_scope` 并回溯命中规则实测）：
+
+| 情况 | 实测 | 是否有问题 |
+| :--- | :--- | :--- |
+| 写端点被 **GET 规则**连带放开 | **0 条** | ✅ 红线守住（`/api/s10` 只开 `/premium`，`/api/s10/config` 的 GET/POST 均 `None`） |
+| 写端点被**显式同方法规则**放开 | 15 条 | ✅ 有意为之（`run:backtest` / `write:config` / `push:wb`） |
+| 写端点被**通配 `*` 规则**放开 | 11 条，全在 `/api/paper` 下 | ⚠️ 设计如此，但表述上不能叫「零通配」 |
+
+那 11 条来自 `("*", "/api/paper", "paper:trade")`（`api_gateway.py:91` 注释：「模拟盘全部（读+写一体，单一 scope 简化心智）」），含 `POST /api/paper/settings`、`/rebuild`、`/freeze`、`DELETE /api/paper/account` 等。**paper 是模拟盘、不碰真钱，故用一个 scope 统管读写**；但这意味着**授予 `paper:trade` 即等于授予模拟盘全部写权限**，分享 Token 时须知道这一点。
+
+另注：`POST /api/definitions/smoke` 与 `POST /api/backtest/position-policies/validate` 是 POST 却挂 `read:analysis` —— 两者都是**不落盘的预检/冒烟**，无副作用。
+
+**前缀连带是常态，不是例外**：实测 83 个开放操作里 **43 个**靠前缀连带放开（`/api/regime/*`、`/api/strategies/*`、`/api/ext-data/{id}/*`、`/api/paper/*` 等）。这是「规则表按域分组」的正常结果，真正要盯的只有一条：**该前缀下有没有写端点被只读 scope 捞走**——上表第一行即为此而设。
+
 ## 6. 分期路线
 
 ### V1 开门（Token + 护栏 + 最小契约）— 建议立即

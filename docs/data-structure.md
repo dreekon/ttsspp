@@ -2,7 +2,7 @@
 
 > **用途**：`AGENTS.md` 只留指引，本文承载「改数据相关代码时才需要」的细节。
 > **维护责任**：改动数据源、字段口径、本地布局后**必须同步本文**，否则 agent 会按过期文档写错代码。
-> **最后核对**：2026-10-23（对应 TSP v0.3.12）。
+> **最后核对**：2026-11-02（对应 TSP v0.3.25）。
 > 易变值（数量/版本/端口）真源是 `docs/agent-facts.yaml`，本文不重复登记，只讲结构与口径。
 
 ---
@@ -12,12 +12,14 @@
 | 数据 | 来源 | 覆盖 | 说明 |
 | :--- | :--- | :--- | :--- |
 | 股票实时行情 | **fuyao**（aicubes.cn） | 5578 只 | 盘中只推活跃/大盘股（约 1432 只），中小盘 4131 只靠盘后 dump 补齐 |
-| ETF/LOF 实时价 | **gtimg**（qt.gtimg.cn） | **2085 / 2152 只** | 2026-10-26 起已覆盖全市场（之前只有 S10 池 11 只）。实现：`services/gtimg_realtime.py` ← 待切到桥 `/realtime`，见 §三 适配层 |
+| ETF/LOF 实时价 | **gtimg**（qt.gtimg.cn），经桥 `10.10.10.10:3021/realtime` | 见下方「ETF 实时覆盖三档口径」 | fuyao 快照不含 ETF（见硬边界 1）、TickFlow Free 档拿不到 → 只能走 gtimg。桥自 v1.3.0 起实时主源即 gtimg。实现 `quote_service._fetch_etf_realtime_via_bridge()`（**不是** `services/gtimg_realtime.py`，该文件 2026-10-26 已删且从未提交过） |
 | 基金净值 | **本地** `data/fund_nav/part.parquet` | 15 只（S8 池） | LGDB 回退；上游 eastmoney |
 | 股票日K / 复权 / 财务 | fuyao dump | 全市场 | |
 | 分钟K / 全量分钟 | gtimg 盘中 + LGDB 盘后 | 沪深 5216 只 | 北交所 352 只只有 buffer 合成，无官方 OHLC |
 | **ETF 日K（历史）** | **LGDB 回补**（`services/lgdb_backfill_lof_etf.py`） | 2005-02-23 起，5264 分区，1699 只 | volume = 手（LGDB 股 ÷100 round）；**不是 TickFlow** |
 | **ETF 日K（当日盘中）** | 无 | — | 回补只写历史，盘中当日不更新 |
+| **涨停/跌停/炸板明细** | **eltdx**（通达信），经网关 `127.0.0.1:8775/limit-board` | 2016 起全市场 | 表 `data/ext_data/ext_limit_board/`。含涨停原因、封单额、连板高度、炸板次数。**TSP 其它源都没有**（fuyao/TickFlow/LGDB 均无） |
+| **市场情绪（涨跌家数 + 最热概念）** | **eltdx**，经网关 `127.0.0.1:8775/market-mood` | **2019-10-28 起** | 表 `data/ext_data/ext_market_mood/`。边界日之前通达信无此汇总，网关返 404 |
 
 ### 两条硬边界（实测确认，不必再试）
 
@@ -25,6 +27,22 @@
 2. **TickFlow 当前 Free 档**。任何实时行情调用直接抛 `PermissionError: 免费服务不支持实时行情数据`。只有 `adj_factor` / `financial` / `kline.daily.*` 可用。
 
 **推论**：ETF/LOF 的盘中价只能走 gtimg。这不是设计选择，是唯一可行路径。
+
+### ETF 实时覆盖：三个口径不能混用（2026-11-02 实测）
+
+**同一个「ETF 覆盖率」有三个不同数字，混用会导致误判。** 分母恒为 ETF/LOF 维表行数，差别全在分子怎么取：
+
+| 口径 | 请求 | 语义 | 用途 |
+| :--- | :--- | :--- | :--- |
+| **A 生产路径** | `GET /realtime`（不带 symbols） | 桥返回全市场默认快照（含股票，~7700 条），与维表求交 | **这才是用户实际看到的数**。`provider.get_realtime()` 无参即走这条 |
+| **B 显式分批** | `POST /realtime` + 500 只/批遍历维表 | 按维表逐只点名查询 | 覆盖率上限，但生产代码不走 |
+| **C 真缺** | A、B 都取不到 | 认购款/新发等桥侧无行情的标的 | 唯一可归因「非能力缺失」的部分 |
+
+`B − A` 是「桥默认列表未收录但有行情」的标的，**不能用「退市/暂停」解释**：实测缺口里含 158036（卫星ETF华夏）、158037、158040 等活跃新 ETF，它们 10-23~10-30 的 `kline_etf_daily` 连续有数据。
+
+> ⚠️ **A 口径是脆弱成功**：`_fetch_etf_realtime_via_bridge()` 在桥返回 0 条命中时只打 `logger.warning("桥 /realtime 本轮 ETF 命中 0 条…疑似接口异常")` 然后 `return []`，整轮行情继续但不含 ETF。实测出现过连续 3 次 502（gtimg 整批失败后回退到已停用的 vibe 8910）后才 200。**排查「ETF 价格不动」先看这条日志，它不会变成红色错误。**
+
+当前值以 `docs/agent-facts.yaml` 的 `data_source.etf_instruments_count` 探针为准；本文不写死数字（口径本身才是长期有效的信息）。
 
 ### ETF 日K 的来源澄清（2026-10-23 纠错）
 
@@ -234,16 +252,16 @@ data/
 ├── kline_daily/              股票日K原始       date=YYYY-MM-DD/part.parquet
 ├── kline_daily_enriched/     股票日K含约60指标  ← 页面/策略主要读这个
 ├── kline_daily_ext/          股票日K扩展字段 (pre_close/pct_chg/pe_ttm/pb/total_mv…)
-├── kline_etf_daily/          ETF 日K原始 (2005 起 5265 分区; 9 列含 source)
+├── kline_etf_daily/          ETF 日K原始 (2004 起; 列签名 3 种, 见 §六)
 ├── kline_etf_enriched/       ETF 日K含指标
-├── kline_etf_daily_ext/      ETF/LOF 扩展字段 (3099 分区, 2014 起, 2084 只)
+├── kline_etf_daily_ext/      ETF/LOF 扩展字段 (2014 起; 列签名 2 种, 见 §六)
 ├── ~~kline_fund_daily_ext/~~  已废弃 2026-10-23 → 数据并入 kline_etf_daily_ext
 ├── kline_index_daily/        指数日K
 ├── kline_index_enriched/     指数日K含指标
 ├── kline_minute/             分钟K (symbol/datetime/OHLC/volume/amount/source)
 ├── fund_nav/part.parquet     基金净值 (code/date/nav/acc_nav/source/created_at)  ← 2026-10-23 新建
 ├── instruments/instruments.parquet            股票维表
-├── instruments_etf/instruments_etf.parquet    ETF 维表 (1759 只)
+├── instruments_etf/instruments_etf.parquet    ETF/LOF 维表
 ├── instruments_index/                         指数维表
 ├── adj_factor/ adj_factor_etf/                复权因子
 ├── ext_data/ext_gn_ths/  ext_hy_ths/          同花顺概念/行业分类 (snapshot)
@@ -252,7 +270,9 @@ data/
 └── user_data/                secrets.json / api_tokens.json / auth.json / preferences.json
 ```
 
-**分区规范**：除 `fund_nav`（单文件全历史）外，日级数据统一 `date=YYYY-MM-DD/part.parquet`。**不要建碎分区**（用户明确偏好年/月粒度粗文件）。
+**分区规范**：除 `fund_nav`（单文件全历史）外，日级数据统一 `date=YYYY-MM-DD/part.parquet`。
+这是**官方数据格式**，所有日级表（含 `ext_data/<id>/timeseries/`）一律照此，不做年/月合并。
+旧有的「不要建碎分区（年/月粒度粗文件）」偏好**已于 2026-11-02 废弃**，不要再据此写合并/归档脚本。
 
 **易踩的坑**：
 
@@ -269,6 +289,250 @@ data/
   此前为空的原因是 `intraday_buffer` 源码写死「只累积股票」、`quote_service` 只传 `stock_records`，ETF 从未进过分钟链路；
   现由 `intraday_persist.py` 单独建 ETF 标的池（`repo.get_etf_instruments()`），并按上游原生分表写入 `kline_etf_minute`。
 - 北交所 352 只（`920xxx.BJ`）分钟K无官方 OHLC：gtimg `mkline` 返 `m1: []`、LGDB 桥返 `{"data": []}`。当日分区里那数万行 BJ 全是 `source=intraday_buffer`（快照合成），**判缺口要看 source 不能只看行数**。
+
+### 4.1 采集/回补脚本与运行环境（结构性事实）
+
+> 2026-11-01 补入（原在 `MEMORY.md`，按治理规范迁到此处：结构性事实归 L1 之外的文件）。
+
+| 脚本 | 职责 | 运行环境 |
+| :--- | :--- | :--- |
+| `scripts/trading/scripts/import_trades.py` | 同花顺「查询 → 历史成交」导出流水导入 | backend venv |
+| `scripts/trading/scripts/s10_live_signal.py` | S10 动量实盘信号 | backend venv |
+| `scripts/trading/scripts/lgdb_backfill_lof_etf.py` | ETF/LOF 日K 历史回补（写 `kline_etf_daily`） | backend venv |
+| `scripts/trading/scripts/lgdb_backfill_lof_minute.py` | ETF/LOF 分钟K 回补 | backend venv |
+| `scripts/trading/scripts/build_news_count.py` | 新闻热度聚合 | **`scripts/trading/.venv/bin/python3`**（venv 内无该依赖） |
+| `scripts/trading/scripts/import_news_to_ext.py` | 新闻写入 ext 表 | trading venv |
+| `scripts/trading/scripts/collect_etf_adj_factor.py` | ETF 复权因子采集 | **采集用 trading venv、重算用 backend venv**（两步不同解释器） |
+
+运维类脚本在 `scripts/ops/`：`memory_audit.py`/`memory_sync.py`（只读体检）、`rotate_logs.sh`、`dsh_rpc.py`/`dsh_schedule_migrate.py`、`stockdb_mirror_deploy.md`。
+
+### 4.2 `kline_etf_daily` 曾被股票数据污染（2026-11-02 发现并已修复）
+
+**事故**：2026-10-29 19:47 跑 `lgdb_backfill_lof_etf.py` 时，4 个分区被写进全市场股票数据，行数从 ~2100 涨到 7600+：
+
+| 分区 | 修复前行数 | 其中 ETF | 其中股票 | 其中 `920xxx.SH` | 修复后 |
+| :--- | :-: | :-: | :-: | :-: | :-: |
+| 2026-10-20 | 7611 | 2088 | 5215 | 308 | **2088** |
+| 2026-10-21 | 7603 | 2081 | 5214 | 308 | **2081** |
+| 2026-10-22 | 7612 | 2089 | 5215 | 308 | **2089** |
+| 2026-10-23 | 7696 | 2172 | 5216 | 308 | **2172** |
+
+#### 根因：三个独立缺陷叠加
+
+| # | 缺陷 | 代码位置 | 后果 |
+| :-: | :--- | :--- | :--- |
+| **A** | 后缀判定顺序错：`f"{c}.{'SH' if c[0] in '569' else ('BJ' if c.startswith(('920',...)) else 'SZ')}"` | `run()` | `920xxx` 首位是 `9`，先命中 `"569"` 分支 → 308 只北交所写成 `.SH`（维表里是 `.BJ`） |
+| **B** | 标的来源只信 ext 表，不看维表 | `symbols_from_ext()` | 已废弃的 `kline_fund_daily_ext` 里 308 只被误分类的北交所股票被当成"基金"，纳入待补清单 |
+| **C** | LGDB 回报不校验裸码，直接取 `d[0]` | `fetch_day()` | 该接口会回整个市场；一只非 ETF 进入 tasks，同批次就带出全市场帧，全部写进 ETF 表 |
+
+**关键证据（推翻"从 kline_daily 复制"的初判）**：污染行的 `volume` 恰好比 `kline_daily` **多 1 手**，且 2193 行全部如此——这是 LGDB 侧 `round(股/100)` 与 fuyao 侧 `floor(股/100)` 的指纹。实测 LGDB `日k:600519:20261023` 返 `volume=5,768,600 股` → `round` = 57,686（污染值），`floor` = 57,685（`kline_daily` 值）。**数据是 LGDB 直接写进来的，不是复制的。**
+
+#### 修复（2026-11-02）
+
+| 层 | 改动 |
+| :--- | :--- |
+| 代码 A | 抽 `bare_code_to_symbol()`，**北交所判断排最前**，与其余 5 个 lgdb 脚本统一判据 |
+| 代码 B | `symbols_from_ext()` 改为 `ext symbol ∩ instruments_etf 维表`；维表缺失时返回空（宁可空手而归） |
+| 代码 C | `fetch_day()` 返回 `(回报裸码, 行)`；`run()` 校验裸码必须等于请求的那个，不符即丢弃并计数 |
+| 代码 C+ | `write_into()` 新增 `allowed` 白名单：写入前过滤，**并清除既有分区里的非白名单行**（keep="first" 语义下只"不写新污染"永远修不掉旧污染） |
+| 数据 | `backend/scripts/repair_etf_daily_pollution.py` 重跑 4 天；`kline_etf_enriched` 同步重算 |
+| 守卫 | `tests/test_etf_daily_no_stock_pollution.py` 21 例：后缀参数化、维表交集、白名单过滤、清除旧污染、**生产数据全表守卫（>5000 行即 FAIL）** |
+
+**修复后验证**：4 个分区 2088/2081/2089/2172 行，股票 0、`920xxx` 0、`raw` 与 `enriched` symbol 集一致；`kline_etf_daily` **全表 5450 分区零污染**；数据页统计 `symbols` 由 7725 → **2200**（= 全历史出现过的 ETF/LOF，全部落在当前 2267 只维表内）。
+
+**判据**（快速自检，无需读全表）：
+
+```bash
+backend/.venv/bin/python - <<'PY'
+import polars as pl, glob, os
+root="data"
+for d in sorted(glob.glob(f"{root}/kline_etf_daily/date=*")):
+    n=pl.scan_parquet(os.path.join(d,"part.parquet")).select(pl.len()).collect().item()
+    if n>5000: print("异常分区", os.path.basename(d)[5:], n)
+PY
+```
+
+正常分区 ≤ ~2300 行（= ETF 维表规模）。**>5000 即为污染**。同一判据已固化为上面那个守卫测试，跑 `pytest tests/test_etf_daily_no_stock_pollution.py` 即可。
+
+> ⚠️ 备份：修复前分区在 `data/.backup/etf-daily-repair-20261102-130027/`。
+
+---
+
+## 四·二、eltdx 网关与两张扩展表（2026-11-02 落地）
+
+### 架构：单向，backend 永不 import eltdx
+
+```
+eltdx（原生 Mach-O x86_64 .so，Non-Commercial 许可）
+    │ import，只在 scripts/trading/.venv
+    ▼
+scripts/ops/eltdx_gateway.py  →  FastAPI 127.0.0.1:8775（launchd com.tickflow.tsp.eltdx 常驻）
+    │ GET 扁平行数组，代码已归一成 600519.SH
+    ▼
+TSP PullScheduler（读 data/ext_data/<id>/config.json）
+    ▼
+data/ext_data/ext_limit_board/timeseries/date=*/part.parquet
+data/ext_data/ext_market_mood/timeseries/date=*/part.parquet
+```
+
+**为什么不能把 eltdx 装进 backend**：原生库是 macOS x86_64（NAS 的 Linux 装不上）、
+许可禁止商用、`import` 即连通达信 7709 主站。三条都与交易日历同一理由，见
+`scripts/ops/collect_trading_calendar.py` 的模块注释。
+
+**为什么不用 eltdx 自带的 `eltdx-http`**：它的 `to_jsonable` 只导 dataclass 的
+`fields()` 不导 `@property`（`full_code`/`change_pct` 拿不到），`/rpc` 用 `(**params)`
+关键字绑定，且 `money_flow` 不在 `_API_ROOTS` 里。自己写扁平端点一次把格式、单位、批量补齐。
+
+### 端口 8775 是硬要求（8765 被占）
+
+`127.0.0.1:8765` 已被 Hermes（`hermes_feishu_card.runner`）占用并返回它自己的 `/health`。
+改动端口要同步改两处：`com.tickflow.tsp.eltdx.plist` 启动参数、两张表的 `config.json` 里的 `url`。
+
+### 端点契约（全部 GET，返回扁平行数组）
+
+| 端点 | 参数 | 返回 |
+| :--- | :--- | :--- |
+| `/health` | — | `{"ok":bool,"service":"eltdx-gateway","detail":str}` |
+| `/limit-board` | `date=YYYYMMDD`（**必填**） | 当日每标的一行，14 个契约字段 |
+| `/market-mood` | `date=YYYYMMDD`（**必填**） | 单行，14 列；`< 2019-10-28` 返 **404** |
+
+**`date` 为什么必填**：`ext_pull._assert_rows_date_if_dated()` 只在 `pull.date_param`
+已配置时才校验「返回行的日期 == 目标分区日期」。做成区间端点的话，历史回补会把
+当天数据写进历史分区，**且没有任何报错**。实测验证：回补 2026-10-23~10-31 后，
+每个分区的 `date` 列只有一个值。
+
+### limit_type 实测三值（不是文档值）
+
+| 值 | 含义 | 2026-10-30 行数 |
+| :--- | :--- | :--- |
+| 0 | 跌停 `limit_down` | 82 |
+| 1 | 涨停 `limit_up` | 47 |
+| 3 | 炸板 `broken` | 32 |
+
+上游若新增第 4 种，网关输出 `unknown_<n>` **不丢行**。
+
+### ⚠️ 明细与汇总口径不同：收盘状态 vs 全天曾封板
+
+**这是使用这两张表前必须知道的口径，否则会把数读错。**
+
+同一天（2026-10-30）两张表给出不同的数：
+
+| 口径 | 涨停 | 跌停 | 炸板 |
+| :--- | ---: | ---: | ---: |
+| `ext_limit_board` 明细行 | **47** | 82 | 32 |
+| `ext_market_mood` 的 summary（N004/N005/N006） | **76** | 49 | 86 |
+
+经分钟K 逐只核实，**差异不是数据错误，是统计时点不同**：
+
+| 判定项 | 实测结果 |
+| :--- | :--- |
+| 明细「涨停」47 只 | 用分钟K 看，**33 只封死后全天未开板，14 只盘中开过板** |
+| 明细「炸板」32 只 | **全部 32 只收盘价低于当日最高价**，是真炸板，无一只是「最终封死」 |
+| 明细「涨停」+「炸板」 | 47 + 32 = **79** 只曾封过板 |
+| 汇总 `N004`（涨停） | **76** —— 与 79 仅差 3（3.8%） |
+
+**结论**：
+- 明细的 `limit_type` 记录的是**收盘时点的状态**：收盘涨停记 `limit_up`，盘中涨停过但收盘没封住记 `broken`。
+- 汇总的 `N004` 统计的是**全天曾经封过板的家数**（≈ 明细 `limit_up` + `broken` 之和）。
+- 两者**不能直接相减**；做「今天几只涨停」的统计要用汇总，做「这只票涨停原因/封单额/连板高度」要用明细。
+
+> ⚠️ 早期版本的本节曾写「明细只覆盖主板 10% 涨停，漏了创业板/科创板/北交所 13 只」——**该结论已作废**。
+> 59 个交易日（2026-08-04~2026-11-02，3887 个涨停次）的覆盖度审计给出实测覆盖率：
+> `sh60` 97.0% / `sz00` 95.5% / `sz30` 97.3% / `sh68` 94.5% / `bj` 100%，**合计 96.3%，假阳性 2 只**。
+> 各板块覆盖均衡，没有系统性排除任何板块；当时误判的 13 只里有 11 只根本不是涨停（用统一 9.5% 阈值
+> 判定，误把 20%/30% 板块的 +11%、+15% 当成涨停）。复核脚本见 `scripts/ops/audit_eltdx_coverage.py`。
+
+### 🚫 不补全剩余 ~3.7% 漏判（已决定，不要再做）
+
+**用户 2026-11-02 拍板：不再为那 3.7% 建第二张表补全。** 本条是防返工记录，后续会话不要再提"补全"方案。
+
+理由（三条，缺一不可）：
+
+1. **覆盖率已够用**：96.3%，且分板块 94.5%~100%，没有哪类标的被系统性丢掉。剩余漏判逐日看是 2~7 只的随机散点，
+   属通达信自身收录策略，不是我们这边能修的 bug。
+2. **补出来的行是残缺的**：用日K 只能推出「哪天涨停」，推不出 `limit_reason`（涨停原因）、`seal_amount`（封单额）、
+   `consecutive_limit_days`（连板高度）—— 这三个字段只有通达信明细有，而它们正是这张表的全部价值。
+   补出来的表反而不能用于「为什么涨停」这类分析。
+3. **会出现两张涨停表**：查询时必须先判断"该用哪张"，以及"两张的同一只票状态为何不同"。这比缺 3.7% 的代价大得多。
+
+**同样不要再做的**：把 `ext_limit_board` 与日K 推算的涨停名单做"对账告警"级联（会天天告警），
+或按板块拆成多张表（`sz30`/`sh68`/`bj` 各一张）。
+
+> 若将来真要做更全的涨停统计，正确做法是**只用汇总表 `ext_market_mood`**（全市场口径），
+> 而不是去补明细 —— 汇总本来就覆盖全市场，只是没有逐股明细。
+
+
+> 实测踩坑记录：第一次核对时误把 `bars.get(count=2)` 返回的「最新两根」当成目标日，
+> 得出「47 只里只有 11 只真涨停」的错误结论。`KlineBar` **没有 `date` 字段**，
+> 日期在 `time`（带时区的时间戳），必须按时间戳定位目标日，否则会拿今天的数据核对历史。
+
+### 数据边界（回补前必读）
+
+| 端点 | 最早 | 依据 |
+| :--- | :--- | :--- |
+| `/limit-board` 明细行 | 2015 年（2016-01-04 有 26 行） | 实测 2015-06-01 返 393 行 |
+| `/market-mood` 汇总 | **2019-10-28** | 逐日扫 2019-10-08~11-08：10-25 及之前 summary 全空，10-28 起有值 |
+
+往 2019-10-28 之前回补 `ext_market_mood` 会每天一个 404。网关已内置
+`MOOD_EARLIEST = 2019-10-28` 守卫，超范围抛 `OutOfRangeError` → HTTP 404
+（不是 502，避免回补器误判服务故障去重试）。
+
+**另一个坑**：2016-06-07 曾成功写入一行「只有 `hot2=锂电池`、其余全 null」的残缺数据
+（当时网关还没有边界守卫，`summary` 只填了部分键）。已删除。这类残行在
+`summary` 部分有效时会静默落库，改边界判断时要留意。
+
+### 两张表的 key 设计
+
+| 表 | `symbol` 列 | 去重键 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `ext_limit_board` | ✅ 有 | `symbol` | 单日 165 行 / 165 个唯一 symbol，**不塌缩** |
+| `ext_market_mood` | ❌ 无（`market_level=true`） | 首列 `date` | 一天一行，首列必须是 `date` |
+
+⚠️ `ext_data.write_ext_parquet()` 的去重键是
+`"symbol" if "symbol" in df.columns else df.columns[0]`。
+**无 symbol 列时退化成第一列** —— 若首列是 `limit_reason`，同原因的涨停股会被压成一行。
+给扩展表加字段时不要动首列。
+
+引擎会自动派生一个 `code` 列（`apply_config_mapping` 末尾），不是配置错误。
+
+### 调度
+
+两张表都配了 `schedule_time`（18:40 / 18:42）+ `schedule_period=daily` +
+`schedule_trading_only=true`，由 **TSP 进程内的 PullScheduler** 触发，
+**不需要额外的 launchd 定时任务**（launchd 只管网关进程常驻）。
+
+`schedule_trading_only` 只过滤周末，**法定节假日仍会尝试** —— 拉取幂等且失败只记
+`last_status`，不影响后续调度。
+
+### 运维命令
+
+```bash
+# 网关状态 / 重启
+launchctl print gui/$(id -u)/com.tickflow.tsp.eltdx | grep -E 'state|pid'
+launchctl kickstart -k gui/$(id -u)/com.tickflow.tsp.eltdx
+curl -s http://127.0.0.1:8775/health
+
+# 手工测端点
+curl -s "http://127.0.0.1:8775/limit-board?date=20261030" | head -c 400
+curl -s "http://127.0.0.1:8775/market-mood?date=20261030"
+
+# 触发一次拉取（管理端点不在开放清单，必须用 cookie tf_session）
+#   明文 session 取 data/user_data/auth.json → sessions（值为过期时间戳）
+curl -s -X POST -b "tf_session=$SID" \
+  "http://127.0.0.1:8888/api/ext-data/ext_limit_board/pull/run"
+
+# 回补（单次上限 120 天）
+curl -s -X POST -b "tf_session=$SID" \
+  "http://127.0.0.1:8888/api/ext-data/ext_limit_board/backfill?start=2026-09-01&end=2026-10-31"
+```
+
+日志：`data/eltdx-gateway.log`（网关自身）、`data/eltdx-gateway-launchd.err`（launchd 层）。
+
+### 已知限制
+
+- 网关**无鉴权**，只监听 `127.0.0.1`。改成 `0.0.0.0` 前必须加 Token，否则同网段可白嫖通达信行情。
+- 单进程串行调用（`EltdxSource._lock`）：`TdxClient` 内部单 socket 非线程安全。一天几次的量级不是瓶颈。
+- 数据契约测试在 `backend/tests/test_eltdx_gateway_contract.py`（22 例，**全离线**，不打通达信）。
 
 ---
 
@@ -291,6 +555,12 @@ data/
 - 写：`scripts/trading/scripts/collect_nav_morning.py::_write_local_nav()` —— 与 LGDB **双写**，按 `code+date` 去重保最新，用 `tmp.replace()` 原子替换避免读侧读到半个文件。
 - 上游：eastmoney `https://fund.eastmoney.com/pingzhongdata/<code>.js`，正则 `Data_netWorthTrend`。QDII 净值 T+1 公布，故采集跑在每天 09:10（`tb_nav_morning`）。
 
+**覆盖范围是「S8 池」，不是全市场**：采集脚本 `collect_nav_morning.py` 的 `S8_CODES` 硬编码 **15 个 code**，是 `S10_POOL_DEFAULT`（10 只）的超集（S10 的 10 只全在内，S8 另多 5 只：510300/513030/513520/512890/161716）。**扩池要同时改这两处**——只改 S10 配置会让溢价页对新增标的无净值可读。
+
+**同日不同步是常态，不是缺数**：QDII/跨境标的净值 T+1，境内标的当日出。实测 2026-10-30 那天，**10 只到 10-30、5 只停在 10-29**——停住的全部是跨境：`160723` 嘉实原油LOF、`501225` 全球芯片LOF、`513030` 德国ETF华安、`513100` 纳指ETF国泰、`513290` 纳指生物科技ETF汇添富。
+
+> ⚠️ **判读净值新鲜度必须按 code 分组看，不能取全表 max(date)。** 取 max 会得到「已更新到 10-30」的假象，而 S10 主力标的（501225、160723）实际还停在 T-1。溢价 = (现价 − T-1 净值)/净值，用错日期会让跨境的溢价算偏。
+
 **为什么搬本地**：本地读盘 ~2ms vs LGDB 秒级，且 LGDB 有间歇返空问题。LGDB 现在是「第二副本 + 回退」，不再是唯一存储。
 
 ---
@@ -300,8 +570,28 @@ data/
 **实时行情刷新**（`backend/app/services/quote_service.py`）：
 
 - 后台线程轮询，`interval_s=6`；`get_quotes_compat()` 只覆盖**股票**（`get_enriched_today` 的上游是股票 enriched 表）。
-- `etf_symbol_count` 恒为 0 —— 因为 fuyao 快照不含 ETF（见第一节），非配置问题。
+- `etf_symbol_count` **不再恒为 0**：`quote_service.py:964` 按维表分流后赋 `len(etf_records)`，`get_realtime()` 每轮经 `_fetch_etf_realtime_via_bridge()` 追加 ETF 段（见 §一「ETF 实时覆盖三档口径」）。该指标现在反映生产路径 A 口径的实际命中数，**桥抖动时会掉**，不是恒 0。
 - `data_integrity` 的收盘定版阈值必须对齐 `quote_service._FINAL_BOUNDARY["close_final"]=15:00`。曾用 15:30 把已定版数据误判成「盘中快照」→ 触发全市场重拉 → 429 限流 + 挤占实时行情。
+
+### 6.1 日K 层列签名漂移（比分钟K更隐蔽，2026-11-02 实测）
+
+`kline_minute` 的 8/9 列问题已修（见下），但**日K 层同样存在列签名分裂，且带列序变化**。读代码时不能假设「分区文件名同构 = 列同构」。
+
+| 表 | 签名数 | 分布 |
+| :--- | :-: | :--- |
+| `kline_daily` | 2 | 6492 个 8 列（`symbol,date,open,high,low,close,volume,amount`，2000-01-04~2026-10-21）<br>8 个 9 列（`symbol,close,open,high,low,volume,amount,quote_ts,date`，2026-10-22 起至今） |
+| `kline_etf_daily` | 3 | 5444 个 8 列（`date` 在第 2 位）<br>3 个 8 列（`date` 移到第 8 位）<br>3 个 9 列（多 `source`） |
+| `kline_daily_ext` | 2 | 6492 个 13 列 / 5 个 16 列（多 `turnover`/`volume_hand`/`source`） |
+| `kline_etf_daily_ext` | 2 | 3097 个 13 列 / 5 个 16 列（同上） |
+| `kline_daily_enriched` / `kline_etf_enriched` | 1 | 无漂移 |
+
+三点必须知道：
+
+1. **不是「多一列」而是「列序变了」**。`kline_daily` 新签名里 `close` 紧随 `symbol`、`date` 沉到最后。polars `concat`/`vstack` **按位置对齐**，把这批与旧分区直接 concat 会静默错列（不报错）。
+2. **`volume` dtype 是另一组分裂**，与列序那组**不同源**：`kline_daily` 的 `Int64` 只有 4 个分区（2026-10-22 / 10-26 / 10-27 / 11-02），其余 6496 个是 `Float64`（含同样列序异常的 10-23、10-28~10-30）。两组别混为一谈，归因不同。
+3. **读侧统一走 `app/parquet.py` 的 `scan_daily_parquet` / `scan_enriched_parquet`**：它 `missing_columns="insert"` + `extra_columns="ignore"` + 显式 `schema` + `integer_cast="allow-float"`，把上述漂移全部吸收。**绕过它直接 `pl.scan_parquet` 就会踩坑。**
+
+> 已知待办：`kline_daily_ext` 的 5 个 16 列分区（10-26~10-30）计划由 `lgdb_trim_ext_columns.py` 裁回 13 列，尚未执行。
 
 **分钟K三条写入链**（这是 `width 9 vs width 8` 报错的根源）：
 
@@ -312,6 +602,12 @@ data/
 | 回补脚本 | 视版本 | |
 
 polars 的 `concat`/`vstack` **按位置对齐**（`diagonal` 也只按名不按序），缺列分区一旦被 `_write_minute_partition` 读到旧数据再 concat 就抛错。修复见 `kline_sync.py` 的 `_MINUTE_CANONICAL_COLUMNS` / `_align_minute_columns` / `_read_minute_partition_wide`（缺列识别为残缺→整体重建，不做 null 填充）。
+
+### 6.2 数据自检的真实入口（没有 shallow/deep 参数）
+
+`POST /api/data/integrity/scan` 的请求体是 `IntegrityScanIn`：`lookback_days`（1~366，默认 30）+ `asset_types`（stock/etf/index 子集）。**不接受 shallow/deep 开关**——`integrity_check.run_check()` 内部恒 `deep=True`（逐文件校验日K字段与数值）。
+
+「只看元数据的轻量扫描」是另一条路：直接调 `data_integrity.scan_recent_integrity(deep=False)`，服务内部 `boot_integrity_check` 与 `daily_pipeline` 用的是这条。**API 上不暴露**。判读报告时注意 `GET /api/data/integrity` 返回的是最近一次落盘报告（`data/user_data/integrity_report.json`），不是实时结果。
 
 ---
 
@@ -324,5 +620,6 @@ polars 的 `concat`/`vstack` **按位置对齐**（`diagonal` 也只按名不按
 - [ ] 新增/删除本地数据目录，或改变分区规范
 - [ ] 改动净值表结构或读写约定
 - [ ] 发现新的数据源硬边界（如「某接口不返回某类标的」）
+- [ ] **发现新的分区列签名**（列漂移会静默错列，必须登记到 §6.1 的签名表）
 
 **自动兜底**：`docs/agent-facts.yaml` 登记带探针的易变值；`memory_audit.py` 每周一 07:30 自动验活并报告漂移。本文的结构性描述无法自动探活，靠上述清单人工保证。

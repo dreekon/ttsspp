@@ -16,7 +16,8 @@ export TSP_HOME
 # --- 解释器选择（2026-10-21）---
 # macOS 15 本地网络隐私会按「责任进程归属」拦截未使用 Apple 签名的第三方二进制，
 # 导致 uv 装的 .venv/bin/python3 在 Hermes gateway 上下文里连不上内网 LGDB
-# (10.10.10.15:7899)，报 [Errno 65] No route to host。
+# (10.10.10.15:7899，该地址 2026-11-01 已停服、读服务回迁 NAS 10.10.10.10:7899)，
+# 报 [Errno 65] No route to host。
 # .venv-apple 基于 /usr/bin/python3 (CommandLineTools, Identifier=com.apple.python3,
 # TeamIdentifier=59GAB85EFG) 建立，保留 Apple 签名，因而在受限上下文里也能连通私网。
 # 优先用 .venv-apple，不存在则回退到原 .venv。
