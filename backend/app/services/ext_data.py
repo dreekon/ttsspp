@@ -958,8 +958,16 @@ def rows_to_parquet(
 
     Returns:
         写入行数。
+
+    注意 `infer_schema_length=None`：polars 默认只扫前 100 行推断列类型，
+    某列若在首 100 行恰好全是 null（稀疏列，如只有少数涨停股才有值的
+    board_level / limit_reason_extra），会被推断成 Null 类型，之后遇到
+    真实值直接抛 "could not append value: 1.0 of type: f64 to the builder"，
+    整批写入失败。2026-11-02 eltdx 回补实测：2516 个交易日里有 11 天因此丢批
+    （如 2024-10-08 有 2428 行，其中 limit_reason_extra 仅 3 行非空）。
+    传 None 表示扫全量，代价是大批多扫几遍内存，量级可接受。
     """
-    df = pl.DataFrame(rows)
+    df = pl.DataFrame(rows, infer_schema_length=None)
     df = apply_config_mapping(df, config, data_dir)
     if "symbol" in df.columns:
         df = df.with_columns(pl.col("symbol").cast(pl.Utf8))

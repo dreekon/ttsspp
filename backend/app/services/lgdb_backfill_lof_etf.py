@@ -160,7 +160,35 @@ def load_index(max_age_days: int = 1) -> dict[str, list[str]]:
     return idx
 
 
-def fetch_day(code: str, ymd: str) -> dict | None:
+def bare_code_to_symbol(c: str) -> str:
+    """裸码 -> TSP symbol（带交易所后缀）。
+
+    ⚠️ 北交所判断**必须排在最前**：920xxx 的首位是 "9"，而 "9" 也在 "569"
+    （沪市 B 股/基金码段）里，若先判 `c[0] in "569"` 会把全部北交所股票
+    写成 `.SH`。2026-10-29 因此把 308 只 `920xxx.BJ` 写成了 `920xxx.SH`。
+
+    与其余 lgdb 脚本保持同一判据（`lgdb_adj_factor_backfill` /
+    `lgdb_daily_ext_backfill` / `lgdb_daily_ohlcv_backfill` /
+    `lgdb_minute_backfill` / `lgdb_backfill_lof_minute`）。
+    """
+    if c.startswith(("920", "43", "83", "87", "88")):
+        return f"{c}.BJ"
+    if c[0] in "569":
+        return f"{c}.SH"
+    return f"{c}.SZ"
+
+
+def fetch_day(code: str, ymd: str) -> tuple[str, dict] | None:
+    """拉单个 (裸码, 日期) 的 LGDB 日K。
+
+    返回 `(LGDB 回报的裸码, 行)`，**由调用方校验裸码是否是本次请求的那只**。
+
+    ⚠️ LGDB 的 `日k:<code>:<ymd>` 键并不保证「只回这一只」——实测该接口对
+    某些裸码会回整个市场当天的所有标的。历史上 `fetch_day` 直接取 `d[0]`，
+    于是"请求一只 ETF"拿回了全市场帧，全市场随后被写进 kline_etf_daily
+    （2026-10-29 污染 4 个分区的直接原因）。故这里把回报的 code 一并返回，
+    让 `run()` 用它做白名单过滤 —— 不要在这里静默丢弃，否则无法诊断。
+    """
     try:
         r = _client().get(
             LGDB_URL, params={"cmd": "vals", "t": f"日k:{code}:{ymd}", "json": "1"}
@@ -172,14 +200,17 @@ def fetch_day(code: str, ymd: str) -> dict | None:
     if isinstance(d, list):
         if not d:
             return None
-        d = d[0]
+        # 多行时优先挑出真正是本次请求裸码的那一行
+        wanted = [x for x in d if isinstance(x, dict) and str(x.get("code") or "") == code]
+        d = wanted[0] if wanted else d[0]
     if not isinstance(d, dict):
         return None
     dd = str(d.get("date") or "")
     if len(dd) != 8:
         return None
+    row_code = str(d.get("code") or "")
     try:
-        return {
+        return row_code, {
             "date": f"{dd[0:4]}-{dd[4:6]}-{dd[6:8]}",
             "open": float(d.get("open") or 0),
             "high": float(d.get("high") or 0),
@@ -193,32 +224,74 @@ def fetch_day(code: str, ymd: str) -> dict | None:
 
 
 def symbols_from_ext(data_dir: Path, ext_tbl: str) -> list[str]:
-    """从扩展表取全部 symbol（该表只含本类标的）。"""
-    out: set[str] = set()
+    """从扩展表取 LOF/ETF 标的，**再与 ETF 维表取交集**后才返回。
+
+    ⚠️ 不能只信 ext 表。历史的 `kline_fund_daily_ext`（2026-10-23 废弃）曾把
+    308 只北交所股票误分类为"基金"，那些 symbol 一直留在 ext 表里。若直接拿
+    ext 表的全部 symbol 当待补清单，这些股票就会被当作 ETF 去拉 LGDB 日K，
+    连同 LGDB 回的全市场数据一起写进 `kline_etf_daily`（2026-10-29 事故）。
+
+    以 `instruments_etf` 维表为准 —— 这也是 `resolve_asset_type` 的判定依据，
+    与 TSP 全局资产分类口径一致。
+    """
+    raw: set[str] = set()
     for p in (data_dir / ext_tbl).glob("date=*/part.parquet"):
         try:
-            out.update(pl.read_parquet(p, columns=["symbol"])["symbol"].to_list())
+            raw.update(pl.read_parquet(p, columns=["symbol"])["symbol"].to_list())
         except Exception:  # noqa: BLE001
             continue
-    return sorted(out)
+
+    etf_dim_path = data_dir / "instruments_etf" / "instruments_etf.parquet"
+    if not etf_dim_path.exists():
+        # 维表缺失时宁可空手而归，也不要把 ext 里的可疑 symbol 当 ETF 写库
+        print(f"  ⚠️ 缺少 ETF 维表 {etf_dim_path}，本轮不补（避免误写非 ETF 标的）",
+              flush=True)
+        return []
+    dim: set[str] = set(
+        pl.read_parquet(etf_dim_path, columns=["symbol"])["symbol"].to_list()
+    )
+
+    dropped = raw - dim
+    if dropped:
+        print(f"  ⚠️ ext 表有 {len(dropped)} 个 symbol 不在 ETF 维表内，已剔除"
+              f"（样例 {sorted(dropped)[:5]}）", flush=True)
+    return sorted(raw & dim)
 
 
 def write_into(data_dir: Path, table: str, by_day: dict[str, list[dict]],
-               dry_run: bool) -> int:
-    """把按日聚合的新行合并进目标表分区（既有数据优先）。"""
+               dry_run: bool, allowed: list[str] | None = None) -> int:
+    """把按日聚合的新行合并进目标表分区（既有数据优先）。
+
+    `allowed` 是**最后一道防线**：只写白名单内的 symbol。上层已按维表+裸码双重
+    校验过，这里再拦一次是为了防止将来有人复用 write_into 传进未过滤的帧
+    —— 2026-10-29 的事故正是「某层以为上游已过滤」造成的。
+
+    另注：既有分区里**已经存在的非白名单行也会被清掉**。否则污染会永久留存：
+    合并逻辑是 keep="first"（旧数据优先），单靠"不写新污染"永远修不掉旧污染。
+    """
+    allow = set(allowed) if allowed is not None else None
     written = 0
+    purged = 0
     for i, (d, rows) in enumerate(sorted(by_day.items()), 1):
         if not rows:
             continue
         new = pl.DataFrame(rows).with_columns(
             pl.col("date").str.to_date("%Y-%m-%d")
         ).select(list(SCHEMA.keys())).cast(SCHEMA)
+        if allow is not None:
+            new = new.filter(pl.col("symbol").is_in(list(allow)))
+            if new.is_empty():
+                continue
         target = data_dir / table / f"date={d}" / "part.parquet"
         if target.exists():
             old = pl.read_parquet(target)
             if old.schema.get("date") == pl.Utf8:
                 old = old.with_columns(pl.col("date").str.to_date("%Y-%m-%d"))
             old = old.cast({c: SCHEMA[c] for c in SCHEMA if c in old.columns})
+            if allow is not None:
+                before = old.height
+                old = old.filter(pl.col("symbol").is_in(list(allow)))
+                purged += before - old.height
             # 既有数据优先：old 在前，keep="first"
             merged = pl.concat(
                 [old.select(list(SCHEMA.keys())), new], how="vertical_relaxed"
@@ -231,6 +304,8 @@ def write_into(data_dir: Path, table: str, by_day: dict[str, list[dict]],
         written += merged.height
         if i % 300 == 0:
             print(f"    {table}: {i}/{len(by_day)} 天", flush=True)
+    if purged:
+        print(f"    🧹 清除既有分区中 {purged:,} 行非白名单数据", flush=True)
     return written
 
 
@@ -271,26 +346,43 @@ def run(data_dir: Path, kind: str, dry_run: bool) -> None:
 
     by_day: dict[str, list[dict]] = defaultdict(list)
     fails = 0
+    mismatched = 0
     done = 0
+    wanted_codes = {sym.split(".")[0] for sym in syms}
     with ThreadPoolExecutor(max_workers=16) as pool:
         futs = {pool.submit(fetch_day, c, y): (c, y) for c, y in tasks}
         for f in as_completed(futs):
             c, y = futs[f]
             try:
-                r = f.result()
+                got = f.result()
             except Exception:  # noqa: BLE001
                 fails += 1
                 continue
-            if r:
-                r["symbol"] = f"{c}.{'SH' if c[0] in '569' else ('BJ' if c.startswith(('920','43','83','87')) else 'SZ')}"
+            if got:
+                row_code, r = got
+                # 第二道防线：LGDB 回报的裸码必须正是本次请求的那只。
+                # 不符即丢弃 —— 否则 LGDB 回的全市场帧会被当成本标的写库。
+                if row_code and row_code != c:
+                    mismatched += 1
+                    done += 1
+                    continue
+                if c not in wanted_codes:  # 理论不可达，防御性保留
+                    mismatched += 1
+                    done += 1
+                    continue
+                r["symbol"] = bare_code_to_symbol(c)
                 by_day[r["date"]].append(r)
             done += 1
             if done % 50000 == 0:
                 print(f"    取数 {done}/{len(tasks)} 天行={sum(len(v) for v in by_day.values()):,}", flush=True)
 
+    if mismatched:
+        print(f"[{kind}] ⚠️ 丢弃 {mismatched} 条 LGDB 回报裸码与请求不符的行"
+              f"（接口返回了非请求标的，已拦截）", flush=True)
+
     total_rows = sum(len(v) for v in by_day.values())
     print(f"[{kind}] 取回 {total_rows:,} 行, 覆盖 {len(by_day)} 天, 失败 {fails}")
-    n = write_into(data_dir, table, by_day, dry_run)
+    n = write_into(data_dir, table, by_day, dry_run, allowed=syms)
     print(f"[{kind}] {'[dry-run] ' if dry_run else ''}写入 {table} 后共 {n:,} 行")
 
 
