@@ -18,12 +18,25 @@ DAY = date(2026, 11, 2)
 UNIVERSE = 5890
 
 
-def _write_enriched(data_dir, day: date, rows: int) -> None:
+def _write_enriched(data_dir, day: date, rows: int, *, close_basis: bool = True) -> None:
+    """写一个 enriched 分区。
+
+    `close_basis=True` 模拟收盘定版 (quote_ts 全是 15:00:xx);
+    `False` 模拟盘中/回补写入 (quote_ts 全空) —— 2026-11-03 19:00 那次就是这个形态。
+    """
     part = data_dir / "kline_daily_enriched" / f"date={day.isoformat()}"
     part.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame({"symbol": [f"{i:06d}.SZ" for i in range(rows)]}).write_parquet(
-        part / "part.parquet"
-    )
+    ts = None
+    if close_basis:
+        from datetime import datetime as _dt, timezone as _tz
+
+        ts = int(_dt(day.year, day.month, day.day, 7, 0, 30, tzinfo=_tz.utc).timestamp() * 1000)
+    pl.DataFrame(
+        {
+            "symbol": [f"{i:06d}.SZ" for i in range(rows)],
+            "quote_ts": [ts] * rows,
+        }
+    ).write_parquet(part / "part.parquet")
 
 
 def _result(**over) -> dict:
@@ -48,12 +61,25 @@ def test_core_ready_when_daily_and_enriched_complete(tmp_path):
     assert ready["missing"] == []
 
 
-def test_not_ready_when_daily_days_zero(tmp_path):
-    """11-02 的真实形态: 日K 一天都没入库, 但 enriched 分区有残片。"""
-    _write_enriched(tmp_path, DAY, 5570)
+def test_not_ready_when_intraday_not_close_settled(tmp_path):
+    """2026-11-03 的真实形态: 分区行数够 (5569/5890), 但 quote_ts 全空。
+
+    那是盘中/回补写入的数据。用它算涨跌停家数会把「此刻正封板」当成「收盘封板」——
+    2026-11-02 的 regime 涨停写成 51 (真值 126) 就是这么来的。
+    `daily_days` 判不出这种情况 (它恒为 0, 见 daily_pipeline 的 `done, 0 days`)。
+    """
+    _write_enriched(tmp_path, DAY, 5570, close_basis=False)
     ready = ps.compute_readiness(_result(daily_days=0), tmp_path, DAY)
     assert ready["core_ready"] is False
-    assert any("日K" in m for m in ready["missing"])
+    assert ready["close_basis"] == 0.0
+    assert any("收盘定版" in m for m in ready["missing"])
+
+
+def test_daily_days_zero_alone_does_not_block(tmp_path):
+    """`daily_days` 恒为 0 是管道的既有语义, 不能拿它当「数据没到」的判据。"""
+    _write_enriched(tmp_path, DAY, 5570, close_basis=True)
+    ready = ps.compute_readiness(_result(daily_days=0), tmp_path, DAY)
+    assert ready["core_ready"] is True
 
 
 def test_not_ready_when_enriched_is_only_a_fragment(tmp_path):
@@ -62,10 +88,10 @@ def test_not_ready_when_enriched_is_only_a_fragment(tmp_path):
     `enriched_days=1` 看着像成功, 实际覆盖 3/5890。必须按行数比例判, 不能只看
     enriched_days。
     """
-    _write_enriched(tmp_path, DAY, 3)
+    _write_enriched(tmp_path, DAY, 3, close_basis=True)
     ready = ps.compute_readiness(_result(), tmp_path, DAY)
     assert ready["core_ready"] is False
-    assert any("不完整" in m for m in ready["missing"])
+    assert any("覆盖率" in m for m in ready["missing"])
     assert ready["coverage"] < ps.ENRICHED_COVERAGE_MIN
 
 
@@ -103,21 +129,27 @@ def test_ext_missing_not_reported_when_core_also_missing(tmp_path):
 
 def test_record_attempt_appends_history(tmp_path):
     _write_enriched(tmp_path, DAY, 5570)
-    ps.record_attempt(tmp_path, DAY, _result(daily_days=0), trigger="cron")
+    ps.record_attempt(tmp_path, DAY, _result(), trigger="cron")
+    _write_enriched(tmp_path, DAY, 5570, close_basis=False)
     state = ps.record_attempt(tmp_path, DAY, _result(), trigger="retry")
     assert len(state["attempts"]) == 2
     assert [a["trigger"] for a in state["attempts"]] == ["cron", "retry"]
-    assert state["attempts"][0]["core_ready"] is False
-    assert state["attempts"][1]["core_ready"] is True
-    assert state["core_ready"] is True
+    assert state["attempts"][0]["core_ready"] is True
+    assert state["attempts"][1]["core_ready"] is False
+    assert state["core_ready"] is False
 
 
 def test_record_attempt_records_upstream_snapshot(tmp_path):
     """downstream(regime) 据此判断「上游后来补齐了 → 该重算」。"""
-    _write_enriched(tmp_path, DAY, 5570)
-    state = ps.record_attempt(tmp_path, DAY, _result(daily_days=0), trigger="cron")
-    assert state["upstream"]["daily_days"] == 0
+    _write_enriched(tmp_path, DAY, 5570, close_basis=False)
+    state = ps.record_attempt(tmp_path, DAY, _result(), trigger="cron")
+    assert state["upstream"]["close_basis"] == 0.0
     assert state["upstream"]["enriched_rows"] == 5570
+
+    # 上游补齐(收盘定版)后, 快照必须变化, 以便判定「该重算」
+    _write_enriched(tmp_path, DAY, 5570, close_basis=True)
+    state = ps.record_attempt(tmp_path, DAY, _result(), trigger="retry")
+    assert state["upstream"]["close_basis"] > 0.9
 
 
 def test_core_ready_false_without_state_file(tmp_path):

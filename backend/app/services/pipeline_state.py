@@ -34,7 +34,7 @@ import json
 import logging
 import os
 import time
-from datetime import date
+from datetime import date, timezone
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,11 @@ STATE_DIR = "pipeline_state"
 # 2026-11-02 的残片只有 3 只 (全市场 5890 只), 覆盖率 0.05%, 远低于此阈值;
 # 正常交易日覆盖率都在 94% 以上 (5568/5890), 阈值留足扰动空间。
 ENRICHED_COVERAGE_MIN = 0.90
+
+# enriched 分区里, quote_ts 落在 15:00 之后的行占比达到多少才算「收盘定版」。
+# 实测正常交易日 (10-30 / 11-02) 都是 1.0, 盘中数据是 0.0, 中间没有灰区,
+# 阈值取 0.8 留一点余量 (个别标的停牌/尾盘无成交会缺 quote_ts)。
+CLOSE_BASIS_MIN = 0.80
 
 
 def _state_path(data_dir: Path, day: date) -> Path:
@@ -73,6 +78,61 @@ def enriched_rows_for(data_dir: Path, day: date) -> int:
         return 0
 
 
+# 收盘定版的最早时刻: 15:00 之后生成的快照才算「收盘价」。
+# 盘中快照的 quote_ts 落在此刻之前, 用它算出的涨跌停家数会把「此刻正封板/
+# 正炸板」误当成「收盘封板/收盘炸板」—— 2026-11-02 regime 涨停写成 51 (真值 126)
+# 就是这个原因。
+CLOSE_TS_FLOOR = (15, 0)
+
+
+def _close_floor_ms(day: date) -> int:
+    """当日 15:00 (Asia/Shanghai) 的 epoch 毫秒。
+
+    中国无夏令时, 固定 +08:00 换算, 不依赖 tzdata。
+    """
+    from datetime import datetime as _dt
+
+    # 用 UTC 时间戳直接构造: 上海 15:00 == UTC 07:00
+    ts = _dt(day.year, day.month, day.day, CLOSE_TS_FLOOR[0] - 8, CLOSE_TS_FLOOR[1],
+             tzinfo=timezone.utc)
+    return int(ts.timestamp() * 1000)
+
+
+def close_basis_ratio(data_dir: Path, day: date) -> float | None:
+    """某日 enriched 分区里, quote_ts 落在收盘后的行数占比。
+
+    这是「这份分区是不是收盘定版」的唯一可靠判据 ——
+    `kline_daily` 的 quote_ts 几乎全为空 (只有 quote_service 实时写的少数行有值),
+    所以只能看 enriched。
+
+    - 返回 None: 分区不存在或读不动
+    - 返回 0.0:  分区存在但没有一条收盘后快照 (盘中数据或历史回补写的, 不带 quote_ts)
+
+    实测参照: 2026-10-30 = 1.0 (5570 行全 15:00:07), 2026-11-02 = 1.0 (全 15:00:58),
+    2026-11-03 盘中 = 0.0 (5569 行 quote_ts 全空)。
+    """
+    path = Path(data_dir) / "kline_daily_enriched" / f"date={day.isoformat()}" / "part.parquet"
+    if not path.exists():
+        return None
+    try:
+        df = pl.scan_parquet(path).select(
+            pl.len().alias("total"),
+            pl.col("quote_ts").drop_nulls().alias("ts"),
+        ).collect()
+        total = int(df["total"][0]) if df.height else 0
+        if total <= 0:
+            return 0.0
+        ts = df["ts"].to_list()
+        if not ts:
+            return 0.0
+        floor_ms = _close_floor_ms(day)
+        after = sum(1 for v in ts if v is not None and v >= floor_ms)
+        return round(after / total, 4)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读 enriched quote_ts 失败 %s: %s", path, e)
+        return None
+
+
 def compute_readiness(result: dict[str, Any], data_dir: Path, day: date) -> dict[str, Any]:
     """从 run_now 的返回值 + 分区实际行数推导就绪状态。
 
@@ -81,18 +141,34 @@ def compute_readiness(result: dict[str, Any], data_dir: Path, day: date) -> dict
     universe = int(result.get("universe_size") or 0)
     rows = enriched_rows_for(data_dir, day)
     coverage = round(rows / universe, 4) if universe > 0 else 0.0
-    daily_days = int(result.get("daily_days") or 0)
+    basis = close_basis_ratio(data_dir, day)
 
-    core_ready = bool(daily_days > 0 and universe > 0 and coverage >= ENRICHED_COVERAGE_MIN)
+    # 不能用 run_now 的 `daily_days` 判断「今天的数据到没到」——
+    # 它算的是 `(today - start_date).days`, 而管道更新今日数据时
+    # start_date 就是 today, 于是它**恒为 0**(见 daily_pipeline 的
+    # `sync_daily: [今天 ~ 今天] done, 0 days`), 拿它当判据永远判未就绪。
+    #
+    # 真正的判据是「这个分区是不是收盘定版」: enriched 的 quote_ts 有没有
+    # 落在 15:00 之后。2026-11-02 的 regime 坏数据(涨停 51, 真值 126)就是用
+    # 盘中快照算出来的; 2026-11-03 19:00 那次 5569 行 quote_ts 全空, 同样是
+    # 盘中/回补数据, 不能当收盘用。
+    rows_ok = universe > 0 and coverage >= ENRICHED_COVERAGE_MIN
+    basis_ok = basis is not None and basis >= CLOSE_BASIS_MIN
+    core_ready = bool(rows_ok and basis_ok)
 
     missing: list[str] = []
-    if daily_days <= 0:
-        missing.append("日K (上游当日收盘数据未到)")
-    elif coverage < ENRICHED_COVERAGE_MIN:
-        missing.append(f"enriched 分区不完整 ({rows}/{universe} 行, 覆盖率 {coverage:.1%})")
+    if coverage < ENRICHED_COVERAGE_MIN:
+        missing.append(
+            f"日K (enriched 分区仅 {rows}/{universe} 行, 覆盖率 {coverage:.1%})"
+            if universe > 0 else "日K (标的总数为 0, 无法判断)"
+        )
+    elif not basis_ok:
+        missing.append(
+            "收盘定版 (enriched 无 15:00 之后的快照, 当前是盘中/回补数据, 不能当收盘价用)"
+            if basis is not None else "收盘定版 (enriched quote_ts 读不出)"
+        )
 
-    # 增强层: 只在「有配置/有拉取动作」时才要求 —— 0 行且无 error 说明该阶段被跳过,
-    # 不算缺失; 0 行但有 error 或 daily 已就绪却取不到, 才记缺失。
+    # 增强层: 只在核心已就绪时才报 —— 核心都没到时罗列增强层缺失会淹没真正的原因。
     ext_rows = int(result.get("ext_backfill_rows") or 0)
     ext_err = result.get("ext_backfill_error")
     if ext_rows <= 0 and core_ready:
@@ -106,6 +182,7 @@ def compute_readiness(result: dict[str, Any], data_dir: Path, day: date) -> dict
         "ext_ready": ext_ready,
         "missing": missing,
         "coverage": coverage,
+        "close_basis": basis,
         "enriched_rows": rows,
         "universe_size": universe,
     }
@@ -143,6 +220,7 @@ def record_attempt(
             "enriched_rows": ready["enriched_rows"],
             "universe_size": ready["universe_size"],
             "coverage": ready["coverage"],
+            "close_basis": ready["close_basis"],
             "ext_backfill_rows": int(result.get("ext_backfill_rows") or 0),
             "minute_rows": int(result.get("minute_rows") or 0),
             "stage_errors": list(result.get("stage_errors") or [])[:5],
@@ -161,8 +239,8 @@ def record_attempt(
             # 上游快照: downstream(regime) 落盘时用它登记「我是基于什么算的」,
             # 之后上游补齐了就能据此判定该重算。
             "upstream": {
-                "daily_days": int(result.get("daily_days") or 0),
                 "enriched_rows": ready["enriched_rows"],
+                "close_basis": ready["close_basis"],
                 "ext_rows": int(result.get("ext_backfill_rows") or 0),
             },
             "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
