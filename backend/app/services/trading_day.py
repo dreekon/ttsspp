@@ -5,8 +5,15 @@
 维持现状行为 (周几近似 + 快照新鲜度判据兜底), 不引入新依赖。
 
 探测链 (按确定性排序, 先到先得):
+  0. 本地交易日历表 (data/trading_calendar/all.parquet): 覆盖范围内直接给
+     确定答案, 覆盖不到 (未来日期) 返回 None 交给下一环。这份表由
+     scripts/ops/collect_trading_calendar.py 每个交易日 15:20 从通达信补齐,
+     是**唯一能回答「今天确定是/不是交易日」的源** —— 下面两环本质都是猜:
+     fuyao 的窗口只到它自己认的「今天」, tickflow 靠行情时间戳间接推断。
   1. fuyao 交易日历 (已配置 fuyao 时): GET /api/a-share/calendar/trading-days,
-     今天在近一年交易日列表内 ⇔ 交易日。权威日历, 无时段依赖, 无开盘缓冲问题。
+     今天在近一年交易日列表内 ⇔ 交易日。窗口是 [今日-1年, 今日] (服务端按
+     自己的时钟算), 因此**未来日期一律不在列表内** —— 见 _probe_fuyao 里的
+     范围判定, 不能把「不在列表」直接当成休市。
   2. tickflow 实时行情时间戳: 拉一篮流动性票快照 (单请求), max(timestamp)
      日期 == 今天 ⇔ 交易日。非交易日全市场戳停在上一交易日 (2026-08-29 周六
      实测 5551/5551, 含停牌股 — 戳是快照定版时刻, 非最后成交时刻);
@@ -28,6 +35,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, time as dt_time
+from pathlib import Path
 
 from app.market_time import CN_TZ, cn_now
 
@@ -64,6 +72,22 @@ def reset_cache() -> None:
         _CACHE.probed_at = 0.0
 
 
+def _data_dir() -> Path:
+    # backend/app/services/trading_day.py → parents[3] 才是仓库根
+    # (parents[2] 是 backend/; 同目录其它服务也一样, 别照抄 app/ 下的写法)
+    return Path(__file__).resolve().parents[3] / "data"
+
+
+def _probe_calendar(now: datetime) -> bool | None:
+    """本地交易日历表: 覆盖范围内 ⇔ 确定答案, 覆盖不到 → None。"""
+    try:
+        from app.services import trading_calendar
+
+        return trading_calendar.is_trading_day(now.date(), _data_dir())
+    except Exception:  # noqa: BLE001 — 日历坏了按未知处理, 不能让它拖垮探针
+        return None
+
+
 def _probe_fuyao(now: datetime) -> bool | None:
     """fuyao 交易日历: 今天在列表内 ⇔ 交易日。未配置 fuyao / 失败 → None。"""
     try:
@@ -73,7 +97,15 @@ def _probe_fuyao(now: datetime) -> bool | None:
             return None
         provider = custom_sources.get_provider("fuyao")
         days = provider.trading_days()
-        return now.date() in days if days else None
+        if not days:
+            return None
+        # 服务端窗口是 [今日-1年, 今日] 且「今日」按它自己的时钟算: 跨日瞬间
+        # 或时钟偏差时, 目标日可能**晚于列表最新日** —— 那是「它还没数据」,
+        # 不是「休市」。判 False 会让 is_trading_day 直接停摆(它只在 None 时
+        # 才去问下一环), 所以这种情况必须返 None。
+        if now.date() > max(days):
+            return None
+        return now.date() in days
     except Exception:  # noqa: BLE001 — 探针失败按未知处理, 不上抛
         return None
 
@@ -122,7 +154,9 @@ def is_trading_day(now: datetime | None = None) -> bool | None:
         ):
             return _CACHE.verdict
 
-    verdict = _probe_fuyao(now)
+    verdict = _probe_calendar(now)
+    if verdict is None:
+        verdict = _probe_fuyao(now)
     if verdict is None:
         verdict = _probe_tickflow(now)
 

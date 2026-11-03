@@ -25,8 +25,20 @@ def _clean_cache():
     reset_cache()
 
 
+@pytest.fixture(autouse=True)
+def _neutral_calendar(monkeypatch):
+    """默认把本地日历表置为「无资格回答」, 让各用例只测自己要测的那一环。
+
+    不加这层的话每个用例都会打真实 `data/trading_calendar/all.parquet`,
+    结论随采集任务跑没跑、今天在不在表里而漂移 —— 这正是
+    `trading_calendar` 那篇注释里提醒过的坑。
+    """
+    monkeypatch.setattr(trading_day, "_probe_calendar", lambda now: None)
+
+
 def _no_probes(monkeypatch):
     """探测函数替换为爆炸 — 用于验证未被打到。"""
+    monkeypatch.setattr(trading_day, "_probe_calendar", lambda now: (_ for _ in ()).throw(AssertionError("不应探测")))
     monkeypatch.setattr(trading_day, "_probe_fuyao", lambda now: (_ for _ in ()).throw(AssertionError("不应探测")))
     monkeypatch.setattr(trading_day, "_probe_tickflow", lambda now: (_ for _ in ()).throw(AssertionError("不应探测")))
 
@@ -276,3 +288,84 @@ def test_unknown_verdict_is_cached_within_short_ttl(monkeypatch):
     assert is_trading_day(monday) is None
     assert is_trading_day(monday) is None
     assert calls == {"fuyao": 1, "tickflow": 1}
+
+
+# ---- 本地交易日历表 (探测链第 0 环) ----
+
+def test_calendar_wins_before_fuyao(monkeypatch):
+    """日历覆盖范围内直接给答案, 不再问 fuyao (它是猜, 日历是知道)。"""
+    monday = datetime(2026, 9, 7, 10, 0, tzinfo=CN)
+    monkeypatch.setattr(trading_day, "_probe_calendar", lambda now: False)
+    monkeypatch.setattr(
+        trading_day, "_probe_fuyao",
+        lambda now: (_ for _ in ()).throw(AssertionError("日历已有结论不应继续探测")),
+    )
+    assert is_trading_day(monday) is False
+
+
+def test_calendar_out_of_range_falls_through(monkeypatch):
+    """超出日历范围 (未来日期) → None, 继续走 fuyao。"""
+    tomorrow = datetime(2026, 11, 4, 10, 0, tzinfo=CN)
+    monkeypatch.setattr(trading_day, "_probe_calendar", lambda now: None)
+    monkeypatch.setattr(trading_day, "_probe_fuyao", lambda now: True)
+    assert is_trading_day(tomorrow) is True
+
+
+def test_calendar_probe_swallows_error(monkeypatch):
+    """日历表损坏/缺失 → None, 不能把探针整个拖挂。"""
+    from app.services import trading_calendar
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("parquet corrupted")
+
+    monkeypatch.setattr(trading_calendar, "is_trading_day", _boom)
+    assert trading_day._probe_calendar(datetime(2026, 9, 7, 10, 0, tzinfo=CN)) is None
+
+
+def test_calendar_probe_reads_repo_data_dir():
+    """路径必须指向仓库根的 data/, 而不是 backend/data/ 之类的错层。"""
+    from pathlib import Path
+
+    assert trading_day._data_dir() == Path(__file__).resolve().parents[2] / "data"
+    assert trading_day._data_dir().name == "data"
+    assert trading_day._data_dir().parent.name == "tsp"
+
+
+# ---- fuyao 日历的「未来日期不在列表」语义 ----
+
+def test_fuyao_future_date_is_unknown_not_holiday(monkeypatch):
+    """服务端窗口是 [今日-1年, 今日]: 目标日晚于列表最新日 = 它还没数据, 不是休市。
+
+    判 False 会让 is_trading_day 直接停摆 —— 它只在 None 时才去问下一环 ——
+    所以这条必须显式守住。
+    """
+    class _P:
+        @staticmethod
+        def trading_days():
+            return {date(2026, 9, 3), date(2026, 9, 4)}
+
+    from app.data_providers import custom as custom_sources
+
+    monkeypatch.setattr(custom_sources, "is_custom_provider", lambda name: True)
+    monkeypatch.setattr(custom_sources, "get_provider", lambda name: _P())
+    monday = datetime(2026, 9, 7, 10, 0, tzinfo=CN)
+    assert trading_day._probe_fuyao(monday) is None
+
+
+def test_fuyao_holiday_inside_window_is_false(monkeypatch):
+    """范围内但不在列表 → 确定休市。"""
+
+    class _P:
+        @staticmethod
+        def trading_days():
+            return {date(2026, 9, 3), date(2026, 9, 7)}
+
+    from app.data_providers import custom as custom_sources
+
+    monkeypatch.setattr(custom_sources, "is_custom_provider", lambda name: True)
+    monkeypatch.setattr(custom_sources, "get_provider", lambda name: _P())
+    in_list = datetime(2026, 9, 7, 10, 0, tzinfo=CN)
+    assert trading_day._probe_fuyao(in_list) is True
+    # 9-5 是周六, 探针本身不判周末, 只判「在不在列表」
+    not_in_list = datetime(2026, 9, 5, 10, 0, tzinfo=CN)
+    assert trading_day._probe_fuyao(not_in_list) is False
