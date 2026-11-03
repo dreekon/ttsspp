@@ -398,6 +398,16 @@ def fetch_quotes(symbols: list[str], capset: CapabilitySet, timeout_s: float = 8
 
     优先用 quote.batch;否则降级为 quote.by_symbol 单股请求。
     timeout_s: 单批次请求超时(秒)，防止 API 卡死阻塞整个请求。
+
+    **当前无调用方** (2026-11-03 核实): 全仓 grep 只命中本定义, 6 个 import
+    `services.watchlist` 的模块分别用 `list_groups` / `list_symbols` / `revision`;
+    自选页 API (`api/watchlist.py`) 直接 JOIN `repo.get_enriched_latest()`, 不走实时接口。
+
+    保留但它有两个坑, 谁要重新启用必须先处理:
+    1. 无条件 `get_client()` 直连 TickFlow, 无视 `preferences.get_realtime_data_provider()`
+       —— 自定义源部署下与行情卡片不同源;
+    2. 无 QUOTE_BATCH/QUOTE_BY_SYMBOL 能力时 (Free 档) **静默返回 []**,
+       调用方会误以为「这些标的没行情」。
     """
     if not symbols:
         return []
