@@ -1111,7 +1111,7 @@ def _push_phase_change_alert(data_dir) -> None:
     logger.info("phase change alert: %s (severity=%s)", msg, severity)
 
 
-def _run_tracked(fn, job_label: str) -> bool:
+def _run_tracked(fn, job_label: str, *, on_result=None) -> bool:
     """调度触发时包装 JobStore 跟踪，确保同步历史有记录。
 
     单飞: 若已有活跃(pending∨running)任务(手动同步中), 本次调度直接跳过, 不并发。
@@ -1141,7 +1141,11 @@ def _run_tracked(fn, job_label: str) -> bool:
 
     succeeded = False
     try:
-        result = run_with_capacity(job_id, lambda: fn(on_progress=progress))
+        result = run_with_capacity(
+            job_id,
+            lambda: fn(on_progress=progress, on_result=on_result) if on_result is not None
+            else fn(on_progress=progress),
+        )
         job_store.succeed(job_id, result)
         succeeded = True
         logger.info("scheduled %s completed: job_id=%s", job_label, job_id)
@@ -1156,9 +1160,15 @@ def _run_tracked(fn, job_label: str) -> bool:
     return succeeded
 
 
-def _scheduled_pipeline_task(pipeline_fn) -> None:
+def _scheduled_pipeline_task(pipeline_fn, *, on_result=None) -> None:
     """Run the scheduled lab cycle (weekly mining + daily guardian) after pipeline success."""
-    if not _run_tracked(pipeline_fn, "daily_pipeline"):
+    # 只有一个入口时直接调（也便于测试打桩只接受位置参数）；
+    # on_result 仅在需要登记「当日数据是否就绪」时传入。
+    if on_result is None:
+        ok = _run_tracked(pipeline_fn, "daily_pipeline")
+    else:
+        ok = _run_tracked(pipeline_fn, "daily_pipeline", on_result=on_result)
+    if not ok:
         return
     try:
         from app.services.lab_schedule import run_scheduled_lab
@@ -1435,7 +1445,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     )
 
     # 盘后: 日 K + enriched（时间由偏好决定）
-    def _pipeline_then_refresh(on_progress=None):
+    def _pipeline_then_refresh(on_progress=None, on_result=None):
         # 与手动触发 (/api/pipeline/run) 对齐: 管道落盘后重建 Polars 内存缓存,
         # 否则 live_agg 的昨日连板数等基准列会停留在旧交易日, 次日开盘连板梯队
         # 整体少算一档 (仅手动触发或重启才会刷缓存, cron 调度路径此前漏了这步)。
@@ -1456,15 +1466,103 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
             # 仍需刷进内存缓存, 否则 live_agg 基准列停留在旧交易日。放 finally 保证部分
             # 成功也生效; 随后异常继续上抛, 由 _run_tracked 标记任务 failed。
             repo.refresh_cache()
+        if on_result is not None:
+            on_result(result)
         return result
 
+    # 每次管道跑完登记「当日数据到了没有」(见 services/pipeline_state.py)。
+    # 用管道实际产出判定, 不列数据源清单, 新增数据源自动纳入。
+    def _record_state(trigger: str, result) -> None:
+        try:
+            from app.services.pipeline_state import record_attempt
+            from app.market_time import cn_today
+
+            record_attempt(repo.store.data_dir, cn_today(), result, trigger=trigger)
+        except Exception as e:  # noqa: BLE001 — 状态记录失败不得阻断管道
+            logger.warning("pipeline_state 记录失败: %s", e)
+
+    def _pipeline_with_state(trigger: str):
+        def _inner():
+            # 复用 _scheduled_pipeline_task 的单飞/执行槽 + _pipeline_then_refresh 的
+            # qs.paused() 与 refresh_cache —— 不能自己直接调 run_now, 否则重试会与
+            # 实时行情写同一批 parquet 造成竞态。
+            return _scheduled_pipeline_task(
+                _pipeline_then_refresh,
+                on_result=lambda r: _record_state(trigger, r),
+            )
+        return _inner
+
     scheduler.add_job(
-        lambda: _scheduled_pipeline_task(_pipeline_then_refresh),
+        _pipeline_with_state("cron"),
         trigger=CronTrigger(day_of_week="mon-fri",
                             hour=sched["hour"], minute=sched["minute"],
                             timezone="Asia/Shanghai"),
         id="daily_pipeline",
         misfire_grace_time=3600,
+        replace_existing=True,
+    )
+
+    # ---- 盘后补跑: 上游当日数据没到就重试 ----
+    # 2026-11-02 事故: 19:00 跑管道时 fuyao 收盘数据还没到(日K 0 天入库)、LGDB
+    # 估值索引也没有该日, 管道照常往下走, 用盘中快照当收盘价把 regime 写坏
+    # (涨停 51, 真值 126), 之后数据补全也没重算。这里每小时补一次, 直到核心
+    # 数据就绪; 次日 08:00 仍未就绪则报警(列出缺哪些)。
+    def _pipeline_retry():
+        from app.market_time import cn_today
+        from app.services.pipeline_state import core_ready
+
+        day = cn_today()
+        if core_ready(repo.store.data_dir, day):
+            logger.info("pipeline retry: %s 核心数据已就绪, 跳过", day)
+            return
+        logger.info("pipeline retry: %s 核心数据未就绪, 补跑管道", day)
+        _pipeline_with_state("retry")()
+
+    scheduler.add_job(
+        _pipeline_retry,
+        # 每小时一次, 只覆盖盘后到次日凌晨: 20:00~07:00。
+        # 09:00 之后不再补跑 —— 那是盘中, 补跑会把盘中价格写进"当日收盘"分区。
+        trigger=CronTrigger(day_of_week="mon-fri", hour="20-23,0-7", minute=0,
+                            timezone="Asia/Shanghai"),
+        id="daily_pipeline_retry",
+        # 服务重启错过某次触发时, 1 小时内仍补跑; 超过就等下一个整点。
+        misfire_grace_time=3600,
+        # 多次错过只跑一次, 不排队补发。
+        coalesce=True,
+        # 上一次还没跑完就不叠加 —— 但 _run_tracked 的单飞会再挡一层。
+        max_instances=1,
+        replace_existing=True,
+    )
+
+    # 次日 08:00 数据缺口的最终告警(不重试, 只报告)。
+    def _pipeline_ready_alert():
+        from app.market_time import cn_today
+        from app.services import pipeline_state
+        from app.services.trading_day import is_trading_day
+
+        # 周末 cn_today() 不是交易日 —— 直接跳过非交易日, 避免对没跑管道的日子报警。
+        day = cn_today()
+        if is_trading_day() is False:
+            return
+        missing = pipeline_state.missing_summary(repo.store.data_dir, day)
+        if not missing:
+            logger.info("pipeline ready check: %s 无缺口", day)
+            return
+        msg = f"⚠️ {day} 数据未完整: " + "; ".join(missing)
+        logger.warning(msg)
+        try:
+            from app.services.news_analysis import _push_wb
+
+            _push_wb(f"数据就绪检查 {day}", msg[:600])
+        except Exception as e:  # noqa: BLE001 — 报警失败不影响主链路
+            logger.warning("pipeline ready alert push failed: %s", e)
+
+    scheduler.add_job(
+        _pipeline_ready_alert,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=8, minute=0,
+                            timezone="Asia/Shanghai"),
+        id="daily_pipeline_ready_alert",
+        misfire_grace_time=7200,
         replace_existing=True,
     )
 
