@@ -807,6 +807,63 @@ export interface AuctionBenchmarkPayload {
   items?: AuctionBenchmarkItem[]
 }
 
+/** 竞价快照单行 (高开幅度 + 竞价量比, 均为客观读数) */
+export interface AuctionSnapshotRow {
+  symbol: string
+  name?: string | null
+  open: number
+  prev_close: number
+  gap_pct: number
+  /** 竞价成交量 (手); 窗口外抓取时为 null (累计量口径不同) */
+  auction_volume?: number | null
+  /** 过去 5 个交易日全天成交量均值 (手) */
+  vol_baseline?: number | null
+  /** 竞价量比; 窗口外抓取或基准缺失时为 null */
+  vol_ratio?: number | null
+  industry?: string | null
+  concepts?: string | null
+}
+
+export interface AuctionIndustryBucket {
+  industry: string
+  sample: number
+  avg: number
+  median: number
+  up_rate: number
+}
+
+/** 09:25 竞价快照 (自采; 竞价明细无历史接口, 从采集启用之日起积累) */
+export interface AuctionSnapshotPayload {
+  schema?: number
+  state: 'ok' | 'no_data' | 'not_ready' | 'unavailable'
+  reason?: string
+  date?: string
+  slot?: string
+  captured_at?: string
+  basis_key?: string
+  price_basis?: string
+  drift_minutes?: number | null
+  prev_date?: string | null
+  sample?: number
+  expected_sample?: number
+  coverage_rate?: number | null
+  avg?: number
+  median?: number
+  up_count?: number
+  down_count?: number
+  flat_count?: number
+  up_rate?: number
+  deep_gap_5?: number
+  deep_loss_5?: number
+  top?: AuctionSnapshotRow[]
+  hits?: AuctionSnapshotRow[]
+  hit_count?: number
+  thresholds?: { gap_pct: number; vol_ratio: number }
+  by_industry?: AuctionIndustryBucket[]
+  warnings?: string[]
+  available_dates?: string[]
+}
+
 // ===== Strategy Engine =====
 /** 参数级联显隐条件 (UI 元数据, 后端原样透传)。三种形态可递归组合:
  *  { param, in } — values[param] ∈ in;  { all: [...] } — 全部成立;  { any: [...] } — 任一成立 */
@@ -4699,6 +4756,16 @@ export const api = {
     request<AuctionBenchmarkPayload>(
       `/api/market-recap/auction-benchmark${date ? `?date=${encodeURIComponent(date)}` : ''}`,
     ),
+
+  /** 09:25 竞价快照 (自采全市场; 无历史接口, 从采集启用之日起积累) */
+  auctionSnapshot: (date?: string) =>
+    request<AuctionSnapshotPayload>(
+      `/api/abnormal/auction${date ? `?date=${encodeURIComponent(date)}` : ''}`,
+    ),
+
+  /** 已落盘的竞价快照日期清单 */
+  auctionSnapshotDates: () =>
+    request<{ count: number; dates: string[] }>('/api/abnormal/auction/snapshots'),
 
   reviewReportSave: (r: {
     as_of: string; focus?: string; content: string

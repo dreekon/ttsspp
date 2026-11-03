@@ -78,3 +78,49 @@ def abnormal_overview(
     quote_service = getattr(request.app.state, "quote_service", None)
     payload = build_overview(repo, quote_service, min_closeness=min_closeness, limit=limit)
     return {**payload, "rows": _with_ext_labels(payload["rows"], repo)}
+
+
+@router.get("/auction")
+def abnormal_auction(
+    request: Request,
+    date: str | None = Query(None, description="目标日期 YYYY-MM-DD, 缺省取最近一张"),
+):
+    """竞价异动: 09:25 竞价快照 + 全市场高开分布 + 异动筛选命中。
+
+    数据来自本地 `data/auction_snapshot/date=*.json` (每交易日一张)。
+    竞价明细无历史接口, 快照只能当日 9:25-9:30 采集, 缺失的日期无法回补 —
+    接口对无快照的日期如实返回 state=no_data 并说明原因, 不现抓充数。
+    """
+    from datetime import date as date_cls
+
+    from app.services import auction_snapshot
+
+    data_dir = request.app.state.repo.store.data_dir
+    target = None
+    if date:
+        try:
+            target = date_cls.fromisoformat(date)
+        except ValueError:
+            return {"state": "no_data", "reason": f"日期格式错误: {date}"}
+    payload = auction_snapshot.get_latest(data_dir, target)
+    if payload.get("state") != "ok":
+        return payload
+    # 命中行与 top 行补行业/概念归属 (与 /intraday、/overview 同一套)
+    repo = request.app.state.repo
+    for key in ("top", "hits"):
+        if payload.get(key):
+            payload[key] = _with_ext_labels(payload[key], repo)
+    return payload
+
+
+@router.get("/auction/snapshots")
+def abnormal_auction_snapshots(request: Request):
+    """已落盘的竞价快照日期清单 (供前端选择历史日)。"""
+    from app.services import auction_snapshot
+
+    data_dir = request.app.state.repo.store.data_dir
+    days = auction_snapshot.list_snapshots(data_dir)
+    return {
+        "count": len(days),
+        "dates": [d.isoformat() for d in days],
+    }

@@ -8,7 +8,7 @@ import {
 import {
   api, type AbnormalExtLabels, type AbnormalIntradayRow, type AbnormalOverview,
   type AbnormalRow, type AbnormalStatus, type AuctionBenchmarkItem,
-  type AuctionBenchmarkPayload, type IntradaySignalKey,
+  type AuctionBenchmarkPayload, type AuctionSnapshotPayload, type IntradaySignalKey,
 } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { storage } from '@/lib/storage'
@@ -306,7 +306,46 @@ function AuctionView({ onOpenStock }: {
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 overflow-y-auto">
       <BenchmarkCard q={q} onOpenStock={onOpenStock} />
 
-      {/* 全市场竞价扫描: 采集任务启用后填充 (接口与批量能力已验证) */}
+      {/* 全市场竞价扫描: 09:25 竞价终态自采快照 (每交易日 9:26/9:28/9:29 各采一次) */}
+      <AuctionScanCard onOpenStock={onOpenStock} />
+
+      <p className="px-1 text-[10px] leading-relaxed text-muted/70">
+        风向标为同花顺盘前竞价筛选名单 (每日约 5~6 只)。60 日回测: 名单当日开盘买入均值 +0.54%
+        (超额 +0.44%), 但高开 ≥5% 子集当日 -1.97% — 追高是陷阱, 次日无显著优势, 仅作当日观察。
+      </p>
+    </div>
+  )
+}
+
+/** 全市场竞价扫描卡: 09:25 竞价终态自采快照 (高开分布 + 竞价量比异动)。
+
+ * 数据只在 [09:25, 09:30) 采集, 窗口外一律拒绝 —— 竞价量比依赖「此刻 volume
+ * 就是竞价成交量」, 进了连续竞价后累计量污染, 量比全错。所以本卡对
+ * state=no_data / not_ready 如实说明「没有」, 不拿盘中数据冒充竞价。
+ */
+function AuctionScanCard({ onOpenStock }: {
+  onOpenStock: (symbol: string, name?: string, navList?: NavItem[]) => void
+}) {
+  const q = useQuery({
+    queryKey: ['auction-snapshot', 'latest'],
+    queryFn: () => api.auctionSnapshot(),
+    staleTime: 5 * 60_000,
+    retry: 1,
+  })
+  const d = q.data
+  const [expanded, setExpanded] = useState(false)
+
+  if (q.isLoading) {
+    return (
+      <div className="rounded-card border border-border bg-surface px-4 py-4 text-xs text-muted">
+        正在读取竞价快照…
+      </div>
+    )
+  }
+
+  // 尚无快照: 如实说明为何没有, 并给出采集时间点
+  if (!d || d.state === 'no_data' || d.state === 'not_ready' || d.state === 'unavailable') {
+    return (
       <div className="rounded-card border border-dashed border-border bg-surface/50 px-4 py-4">
         <div className="flex items-start gap-3">
           <span className="grid h-8 w-8 shrink-0 place-items-center rounded bg-elevated/60">
@@ -316,21 +355,151 @@ function AuctionView({ onOpenStock }: {
             <div className="flex items-center gap-2">
               <span className="text-xs font-medium text-foreground">全市场竞价扫描</span>
               <span className="rounded-full border border-border bg-elevated px-2 py-px text-[9px] leading-tight text-muted">
-                待采集任务启用
+                {d?.state === 'unavailable' ? '非交易日' : '尚无快照'}
               </span>
             </div>
             <p className="mt-1.5 text-[11px] leading-relaxed text-muted">
-              9:25 竞价终态后扫描全市场 (实测 5547 只约 2 秒), 自动筛出高开 ≥5% 且竞价量比 ≥10
-              的标的并按日落盘积累历史。竞价明细无历史接口, 数据从采集启用之日起积累。
+              {d?.reason || '每交易日 9:26 / 9:28 / 9:29 各采一次竞价终态快照, 首次采集后这里显示全市场高开分布与竞价量比异动。'}
+            </p>
+            <p className="mt-1 text-[10px] leading-relaxed text-muted/70">
+              竞价明细无历史接口, 数据从采集启用之日起积累 — 已错过的交易日无法回补。
             </p>
           </div>
         </div>
       </div>
+    )
+  }
 
-      <p className="px-1 text-[10px] leading-relaxed text-muted/70">
-        风向标为同花顺盘前竞价筛选名单 (每日约 5~6 只)。60 日回测: 名单当日开盘买入均值 +0.54%
-        (超额 +0.44%), 但高开 ≥5% 子集当日 -1.97% — 追高是陷阱, 次日无显著优势, 仅作当日观察。
+  const upRate = d.up_rate ?? 0
+  const rows = expanded ? (d.top || []) : (d.top || []).slice(0, 10)
+  const hitRows = d.hits || []
+
+  return (
+    <div className="rounded-card border border-border bg-surface">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border px-4 py-2.5">
+        <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+          <Radar className="h-3.5 w-3.5 text-accent" />
+          全市场竞价扫描
+        </span>
+        <span className="text-[10px] text-muted">
+          {d.date} {d.slot} · 采集 {d.captured_at}
+        </span>
+        <span className="ml-auto flex items-center gap-3 text-[10px] text-muted">
+          <span>样本 {d.sample} / {d.expected_sample} ({((d.coverage_rate ?? 0) * 100).toFixed(1)}%)</span>
+        </span>
+      </div>
+
+      {/* 分布概览 */}
+      <div className="grid grid-cols-2 gap-x-4 gap-y-2 px-4 py-3 sm:grid-cols-4">
+        <Stat label="平均高开" value={fmtPct((d.avg ?? 0) / 100)} tone={d.avg} />
+        <Stat label="高开占比" value={`${(upRate * 100).toFixed(1)}%`} tone={upRate - 0.5} />
+        <Stat label="高开≥5%" value={String(d.deep_gap_5 ?? 0)} tone={d.deep_gap_5} />
+        <Stat label="低开≤-5%" value={String(d.deep_loss_5 ?? 0)} tone={-(d.deep_loss_5 ?? 0)} />
+      </div>
+
+      {d.warnings?.length ? (
+        <div className="border-t border-border bg-elevated/30 px-4 py-1.5 text-[10px] text-amber-500">
+          {d.warnings.join(' · ')}
+        </div>
+      ) : null}
+
+      {/* 异动命中 */}
+      {hitRows.length > 0 && (
+        <div className="border-t border-border px-4 py-2.5">
+          <div className="mb-1.5 flex items-center gap-2">
+            <span className="text-[11px] font-medium text-foreground">竞价异动命中</span>
+            <span className="rounded-full bg-accent/10 px-1.5 py-px text-[9px] text-accent">
+              高开≥{(d.thresholds?.gap_pct ?? 5).toFixed(0)}% 且 量比≥{(d.thresholds?.vol_ratio ?? 10).toFixed(0)}
+            </span>
+            <span className="text-[10px] text-muted">{hitRows.length} 只</span>
+          </div>
+          <AuctionTable rows={hitRows} onOpenStock={onOpenStock} showRatio />
+        </div>
+      )}
+
+      {/* 高开前列 */}
+      <div className="border-t border-border px-4 py-2.5">
+        <div className="mb-1.5 flex items-center gap-2">
+          <span className="text-[11px] font-medium text-foreground">高开幅度前列</span>
+          <span className="text-[10px] text-muted">客观读数, 不排序评分</span>
+          {(d.top?.length ?? 0) > 10 && (
+            <button
+              type="button"
+              onClick={() => setExpanded(v => !v)}
+              className="ml-auto text-[10px] text-accent hover:underline"
+            >
+              {expanded ? '收起' : `展开全部 ${d.top?.length}`}
+            </button>
+          )}
+        </div>
+        <AuctionTable rows={rows} onOpenStock={onOpenStock} />
+      </div>
+
+      <p className="border-t border-border px-4 py-2 text-[10px] leading-relaxed text-muted/70">
+        竞价快照采集于 09:25-09:30 窗口内 (量比 = 竞价成交量 / 过去 5 日均量)。
+        基准口径: {d.price_basis}。窗口外采集会停用量比 — 累计成交量与竞价量不是一回事。
       </p>
+    </div>
+  )
+}
+
+function Stat({ label, value, tone }: { label: string; value: string; tone?: number | null }) {
+  const cls = tone == null || tone === 0 ? 'text-foreground'
+    : tone > 0 ? 'text-red-500' : 'text-green-500'
+  return (
+    <div className="min-w-0">
+      <div className="text-[10px] text-muted">{label}</div>
+      <div className={`mt-0.5 text-sm font-medium tabular-nums ${cls}`}>{value}</div>
+    </div>
+  )
+}
+
+function AuctionTable({ rows, onOpenStock, showRatio }: {
+  rows: NonNullable<AuctionSnapshotPayload['top']>
+  onOpenStock: (symbol: string, name?: string, navList?: NavItem[]) => void
+  showRatio?: boolean
+}) {
+  if (!rows.length) {
+    return <div className="py-2 text-[11px] text-muted">无数据</div>
+  }
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-[11px]">
+        <thead>
+          <tr className="text-left text-[10px] text-muted">
+            <th className="py-1 pr-2 font-normal">代码</th>
+            <th className="py-1 pr-2 font-normal">名称</th>
+            <th className="py-1 pr-2 text-right font-normal">开盘</th>
+            <th className="py-1 pr-2 text-right font-normal">昨收</th>
+            <th className="py-1 pr-2 text-right font-normal">高开</th>
+            {showRatio && <th className="py-1 pr-2 text-right font-normal">量比</th>}
+            <th className="py-1 pr-2 font-normal">行业</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(r => (
+            <tr
+              key={r.symbol}
+              className="cursor-pointer border-t border-border/40 hover:bg-elevated/40"
+              onClick={() => onOpenStock(r.symbol, r.name ?? undefined)}
+            >
+              <td className="py-1 pr-2 font-mono text-[10px] text-muted">{r.symbol}</td>
+              <td className="py-1 pr-2 text-foreground">{r.name || '—'}</td>
+              <td className="py-1 pr-2 text-right tabular-nums">{fmtPrice(r.open)}</td>
+              <td className="py-1 pr-2 text-right tabular-nums text-muted">{fmtPrice(r.prev_close)}</td>
+              <td className={`py-1 pr-2 text-right tabular-nums ${priceColorClass(r.gap_pct / 100)}`}>
+                {fmtPct(r.gap_pct / 100)}
+              </td>
+              {showRatio && (
+                <td className="py-1 pr-2 text-right tabular-nums">
+                  {r.vol_ratio != null ? `${r.vol_ratio.toFixed(1)}×` : '—'}
+                </td>
+              )}
+              <td className="py-1 pr-2 text-[10px] text-muted">{r.industry || '—'}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   )
 }

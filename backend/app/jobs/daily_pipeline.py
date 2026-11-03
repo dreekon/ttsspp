@@ -1542,6 +1542,47 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         except Exception as e:  # noqa: BLE001
             logger.warning("分时缓冲收盘落盘失败: %s", e)
 
+    # 09:25 竞价快照: 集合竞价终态 → 全市场高开分布 + 竞价异动筛选。
+    # 窗口极窄 (09:25~09:30), 且必须落在窗口内才有意义 —— 快照里的量比依赖
+    # 「此刻的 volume 就是竞价成交量」, 一旦进了连续竞价, 累计量污染, 量比全错。
+    # 因此设 3 个触发点 (09:26/09:28/09:29), 各自独立校验窗口, 先到的成功、
+    # 后到的覆盖 (竞价后段分区仍在被 quote_service 覆写, 以最后一次为准)。
+    # 服务层 check_capture_window 会拒绝窗口外调用, 所以多余触发点不会写坏数据。
+    def _capture_auction_snapshot():
+        from app.services.auction_snapshot import capture
+        from app.services.trading_day import is_trading_day
+
+        if is_trading_day() is False:
+            return
+        app_state = _get_app_state()
+        repo = getattr(app_state, "repo", None)
+        if repo is None:
+            return
+        industry_map: dict = {}
+        try:
+            from app.api.abnormal import _ext_label_maps
+
+            industry_map, _ = _ext_label_maps(repo)
+        except Exception as e:  # noqa: BLE001 — 归属只是展示增强
+            logger.debug("竞价快照行业归属加载失败: %s", e)
+        try:
+            result = capture(repo.store.data_dir, industry_map=industry_map)
+        except Exception as e:  # noqa: BLE001 — 竞价采集失败不影响行情主链路
+            logger.warning("竞价快照采集失败: %s", e)
+            return
+        if result.get("state") != "ok":
+            logger.info("竞价快照跳过: %s", result.get("reason"))
+
+    for _minute in (26, 28, 29):
+        scheduler.add_job(
+            _capture_auction_snapshot,
+            trigger=CronTrigger(day_of_week="mon-fri", hour=9, minute=_minute,
+                                timezone="Asia/Shanghai"),
+            id=f"auction_snapshot_{_minute:02d}",
+            misfire_grace_time=60,
+            replace_existing=True,
+        )
+
     # WorkBuddy automation 搬迁 (2026-10-17): 交易采集/信号脚本族 → TSP scheduler
     from app.jobs.trading_scripts import register_trading_jobs
     register_trading_jobs(scheduler)
