@@ -48,7 +48,7 @@ from app.plugins.fuyao.client import FuyaoClient, FuyaoError
 logger = logging.getLogger(__name__)
 
 # 只声明真实提供的数据集; 其余数据集 provider_has_dataset 返回 False → 回退 tickflow
-_DATASETS = ("realtime", "daily", "adj_factor", "financial")
+_DATASETS = ("realtime", "daily", "index", "adj_factor", "financial")
 
 API_KEY_ENV = "FUYAO_API_KEY"
 SECRETS_FIELD = "fuyao_api_key"  # UI 配置的 Key 存 secrets.json, 优先级高于 .env
@@ -116,6 +116,15 @@ class _FuyaoConfig:
     datasets: dict = field(default_factory=lambda: dict.fromkeys(_DATASETS))
     path: None = None
     builtin: bool = True
+
+
+def _ms_to_date(ms: int):
+    """毫秒时间戳(北京零点) → date。与 kline_sync 的 `_timestamp_to_beijing_datetime` 同口径。"""
+    from datetime import datetime as _dt
+    from datetime import timedelta as _td
+    from datetime import timezone as _tz
+
+    return _dt.fromtimestamp(ms / 1000, tz=_tz(_td(hours=8))).date()
 
 
 def _to_float(value) -> float | None:
@@ -459,6 +468,66 @@ class FuyaoProvider:
         logger.info("扶摇指数行情拉取完成: %d 条(请求 %d 只)", len(records), len(wanted))
         return records
 
+    def get_index_daily(
+        self,
+        symbols: list[str],
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        on_chunk_done: Callable[[int, int], None] | None = None,
+    ) -> pl.DataFrame:
+        """指数日K → 内部契约, 与个股日K同列。
+
+        扶摇的指数在 `/api/a-share-index/prices/snapshot` 与 `prices/historical`
+        (同一 historical 端点, thscode 传 `000001.SH` 即可), 2026-11-03 实测
+        `000001.SH` 5 天返 5 根、`close_price=3608.1` 与本地分区一致。
+
+        逐只请求: 全市场约 600 个指数, 单只 ~66ms, 单线程约 40 秒 —— 指数同步
+        每天只跑一次, 不值得为它做批量端点(扶摇也没有)。
+        北交所指数(.BJ)扶摇不覆盖, 跳过。
+        """
+        wanted = [s for s in symbols if s and not s.upper().endswith(".BJ")]
+        if not wanted:
+            return pl.DataFrame()
+        end_dt = end_time or datetime.now()
+        start_dt = start_time or (end_dt - timedelta(days=365))
+        start_ms = int(start_dt.timestamp() * 1000)
+        end_ms = int(end_dt.timestamp() * 1000)
+        client = self._get_client()
+        rows: list[dict] = []
+        failed = 0
+        for i, sym in enumerate(wanted, 1):
+            try:
+                items = client.historical_kline(sym, start_ms, end_ms, adjust="none")
+            except FuyaoError:
+                failed += 1
+                continue
+            for item in items or []:
+                ts = item.get("date_ms")
+                if ts is None:
+                    continue
+                vol = _to_float(item.get("volume"))
+                rows.append({
+                    "symbol": sym,
+                    "date": _ms_to_date(int(ts)),
+                    "open": _to_float(item.get("open_price")),
+                    "high": _to_float(item.get("high_price")),
+                    "low": _to_float(item.get("low_price")),
+                    "close": _to_float(item.get("close_price")),
+                    # 内部契约 volume 手: 扶摇指数 volume 是股, 与个股同口径 /100。
+                    # 实测 000001.SH 扶摇 5.3685e10 股 vs 本地分区 5.36848407e8 手。
+                    "volume": math.floor(vol / 100.0) if vol is not None else None,
+                    "amount": _to_float(item.get("turnover")),
+                    "quote_ts": None,
+                })
+            if on_chunk_done:
+                on_chunk_done(i, len(wanted))
+        if failed:
+            logger.warning("扶摇指数日K: %d/%d 只失败", failed, len(wanted))
+        if not rows:
+            return pl.DataFrame()
+        logger.info("扶摇指数日K拉取完成: %d 行 / %d 只", len(rows), len(wanted))
+        return pl.DataFrame(rows)
+
     # ---- daily ----
     def get_daily(
         self,
@@ -498,8 +567,21 @@ class FuyaoProvider:
         asset_type: str = "stock",
         on_chunk_done: Callable[[int, int], None] | None = None,
     ) -> Iterator[pl.DataFrame]:
-        """分批产出日K,供历史同步逐批落盘,避免全市场结果累积在内存。"""
-        if not symbols or asset_type != "stock":
+        """分批产出日K,供历史同步逐批落盘,避免全市场结果累积在内存。
+
+        `asset_type="index"` 走 `get_index_daily`(扶摇把指数与 A 股放在不同端点);
+        其余非 stock 类型(etf)仍空手而归, 由调用方回退 TickFlow。
+        """
+        if not symbols:
+            return
+        if asset_type == "index":
+            df = self.get_index_daily(symbols, start_time, end_time)
+            if not df.is_empty():
+                if on_chunk_done:
+                    on_chunk_done(1, 1)
+                yield df
+            return
+        if asset_type != "stock":
             return
         end_dt = end_time or datetime.now()
         start_dt = start_time or (end_dt - timedelta(days=365))

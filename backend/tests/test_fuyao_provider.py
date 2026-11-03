@@ -335,13 +335,75 @@ def test_client_requires_api_key():
 
 
 def test_datasets_declaration():
-    """声明 realtime/daily/adj_factor/financial; minute 未声明 (回退 tickflow)。"""
+    """声明 realtime/daily/index/adj_factor/financial; minute 未声明 (回退 tickflow)。"""
     config = FuyaoProvider().config
     assert "realtime" in config.datasets
     assert "daily" in config.datasets
+    # index 是 2026-11-03 补的: 扶摇服务端一直支持指数
+    # (/api/a-share-index/prices/snapshot 与同一个 prices/historical 端点),
+    # 只是 provider 没声明, 导致 index_sync 被迫硬编码去问 TickFlow。
+    assert "index" in config.datasets
     assert "adj_factor" in config.datasets
     assert "financial" in config.datasets
     assert "minute" not in config.datasets
+
+
+def test_index_daily_uses_hand_and_beijing_date(monkeypatch):
+    """指数日K: volume 股→手, date_ms(北京零点)→date, 列与个股日K一致。"""
+    import polars as pl
+
+    class _Client:
+        def historical_kline(self, thscode, start, end, adjust="none"):
+            assert adjust == "none"
+            # 2026-11-03 北京零点
+            return [{
+                "date_ms": 1793635200000,
+                "open_price": 3624.58, "high_price": 3624.58,
+                "low_price": 3580.38, "close_price": 3608.1,
+                "volume": 53684841000.0, "turnover": 810829280000.0,
+            }]
+
+    prov = FuyaoProvider()
+    monkeypatch.setattr(prov, "_get_client", lambda: _Client())
+    df = prov.get_index_daily(
+        ["000001.SH"],
+        datetime(2026, 11, 1), datetime(2026, 11, 4),
+    )
+    assert df.height == 1
+    row = df.row(0, named=True)
+    assert row["symbol"] == "000001.SH"
+    assert row["date"] == date(2026, 11, 3)
+    assert row["close"] == pytest.approx(3608.1)
+    # 股 → 手 (floor /100), 与本地 kline_index_daily 的 536848407 同口径
+    assert row["volume"] == 536848410
+    assert set(df.columns) == {
+        "symbol", "date", "open", "high", "low", "close", "volume", "amount", "quote_ts",
+    }
+
+
+def test_iter_daily_routes_index_to_get_index_daily(monkeypatch):
+    """iter_daily(asset_type="index") 走指数端点; 其它非 stock 类型仍空手而归。"""
+    import polars as pl
+
+    prov = FuyaoProvider()
+    called: list[str] = []
+
+    def _fake(symbols, start_time=None, end_time=None, on_chunk_done=None):
+        called.append("index")
+        return pl.DataFrame({"symbol": list(symbols), "date": [date(2026, 11, 3)],
+                             "close": [3608.1]})
+
+    monkeypatch.setattr(prov, "get_index_daily", _fake)
+    frames = list(prov.iter_daily(
+        ["000001.SH"], datetime(2026, 11, 1), datetime(2026, 11, 4), asset_type="index",
+    ))
+    assert called == ["index"]
+    assert len(frames) == 1 and frames[0].height == 1
+
+    # etf 不走指数路径 —— 扶摇没有 ETF, 由调用方回退
+    assert list(prov.iter_daily(
+        ["510300.SH"], datetime(2026, 11, 1), datetime(2026, 11, 4), asset_type="etf",
+    )) == []
 
 
 # ---- API Key 解析 (secrets.json > .env, 对齐 tickflow 语义) ----

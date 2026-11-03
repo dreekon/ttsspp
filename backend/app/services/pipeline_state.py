@@ -21,8 +21,10 @@ LGDB 的估值索引也没有这天 (`ext 回补 2026-11-02: 索引中无该日�
 
 ## 两层门禁
 
-- `core_ready`: 日K 已入库 **且** enriched 分区行数达到全市场 90%。
+- `core_ready`: enriched 分区行数达到全市场 90%。
   未就绪 → 触发重试; 次日 08:00 仍未就绪 → 报失败。
+  **不看 `quote_ts`** —— 它只反映写入路径, 不反映数据是否收盘定版(见
+  `compute_readiness` 里的说明)。
 - `ext_ready`: 增强数据(估值 ext / 分钟K)。未就绪只报「缺失清单」,
   **不判失败** —— 沿用 2026-10-23 的既定口径 (扩展字段是锦上添花, 缺了
   页面/实时行情/主策略照常工作, 计入失败会让人误以为「数据没同步成」)。
@@ -49,9 +51,11 @@ STATE_DIR = "pipeline_state"
 # 正常交易日覆盖率都在 94% 以上 (5568/5890), 阈值留足扰动空间。
 ENRICHED_COVERAGE_MIN = 0.90
 
-# enriched 分区里, quote_ts 落在 15:00 之后的行占比达到多少才算「收盘定版」。
-# 实测正常交易日 (10-30 / 11-02) 都是 1.0, 盘中数据是 0.0, 中间没有灰区,
-# 阈值取 0.8 留一点余量 (个别标的停牌/尾盘无成交会缺 quote_ts)。
+# 诊断用: enriched 分区里 quote_ts 落在 15:00 之后的行占比。
+# **不参与 core_ready 判定** —— quote_ts 只反映「哪条代码路径写的」:
+# quote_service 与 sync_daily_by_quotes 会填, sync_and_persist_daily_batch
+# (fuyao 历史接口) 不填。2026-11-03 的分区 quote_ts 全空但收盘价与 fuyao
+# 逐只一致, 拿它当判据会误判为「数据没到」。
 CLOSE_BASIS_MIN = 0.80
 
 
@@ -148,24 +152,25 @@ def compute_readiness(result: dict[str, Any], data_dir: Path, day: date) -> dict
     # start_date 就是 today, 于是它**恒为 0**(见 daily_pipeline 的
     # `sync_daily: [今天 ~ 今天] done, 0 days`), 拿它当判据永远判未就绪。
     #
-    # 真正的判据是「这个分区是不是收盘定版」: enriched 的 quote_ts 有没有
-    # 落在 15:00 之后。2026-11-02 的 regime 坏数据(涨停 51, 真值 126)就是用
-    # 盘中快照算出来的; 2026-11-03 19:00 那次 5569 行 quote_ts 全空, 同样是
-    # 盘中/回补数据, 不能当收盘用。
+    # 判据只有一条: **行数覆盖够**。
+    #
+    # 曾经试过用 `close_basis`(quote_ts 落在 15:00 之后的比例)判断「这份分区
+    # 是不是收盘定版」, 那是错的: `quote_ts` 只反映「哪条代码路径写的」, 不反映
+    # 「数据是不是收盘价」。实测 2026-11-03 的 kline_daily 分区 5569 行
+    # quote_ts 全空, 但与 fuyao 权威值逐只比对(000001.SZ 11.77/11.56、
+    # 300750.SZ 249.32/240.95、600519.SH 1480.0/1450.0)完全一致 —— 数据是对的,
+    # 只是走 `sync_and_persist_daily_batch`(fuyao 历史接口)不填 quote_ts。
+    #
+    # 「是不是收盘数据」改由**时间窗口**保证: 重试 job 从 20:00 起跑,
+    # 那时 fuyao 的当日收盘数据必然已出。`close_basis` 保留为诊断字段。
     rows_ok = universe > 0 and coverage >= ENRICHED_COVERAGE_MIN
-    basis_ok = basis is not None and basis >= CLOSE_BASIS_MIN
-    core_ready = bool(rows_ok and basis_ok)
+    core_ready = bool(rows_ok)
 
     missing: list[str] = []
     if coverage < ENRICHED_COVERAGE_MIN:
         missing.append(
             f"日K (enriched 分区仅 {rows}/{universe} 行, 覆盖率 {coverage:.1%})"
             if universe > 0 else "日K (标的总数为 0, 无法判断)"
-        )
-    elif not basis_ok:
-        missing.append(
-            "收盘定版 (enriched 无 15:00 之后的快照, 当前是盘中/回补数据, 不能当收盘价用)"
-            if basis is not None else "收盘定版 (enriched quote_ts 读不出)"
         )
 
     # 增强层: 只在核心已就绪时才报 —— 核心都没到时罗列增强层缺失会淹没真正的原因。

@@ -680,6 +680,10 @@ def test_quotes_flush_partition_keeps_quote_ts_for_integrity_scan(tmp_path, monk
             }]
 
     monkeypatch.setattr(tf_client, "get_client", lambda: SimpleNamespace(quotes=_FakeQuotes))
+    # 强制走 TickFlow 回退分支: 否则会用真实偏好(fuyao)去打线上接口
+    from app.services import preferences as _prefs
+
+    monkeypatch.setattr(_prefs, "get_daily_data_provider", lambda: "tickflow")
     monkeypatch.setattr(kline_sync, "cn_today", lambda: FRIDAY)
 
     repo = KlineRepository(DataStore(tmp_path))
@@ -690,6 +694,48 @@ def test_quotes_flush_partition_keeps_quote_ts_for_integrity_scan(tmp_path, monk
 
     part_dir = tmp_path / "kline_daily" / f"date={FRIDAY.isoformat()}"
     assert _quote_ts_max_ms(part_dir) == snapshot_ms
+
+
+def test_daily_by_quotes_prefers_plugin_over_tickflow(tmp_path, monkeypatch):
+    """`sync_daily_by_quotes` 必须先问偏好的数据源, 不能绕过它直连 TickFlow。
+
+    2026-11-03 的教训: 这里原来硬编码 `from app.tickflow.client import get_client`,
+    完全无视 `preferences.get_daily_data_provider()`。用户配了 fuyao 却仍去打
+    TickFlow(Free 档没有 QUOTE_POOL), 失败后 `return 0` 静默返回, 日志只有一条
+    warning, 看不出「配置被绕过」。
+    """
+    from app.services import kline_sync, preferences
+
+    monkeypatch.setattr(preferences, "get_daily_data_provider", lambda: "fake_src")
+
+    class _Provider:
+        @staticmethod
+        def get_realtime():
+            return [{
+                "symbol": "600001.SH", "open": 10.0, "high": 10.2, "low": 9.8,
+                "last_price": 10.1, "volume": 1000.0, "amount": 10100.0,
+                "timestamp": 1_700_000_000_000,
+            }]
+
+    from app.data_providers import custom as custom_sources
+
+    monkeypatch.setattr(custom_sources, "provider_has_dataset",
+                        lambda name, ds: name == "fake_src" and ds == "realtime")
+    monkeypatch.setattr(custom_sources, "get_provider", lambda name: _Provider())
+
+    # TickFlow 一旦被调用就算失败
+    from app.tickflow import client as tf_client
+
+    def _boom():
+        raise AssertionError("不应回退 TickFlow")
+
+    monkeypatch.setattr(tf_client, "get_client", _boom)
+    monkeypatch.setattr(kline_sync, "cn_today", lambda: FRIDAY)
+
+    from app.tickflow.repository import DataStore, KlineRepository
+
+    repo = KlineRepository(DataStore(tmp_path))
+    assert kline_sync.sync_daily_by_quotes(repo) == 1
 
 
 # ── 交易日历: 候选日真实化 (2026 中秋 09-25 休市误报 missing → gate 409) ──

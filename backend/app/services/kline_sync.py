@@ -521,13 +521,43 @@ def _sweep_stale_daily_staging(staging_base, max_age_s: int = 24 * 60 * 60) -> N
             logger.warning("failed to clean stale daily staging: %s", run_dir)
 
 
-def sync_daily_by_quotes(repo: KlineRepository) -> int:
-    """用实时行情接口拉全市场当日数据,覆写 kline_daily 今天分区。
+def _realtime_snapshot_records() -> list[dict]:
+    """全市场当日快照 → kline_daily 行 dict。**走数据源插件, 不绕过偏好**。
 
-    一个请求覆盖 ~5500 只股票,比 batch K-line 快几个数量级。
-    返回写入的行数。
+    2026-11-03 的教训: 这里原来是
+    `from app.tickflow.client import get_client` 直连 TickFlow 的
+    `quotes.get_by_universes`, 完全无视 `preferences.get_daily_data_provider()`。
+    用户配了 fuyao 却仍去打 TickFlow(Free 档没有 QUOTE_POOL), 失败后
+    `return 0` **静默返回**, 日志里只有一条 warning, 看不出「你的配置被绕过了」。
+
+    现在优先用当前偏好数据源的 `get_realtime()`, 只有它不可用才回退 TickFlow。
     """
-    from datetime import date as _date
+    from app.data_providers import custom
+    from app.services import preferences
+
+    provider_name = preferences.get_daily_data_provider()
+    records: list[dict] = []
+    if provider_name != "tickflow" and custom.provider_has_dataset(provider_name, "realtime"):
+        provider = custom.get_provider(provider_name)
+        try:
+            rows = provider.get_realtime() or []
+        except Exception as e:  # noqa: BLE001 — 插件失败回退 TickFlow, 不让管道中断
+            logger.warning("%s get_realtime 失败, 回退 TickFlow: %s", provider_name, e)
+            rows = []
+        for q in rows:
+            records.append({
+                "symbol": q.get("symbol"),
+                "open": q.get("open"),
+                "high": q.get("high"),
+                "low": q.get("low"),
+                "close": q.get("last_price"),
+                "volume": q.get("volume"),
+                "amount": q.get("amount"),
+                "quote_ts": q.get("timestamp"),
+            })
+        if records:
+            logger.info("sync_daily_by_quotes: %d 只来自数据源 %s", len(records), provider_name)
+            return records
 
     from app.tickflow.client import get_client
 
@@ -536,15 +566,13 @@ def sync_daily_by_quotes(repo: KlineRepository) -> int:
         resp = tf.quotes.get_by_universes(universes=["CN_Equity_A"])
     except Exception as e:
         logger.warning("get_by_universes failed: %s", e)
-        return 0
+        return []
 
     if not resp:
         logger.warning("get_by_universes returned empty")
-        return 0
+        return []
 
-    records = []
     for q in resp:
-        ext = q.get("ext") or {}
         records.append({
             "symbol": q.get("symbol"),
             "open": q.get("open"),
@@ -557,6 +585,18 @@ def sync_daily_by_quotes(repo: KlineRepository) -> int:
             # 缺失会让盘中覆写的分区在停机后被当成完整历史, 永远不进修复。
             "quote_ts": q.get("timestamp"),
         })
+    return records
+
+
+def sync_daily_by_quotes(repo: KlineRepository) -> int:
+    """用实时行情接口拉全市场当日数据,覆写 kline_daily 今天分区。
+
+    一个请求覆盖 ~5500 只股票,比 batch K-line 快几个数量级。
+    返回写入的行数。
+    """
+    records = _realtime_snapshot_records()
+    if not records:
+        return 0
 
     df = pl.DataFrame(records)
     if df.is_empty():
