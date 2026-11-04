@@ -57,7 +57,7 @@ facts:
     # 旧探针 grep 的是一个永远不存在的字符串 → 恒 FAIL。日志由 launchd 把
     # uvicorn 的 stderr 重定向而来，重启后行号会变，故用 tail -1。
     command: "grep -aoE 'trading scripts jobs registered: [0-9]+' /Users/admin/projects/tsp/data/tsp-stderr.log | tail -1 | grep -oE '[0-9]+$'"
-    verified_at: "2026-10-31"
+    verified_at: "2026-11-04"
   tsp.data.dir:
     value: "/Users/admin/projects/tsp/data"
     probe: path
