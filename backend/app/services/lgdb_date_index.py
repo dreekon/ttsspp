@@ -48,6 +48,13 @@ DEFAULT_MAX_AGE_DAYS = 1
 # 全表 keys 是单次大请求 (1998 万 key / 约 200MB JSON), 必须给足超时。
 KEYS_TIMEOUT = 600.0
 
+# 单键探测 (cmd=len) 的判活标杆: 贵州茅台。它都没数据说明 LGDB 读取链路本身有问题,
+# 不能据此断言「当日尚未入库」—— 两种情况的处置完全不同。
+PROBE_CALIBRATION_CODE = "600519"
+
+# 单键探测超时。实测 22ms 返回, 给 10s 只是防御 LGDB 抖动。
+PROBE_TIMEOUT = 10.0
+
 
 def index_cache_path() -> Path:
     """缓存路径: 项目根 data/.cache/lgdb_daily_index.json；找不到 data 目录回落 /tmp。"""
@@ -195,3 +202,59 @@ def load_date_index(
         f"({min(idx)} ~ {max(idx)})"
     )
     return idx
+
+
+def _len_of(get_client: Callable[[], Any], lgdb_url: str, key: str) -> int:
+    """`cmd=len` 探测单个 key 的记录数。任何异常/非数字都当 0 (探测不能抛)。"""
+    try:
+        resp = get_client().get(
+            lgdb_url, params={"cmd": "len", "t": key, "json": "1"}, timeout=PROBE_TIMEOUT
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception:  # noqa: BLE001 — 探测失败按「没有」处理, 由调用方走告警
+        return 0
+    try:
+        return int(payload)
+    except (TypeError, ValueError):
+        return 0
+
+
+def probe_day(
+    ymd: str,
+    *,
+    get_client: Callable[[], Any],
+    lgdb_url: str,
+    calibration_code: str = PROBE_CALIBRATION_CODE,
+) -> str:
+    """用一次单键探测判断 LGDB `日k` 有没有 ymd 这天的数据。
+
+    为什么需要它
+    ------------
+    2026-11-04 查明的 ext 断更: `daily_pipeline` 的 Step 2.4 只回补「今天」,
+    而日期索引缓存的 mtime 判据允许它最多 1 天旧 —— 每晚 23:00 那次重试重建
+    索引时 LGDB 只有到「昨天」的日K, 重建出来就必然缺「今天」; 次日 19:00
+    主管道复用一个仅差 1 天、判为「未过期」的缓存, **永远缺当日键**, 于是
+    每天 0 只空转 (11-03 试 4 次 / 11-04 试 8 次)。
+
+    要打破这个循环, 必须先知道「LGDB 到底有没有今天」。拉全表 keys (22s,
+    460MB JSON) 太贵, 而单个精确键 `日k:<code>:<ymd>` 实测 **22ms** 返回,
+    拿它问一次就能定性。
+
+    返回值分三档 —— **不要合并成一档**
+    --------------------------------
+    - ``"present"``: LGDB 确实有这天的数据。调用方应据此前移索引 (重建全表
+      keys), **而不是**只补探测用的那一只 —— 单只补进去会写出一个只有 1 行
+      的残缺分区。
+    - ``"absent"``: 标杆代码今天都没有 → LGDB 该日确实尚未入库。正确处置是
+      「今天不写, 留待下一轮重试」, 不是报错。
+    - ``"unreachable"``: 标杆代码连历史某日都探测不到 → LGDB 读取链路有问题,
+      与「今天没数据」是两回事, 必须走告警分支。
+    """
+    if _len_of(get_client, lgdb_url, f"日k:{calibration_code}:{ymd}") > 0:
+        return "present"
+    # 当日没有时再确认一次链路是否活着: 标杆代码至少要有历史日K。
+    # 不传 ymd 的 `日k:<code>` 是部分索引, 实测 600519 返 6035 条。
+    if _len_of(get_client, lgdb_url, f"日k:{calibration_code}") > 0:
+        return "absent"
+    return "unreachable"

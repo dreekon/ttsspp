@@ -92,7 +92,10 @@ def worker(args_tuple):
             continue
         ymd = d.replace("-", "")
         try:
-            codes = base.symbols_for_day(ymd)
+            # 用兜底链版本: 索引缺当日键时仍能从本地日K/单键探测拿到清单。
+            # 与 lgdb_daily_ext_backfill.backfill_dates 保持一致, 否则历史大回补
+            # 会在同一个「索引缺当日键」上重演静默跳过的老毛病。
+            codes = base.symbols_for_day_plus(d, data_dir=data_dir, log=print)
         except Exception:  # noqa: BLE001
             continue
         if not codes:

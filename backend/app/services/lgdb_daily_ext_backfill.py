@@ -228,6 +228,109 @@ def symbols_for_day(ymd: str, limit: int | None = None) -> list[str]:
     return codes[:limit] if limit else codes
 
 
+def _local_codes_for_day(data_dir: Path, d: str) -> list[str]:
+    """当日本地日K分区里的裸码 (YYYY-MM-DD -> [code, ...])。
+
+    本地 `kline_daily` / `kline_etf_daily` 是 merge-upsert 写入的, 盘中就被实时
+    行情逐步撑满, 19:00 主管道再 upsert 一次即收盘完整版 —— 所以「当日清单」
+    完全可以先从本地拿, 不必等 LGDB 全表 keys。
+    """
+    codes: set[str] = set()
+    for sub in ("kline_daily", "kline_etf_daily"):
+        part = Path(data_dir) / sub / f"date={d}" / "part.parquet"
+        if not part.exists():
+            continue
+        try:
+            col = pl.read_parquet(part, columns=["symbol"])["symbol"]
+        except Exception:  # noqa: BLE001 — 单表读不动不影响另一侧
+            continue
+        codes.update(str(s).split(".")[0] for s in col.to_list())
+    return sorted(codes)
+
+
+def symbols_for_day_plus(
+    d: str,
+    *,
+    data_dir: Path,
+    limit: int | None = None,
+    log=print,
+) -> list[str]:
+    """当日要补的裸码清单 (YYYY-MM-DD 入参)；索引缺当日键时的完整兜底链。
+
+    2026-11-04 修 —— 「索引永远缺当日键」导致每日 12 次空转
+    ---------------------------------------------------
+    索引缓存的 mtime 判据允许最多 1 天旧: 每晚 23:00 那次重试重建索引时, LGDB
+    只有到「昨天」的日K, 重建结果必然缺「今天」; 次日 19:00 主管道复用一个仅差
+    1 天、判为「未过期」的缓存 → `symbols_for_day` 返回 [] → 每天 0 只空转
+    (11-03 试 4 次 / 11-04 试 8 次, 全部 `0 行, 失败 0`)。
+
+    四级兜底, 每级都留可观测的日志:
+      ① 索引当日有键 → 直接用 (与原行为一致);
+      ② 索引缺 + 本地当日日K有 → 取 **并集**。为什么是并集而不是「只信本地」:
+         实测 2026-11-03 本地 7745 只 / LGDB 索引 7592 只, 其中本地独有 155 只
+         (抽样探测 LGDB 全返 0, 是本地有而 LGDB 无), 而 **索引独有 2 只**
+         (002731 / 164902, LGDB 有而本地无) —— 只用本地清单会永久漏掉这两只。
+      ③ 索引缺 + 本地也没有 → 单键探测 LGDB (`日k:<标杆>:<ymd>`, 实测 22ms):
+            present     → 重建全表 keys 拿完整清单 (绝不只补探测的那一只);
+            absent      → 当日确实未入库, 本轮不写, 交给下一轮重试;
+            unreachable → LGDB 链路本身有问题, 告警。
+      ④ 全部落空 → 返回 [], 由调用方按「本日 0 只可补」告警 (不是静默)。
+
+    limit 只作用于最终结果 (冒烟场景)。
+    """
+    from app.services.lgdb_date_index import probe_day
+
+    ymd = d.replace("-", "")
+    idx_codes = _load_daily_index().get(ymd, [])
+    local_codes = _local_codes_for_day(data_dir, d)
+
+    if idx_codes and local_codes:
+        merged = sorted(set(idx_codes) | set(local_codes))
+        if len(idx_codes) < len(merged):
+            log(
+                f"  {d}: 索引 {len(idx_codes)} 只 + 本地 {len(local_codes)} 只 → 并集 {len(merged)} 只"
+            )
+        return merged[:limit] if limit else merged
+    if idx_codes:
+        return idx_codes[:limit] if limit else idx_codes
+
+    # ---- 索引缺当日键: 本地日K能救就先救 ----
+    if local_codes:
+        log(
+            f"  {d}: 索引无当日键, 已用本地日K清单兜底 {len(local_codes)} 只 (未含 LGDB 独有)"
+        )
+        return local_codes[:limit] if limit else local_codes
+
+    # ---- 本地也没有: 单键探测 LGDB 到底有没有这天 ----
+    verdict = probe_day(ymd, get_client=_client, lgdb_url=LGDB_URL)
+    if verdict == "present":
+        log(f"  {d}: 本地亦无当日分区, 单键探测 LGDB 有该日 → 重建全表日期索引")
+        global _DAILY_INDEX
+        _DAILY_INDEX = None  # 强制丢弃内存缓存, 触发一次真重建
+        idx = load_date_index(
+            0,  # max_age_days=0: 即使缓存 mtime 很新也重建
+            get_client=_client,
+            lgdb_url=LGDB_URL,
+            cache_path=_index_cache_path(),
+            log=log,
+        )
+        if idx:
+            _DAILY_INDEX = idx
+        codes = idx.get(ymd, [])
+        if codes:
+            log(f"  {d}: 索引重建后取到 {len(codes)} 只")
+        return codes[:limit] if limit else codes
+    if verdict == "absent":
+        msg = f"  {d}: 单键探测判定 LGDB 当日尚未入库 —— 本轮不写, 留待下一轮重试"
+        logger.info(msg)
+        log(msg)
+        return []
+    msg = f"  {d}: 单键探测失败 (标杆代码连历史日K都取不到) —— LGDB 读取链路疑似异常"
+    logger.warning(msg)
+    log(msg)
+    return []
+
+
 _DAILY_INDEX: dict[str, list[str]] | None = None
 
 
@@ -320,20 +423,26 @@ def backfill_dates(
     stock_set, etf_set = load_symbol_sets(data_dir)
     log(f"ext 回补: {len(dates)} 天, 股票 {len(stock_set)} 只 / ETF {len(etf_set)} 只")
 
-    def _process_day(d: str) -> tuple[str, int, int, dict]:
+    # 逐日「缺多少」明细, 供汇总告警使用 (2026-11-04 加)。
+    # 只统计总量会把「某天缺 2 只」彻底吞掉: 只要别的天补成功, total_rows>0,
+    # 汇总级判据就永远不会告警。
+    partial: list[dict] = []
+
+    def _process_day(d: str) -> tuple[str, int, int, dict, int]:
         ymd = d.replace("-", "")
-        codes = symbols_for_day(ymd, limit)
+        codes = symbols_for_day_plus(d, data_dir=data_dir, limit=limit, log=log)
         if not codes:
-            # 本次事故最直接的教训: 索引缺当日键 → 返回 [] → 静默 return。
-            # 日志只剩「0 行 0 失败」, 看着像「今天没有数据」, 实际是一个请求
-            # 都没发。这里必须显式告警, 否则下次还会静默断更。
+            # 索引缺当日键 → 返回 [] → 静默 return 是 10-26~10-30 断更 4 天却
+            # 无人发现的直接原因。此时必须显式告警 (若已达到「LGDB 当日尚未
+            # 入库」的确定性结论, symbols_for_day_plus 会先打一条 INFO, 这里
+            # 就不再重复 WARNING)。
             msg = (
-                f"ext 回补 {d}: 索引中无该日期键 (ymd={ymd}), 可能索引过期 —— "
+                f"ext 回补 {d}: 可用标的清单为空 (ymd={ymd}), "
                 f"本日 0 只可补, 未写入任何分区"
             )
             logger.warning(msg)
             log(msg)
-            return d, 0, 0, {}
+            return d, 0, 0, {}, 0
         rows: list[dict] = []
         fails = 0
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -352,7 +461,7 @@ def backfill_dates(
             )
             logger.warning(msg)
             log(msg)
-            return d, 0, fails, {}
+            return d, 0, fails, {}, len(codes)
         df = pl.DataFrame(rows)
         cls_map = {s: classify(s, stock_set, etf_set) for s in df["symbol"].unique()}
         written = {"stock": 0, "etf": 0}
@@ -362,7 +471,7 @@ def backfill_dates(
                 continue
             sub = df.filter(pl.col("symbol").is_in(syms))
             written[kind] = write_partition(sub, data_dir / tbl, d)
-        return d, df.height, fails, written
+        return d, df.height, fails, written, len(codes)
 
     total_rows = total_fails = 0
     agg = {"stock": 0, "etf": 0}
@@ -371,7 +480,7 @@ def backfill_dates(
         for fut in as_completed(futs):
             d = futs[fut]
             try:
-                _d, n, fails, info = fut.result()
+                _d, n, fails, info, want = fut.result()
             except Exception as e:  # noqa: BLE001 — 单日失败不阻断其余
                 log(f"ext 回补 {d} 失败: {e!r}")
                 total_fails += 1
@@ -380,6 +489,8 @@ def backfill_dates(
             total_fails += fails
             for k, v in info.items():
                 agg[k] = agg.get(k, 0) + v
+            if want:
+                partial.append({"date": d, "want": want, "got": n})
     log(f"ext 回补完成: {total_rows} 行, 失败 {total_fails}, 写入 {agg}")
     if total_rows == 0 and dates:
         # 「0 行」不是「已是最新」的同义词。把结论钉在汇总行之后, 避免又出现
@@ -390,7 +501,24 @@ def backfill_dates(
         )
         logger.warning(msg)
         log(msg)
-    return {"days": len(dates), "rows": total_rows, "fails": total_fails, "written": agg}
+    # 逐日缺口感官: 应补 N 只、实得 M 只, 不足 90% 即告警。
+    # 典型来源是「LGDB 有该日但部分代码没有该日记录」(实测 002731/164902 这类
+    # 本地日K缺、LGDB 索引有的标的), 一旦不再静默就能被追查。
+    thinned = [p for p in partial if p["got"] < p["want"] * 0.9]
+    for p in thinned:
+        msg = (
+            f"ext 回补 {p['date']}: 应补 {p['want']} 只, 实得 {p['got']} 行 "
+            f"({p['got'] / p['want']:.1%}) —— 疑似 LGDB 部分代码缺该日记录"
+        )
+        logger.warning(msg)
+        log(msg)
+    return {
+        "days": len(dates),
+        "rows": total_rows,
+        "fails": total_fails,
+        "written": agg,
+        "thin_days": thinned,
+    }
 
 
 def main() -> int:
@@ -432,7 +560,8 @@ def main() -> int:
     def _process_day(d: str) -> tuple[str, int, int, dict]:
         """处理一天，返回 (day, total, fails, {kind: written})。"""
         ymd = d.replace("-", "")
-        codes = symbols_for_day(ymd, args.limit)
+        # 与 backfill_dates 共用同一套兜底链, 避免 CLI 与管道行为分叉。
+        codes = symbols_for_day_plus(d, data_dir=data_dir, limit=args.limit, log=print)
         if not codes:
             return d, 0, 0, {}
         rows: list[dict] = []
