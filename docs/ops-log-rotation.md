@@ -22,19 +22,26 @@
 `scripts/ops/rotate_logs.sh` 的执行顺序是：
 
 ```
-tail -n 2000 <file> | gzip -c > data/archive/<name>-<ts>.log.gz   # 1. 先归档
+tail -n 20000 <file> | gzip -c > data/archive/<name>-<ts>.log.gz  # 1. 先归档
 truncate -s 0 <file>                                              # 2. 再清空
 ```
 
 顺序不能反。脚本里若 gzip 失败或归档为空，会**保留原文件不动**并 `rc=1`
 （宁可日志大，不可日志丢）。
 
-## 二、只归档尾部 2000 行的取舍
+## 二、归档尾部行数与阈值的取舍
 
-默认只留尾部 2000 行：
+**2026-11-04 调整：`MAX_MB` 100 → 512、`TAIL_LINES` 2000 → 20000。** 起因是
+11-01 那次轮转前日志已涨到 783MB，而只留尾部 2000 行意味着几个小时的排障记录
+就被清掉——11-03 查「新闻少跑两轮」时，相关行已经不在了。按最坏 100MB/天估算
+512MB 够 5 天，仍远低于磁盘水位。
+
+原取值（100MB / 2000 行）的理由是：
 
 - 排障看的是"刚才发生了什么"，最近 2000 行足够；
 - 800MB 全文 gzip 也要几分钟 + 上百 MB 归档，性价比低。
+
+这条对**首次 821MB 存量**依然成立；日常增量日志用不上这么大的保留量级。
 
 **首次轮转已于 2026-11-01 执行过，用的是取证模式**：821MB 整份 gzip 成
 `data/archive/tsp-stderr.log-20261101-112911.log.gz`（42MB），原文件就地清空、
@@ -69,8 +76,8 @@ MAX_MB=50 TAIL_LINES=5000 KEEP=14 bash scripts/ops/rotate_logs.sh
 | 变量 | 默认 | 含义 |
 |---|---|---|
 | `TSP_REPO` | `/Users/admin/projects/tsp` | 仓库根 |
-| `MAX_MB` | `100` | 超过多少 MB 才轮转 |
-| `TAIL_LINES` | `2000` | 归档末尾多少行 |
+| `MAX_MB` | `512` | 超过多少 MB 才轮转 |
+| `TAIL_LINES` | `20000` | 归档末尾多少行 |
 | `KEEP` | `7` | 每个源文件保留几份归档 |
 | `DRY_RUN` | `0` | `1` = 只打印，不动文件 |
 | `PRESERVE_FULL` | `0` | `1` = 整份归档（取证用） |
@@ -100,7 +107,7 @@ MAX_MB=50 TAIL_LINES=5000 KEEP=14 bash scripts/ops/rotate_logs.sh
 ~/.local/bin/hermes cron remove e3a5353b069b       # 删除
 ```
 
-包装器特意做了**静音**：`rotate_logs.sh` 每次都会打印"跳过(未超 100MB)"，
+包装器特意做了**静音**：`rotate_logs.sh` 每次都会打印"跳过(未超 512MB)"，
 全量透出就变成每天一条噪音。包装器的规则是——只有真轮转了（出现
 `已就地清空`）或出错了（出现 `!!` / `rc≠0`）才输出。
 

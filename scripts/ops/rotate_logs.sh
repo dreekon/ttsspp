@@ -32,9 +32,13 @@ REPO="${TSP_REPO:-/Users/admin/projects/tsp}"
 DATA_DIR="$REPO/data"
 ARCHIVE_DIR="$DATA_DIR/archive"
 
-MAX_MB="${MAX_MB:-100}"
+# 2026-11-04 调参: 原 100MB / 2000 行 → 512MB / 20000 行。
+# 起因: 11-01 轮转前日志已涨到 783MB, 而只留尾部 2000 行意味着几个小时的
+# 排障记录就被清掉(11-03 查"新闻少跑两轮"时, 相关行已不在)。按最坏
+# 100MB/天估算 512MB 够 5 天, 且仍远低于磁盘水位。
+MAX_MB="${MAX_MB:-512}"
 MAX_BYTES=$(( MAX_MB * 1024 * 1024 ))
-TAIL_LINES="${TAIL_LINES:-2000}"
+TAIL_LINES="${TAIL_LINES:-20000}"
 KEEP="${KEEP:-7}"
 DRY_RUN="${DRY_RUN:-0}"
 PRESERVE_FULL="${PRESERVE_FULL:-0}"
