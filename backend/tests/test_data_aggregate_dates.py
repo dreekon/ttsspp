@@ -113,89 +113,118 @@ def test_trading_days_none_when_empty(tmp_path: Path) -> None:
 
 
 # ----------------------------------------------------------------------------
-# 3) instruments 标的数缓存
+# 3) instruments 标的数
+#   v0.3.30 起表统计改由 DataStatusCache 单线程后台刷新承担, _count_instruments_symbols
+#   自身不再持有 TTL 缓存, 因此这里守护「直查 + 异常收敛为 0」的契约,
+#   而 TTL / 事件失效 / 失败缓存的行为由第 4 节的 DataStatusCache 测试覆盖。
 # ----------------------------------------------------------------------------
 
 
-def test_instruments_count_cached_within_ttl(monkeypatch) -> None:
-    monkeypatch.setattr(data_api, "_instruments_count_cache", None)
-    monkeypatch.setattr(data_api, "_instruments_count_ts", 0.0)
-    repo = _Repo(result=(42,))
-
-    a = data_api._count_instruments_symbols(repo)
-    b = data_api._count_instruments_symbols(repo)
-
-    assert a == b == 42
-    assert len(repo.calls) == 1, f"TTL 内重复打表, 实际查询 {len(repo.calls)} 次"
-
-
-def test_invalidate_instruments_clears_count(monkeypatch) -> None:
-    monkeypatch.setattr(data_api, "_instruments_count_cache", None)
-    monkeypatch.setattr(data_api, "_instruments_count_ts", 0.0)
+def test_instruments_count_reads_from_table(monkeypatch) -> None:
     repo = _Repo(result=(42,))
 
     assert data_api._count_instruments_symbols(repo) == 42
     assert len(repo.calls) == 1
 
-    data_api.invalidate_data_cache("instruments")
-    assert data_api._instruments_count_cache is None, "instruments 计数缓存未失效"
 
-    assert data_api._count_instruments_symbols(repo) == 42
-    assert len(repo.calls) == 2, "失效后未重新打表"
-
-
-def test_count_zero_cached_on_error(monkeypatch) -> None:
-    """显式权衡: 查询失败把 0 写缓存 300s, 防 miss 风暴。"""
-    monkeypatch.setattr(data_api, "_instruments_count_cache", None)
-    monkeypatch.setattr(data_api, "_instruments_count_ts", 0.0)
+def test_count_zero_on_error() -> None:
+    """表不可读时收敛为 0, 不向上抛 (status 面板必须能返回)。"""
     repo = _Repo(error=RuntimeError("table unavailable"))
 
     assert data_api._count_instruments_symbols(repo) == 0
-    assert data_api._instruments_count_cache == 0, "失败未缓存 0"
 
-    # TTL 内第二次直接吃缓存, 不再打表
-    assert data_api._count_instruments_symbols(repo) == 0
-    assert len(repo.calls) == 1, "失败缓存未生效, 反复打表"
+
+def test_count_zero_on_empty_result() -> None:
+    assert data_api._count_instruments_symbols(_Repo(result=None)) == 0
 
 
 # ----------------------------------------------------------------------------
-# 4) stage 失效 storage 缓存 (冻结契约 #6)
+# 4) 失效语义 (冻结契约 #6) —— 由 DataStatusCache 承担
 # ----------------------------------------------------------------------------
 
 
-def test_full_invalidate_clears_storage_cache(monkeypatch) -> None:
-    """控制组: table=None 时本就清 storage (既有行为)。"""
-    monkeypatch.setattr(data_api, "_storage_cache", {"sentinel": True})
-    monkeypatch.setattr(data_api, "_storage_cache_ts", 123.0)
+def _fresh_status_cache(cache_ns):
+    """把模块级 _status_cache 换成干净的实例, 避免测试间互相污染。"""
+    from app.services.data_status_cache import DataStatusCache
+
+    monkeypatch = cache_ns
+    fresh = DataStatusCache({**data_api._TABLE_TTLS, "storage": 60.0, "last_runs": float("inf")})
+    monkeypatch.setattr(data_api, "_status_cache", fresh)
+    return fresh
+
+
+def _seed(cache, name: str, value) -> None:
+    """直接注入一个「刚刷新过」的键, 模拟后台线程已发布快照。"""
+    import time as _time
+
+    with cache._lock:
+        cache._values[name] = value
+        cache._expires[name] = _time.monotonic() + 600.0
+
+
+def _loaders(cache) -> dict:
+    return dict.fromkeys(cache._ttls, lambda: "recomputed")
+
+
+def test_full_invalidate_clears_snapshot(monkeypatch) -> None:
+    """控制组: table=None 时保留旧快照但标记过期, 下次 snapshot 会重算。"""
+    cache = _fresh_status_cache(monkeypatch)
+    _seed(cache, "storage", {"sentinel": True})
 
     data_api.invalidate_data_cache(None)
 
-    assert data_api._storage_cache is None
-    assert data_api._storage_cache_ts == 0.0
+    snap = cache.snapshot(_loaders(cache), is_busy=lambda: False)
+    assert snap["stats_pending"] is True, "全量失效后未标记需重算"
+    assert snap["storage"] == {"sentinel": True}, "普通刷新应保留旧快照 (不置 None)"
 
 
-def test_stage_invalidate_clears_storage_cache(monkeypatch) -> None:
-    """单 stage 写完 (table 非 None) 也应清掉 storage 文件扫描缓存。"""
+def test_full_invalidate_can_discard_stale(monkeypatch) -> None:
+    """清空数据时显式丢弃旧值, 请求不会看到已不存在的表。"""
+    cache = _fresh_status_cache(monkeypatch)
+    _seed(cache, "storage", {"sentinel": True})
+
+    data_api.invalidate_data_cache(None, discard_stale=True)
+
+    snap = cache.snapshot(_loaders(cache), is_busy=lambda: False)
+    assert snap["storage"] is None
+
+
+def test_stage_invalidate_clears_storage(monkeypatch) -> None:
+    """单 stage 写完 (table 非 None) 也须让 storage 文件扫描统计重算。"""
     from app.jobs import daily_pipeline
 
-    monkeypatch.setattr(data_api, "_storage_cache", {"sentinel": True})
-    monkeypatch.setattr(data_api, "_storage_cache_ts", 123.0)
+    cache = _fresh_status_cache(monkeypatch)
+    _seed(cache, "storage", {"sentinel": True})
+    _seed(cache, "daily", {"rows": 1})
 
     daily_pipeline._invalidate("daily")
 
-    assert data_api._storage_cache is None, (
-        "stage 写完未清 storage 缓存 (冻结契约 #6 未落地)"
-    )
+    stale_keys = {k for k, exp in cache._expires.items()
+                  if exp == 0.0}
+    assert "storage" in stale_keys, "stage 写完未失效 storage 统计 (冻结契约 #6 未落地)"
+    assert "daily" in stale_keys, "_invalidate(table) 未失效目标表"
 
 
-def test_stage_invalidate_still_clears_table_cache(monkeypatch) -> None:
-    """回归保护: _invalidate(table) 仍须清掉目标表级 aggregate 缓存。"""
+def test_stage_invalidate_only_touches_target_table(monkeypatch) -> None:
+    """回归保护: 单 stage 失效不应牵连其它表 (细粒度语义)。"""
     from app.jobs import daily_pipeline
 
-    monkeypatch.setitem(data_api._table_cache, "daily", {"rows": 1})
-    monkeypatch.setitem(data_api._table_cache_ts, "daily", 999.0)
+    cache = _fresh_status_cache(monkeypatch)
+    _seed(cache, "daily", {"rows": 1})
+    _seed(cache, "minute", {"rows": 999})
 
     daily_pipeline._invalidate("daily")
 
-    assert data_api._table_cache["daily"] is None
-    assert data_api._table_cache_ts["daily"] == 0.0
+    assert cache._expires["daily"] == 0.0
+    assert cache._expires["minute"] > 0.0, "无关表被误失效"
+
+
+def test_invalidate_storage_only_leaves_tables(monkeypatch) -> None:
+    cache = _fresh_status_cache(monkeypatch)
+    _seed(cache, "storage", {"sentinel": True})
+    _seed(cache, "daily", {"rows": 1})
+
+    data_api.invalidate_storage_only()
+
+    assert cache._expires["storage"] == 0.0
+    assert cache._expires["daily"] > 0.0
