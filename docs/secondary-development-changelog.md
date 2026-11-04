@@ -2100,3 +2100,79 @@ git revert -m 1 9cf0193d   # 撤销 v0.3.23
 ```
 
 备份：`/tmp/tsp-pre-upgrade-v0.3.23-20261030-183348.tar.gz`（300M）。
+
+---
+
+## §30 升级上游 v0.3.28 → v0.3.29（2026-11-04）
+
+### 30.1 背景
+
+上游发布 v0.3.29（`6dd37058`）。用户要求先判断「升级冲突吗，不冲突就升级」。
+
+| 项 | 值 |
+| --- | --- |
+| 起点 | v0.3.28（工作区 `058d969c`） |
+| 终点 | v0.3.29（`6dd37058`） |
+| 跨度 | 17 文件 / +294−39 |
+| 合并提交 | `a6d4c5e0` |
+| 备份 | `/tmp/tsp-pre-upgrade-v0.3.29-20261104-160122.tar.gz`（305M） |
+
+`v0.3.29..upstream/main` 无未发版 commit，v0.3.29 即当前上游 HEAD。
+
+### 30.2 上游主要变化：Windows 桌面客户端白屏
+
+| 文件 | 作用 |
+| --- | --- |
+| `backend/app/frontend_static.py`（新增） | `FrontendStaticFiles` / `frontend_file_response`，前端资源固定 MIME（.js→`text/javascript` 等 9 种），绕开 Windows 注册表文件关联把 .js 当 .txt 返回导致白屏 |
+| `backend/app/startup_diagnostics.py`（新增） | `startup_phase(logger, name)` 上下文管理器，输出 `startup phase start/end: <name> (N.NNNs)` |
+| `backend/app/main.py` | 启动流程逐段包 `startup_phase`（auth bootstrap / data store / repository / signal seeding / factor import / mining manager / guardian / enriched 等） |
+| `backend/app/tickflow/repository.py` | `DataStore.__init__` 的 legacy 迁移、DuckDB 连接、视图注册、`_register_unified_views` 全部包计时；`refresh_view` docstring 措辞修正 |
+| `packaging/` | `TSP.exe.config`（新增）、`tsp.iss` |
+| 测试 | `test_desktop_startup.py` +38、`test_packaging_spec.py` +25、`test_spa_static_routes.py` +82 |
+
+`VERSION` / `backend/pyproject.toml` / `frontend/package.json` / `backend/app/__init__.py`
+（`_FALLBACK_VERSION`）四处版本号同步为 0.3.29。
+
+### 30.3 冲突处理：0 个
+
+本次升级**无任何真实冲突**，是 v0.3.19 以来最干净的一次。逐个核实：
+
+| 文件 | 判定 |
+| --- | --- |
+| `backend/app/tickflow/repository.py` | **两边都改但不相交**：上游改 40/153/187/313/523 行（全是包 `startup_phase`），我们二开改 722~2182 行（分钟表路由、批量读写等），git 自动合并无冲突 |
+| `backend/app/main.py` | 上游把启动各段包进 `startup_phase()`；我们新增的 `s10_premium`/`moneyflow`/`trades` 三个 router 与 httpx 日志降噪段保留在原地（合并后实测在 53-55 行 import、688-690 行 `include_router`） |
+| `VERSION` / `desktop.py` | `git diff v0.3.28 HEAD` 显示只有 `old mode 100644 → new mode 100755` 的权限位差异，内容我们没改过，与上游内容变更不冲突 |
+| `__init__.py` / `pyproject.toml` / `package.json` | 纯版本号，同上 |
+
+**注意**：`git log --name-only v0.3.28..HEAD` 会列出上百个文件（含全部二开文件），
+因为本地 `main-custom` 领先 tag 数十个 commit。判断「两边都改」必须用
+**`git diff v0.3.28 HEAD -- <file>` 是否为空**，不能用 `git log --name-only` 的交集。
+
+### 30.4 验证
+
+| 项 | 结果 |
+| --- | --- |
+| 后端全量 | **4445 passed / 8 skipped / 1 xfailed**（318s） |
+| 唯一失败 | `test_screener_run_all_progressive.py::test_run_all_second_run_orders_by_recorded_timings`，连跑 3 次 2 红 1 绿，v0.3.24 升级时已定性为**既有偶发**，非本次引入 |
+| `tsc --noEmit` | 0 错 |
+| `pnpm build` | ✓ 14.20s（echarts chunk 1035kB 超限属既存警告） |
+| 重启 | `launchctl kickstart -k` → 20s 起，`/health` version **0.3.29** |
+| 启动日志 | 0 ERROR；`trading scripts jobs registered: 28`；上游新的分段计时全部正常输出 |
+| 页面 | `/` `/trades` `/settings` `/backtest` `/s10` `/news` 全 200 |
+| API（带 cookie） | `/api/lots` `/api/definitions` `/api/trades/health` `/api/regime/state` `/api/s10/premium` 全 200 |
+
+### 30.5 操作踩坑
+
+- **`git commit` 报 `Unable to create '.git/index.lock': File exists`**：本次第一次 commit
+  失败，但检查时锁文件已经消失且 merge 已生成 `a6d4c5e0`。与 v0.3.23 那次 `index.lock`
+  假错同源——**先 `git log` 确认是否已提交，再决定要不要删锁**，不要一见到 lock 就删。
+- **`git merge --abort` 不可用**（沿用 §29 结论）：merge 状态卡住时 `git add -A` 后直接
+  commit，不要试 abort。
+- 升级前 `stash push -u` 会把未提交改动（`briefing_materials.sh` 修改 + 未跟踪的
+  `premarket_facts.py`）一起收起，merge+commit 后 `stash pop` 恢复，本次无丢失。
+
+### 30.6 回滚
+
+```bash
+git revert -m 1 a6d4c5e0
+```
