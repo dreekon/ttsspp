@@ -15,6 +15,7 @@ fi
 export TSP_HOME
 # 08:25 早报素材预采集（供 08:30 agent 早报 cron 只读文件，agent 不再自己跑脚本）
 # 产出：${TSP_HOME}/scripts/trading/news/raw/briefing_materials.md
+#   区块0 = premarket_facts.py 盘前事实（隔夜外盘/连板股/风险公告/停复牌/新股）
 #   区块1 = daily_board_review_v6.py 复盘（LGDB 7899 读层）
 #   区块2 = 增量新闻（fetch_incremental_news.py 拉取+解析，原早报agent第2步前移）
 #   区块3 = 昨日新闻分析 md 头部（已分析内容去重用）
@@ -23,6 +24,7 @@ set -u
 LOG_DIR="${TSP_HOME}/scripts/trading/logs"
 DATE=$(date +%Y-%m-%d)
 OUT="${TSP_HOME}/scripts/trading/news/raw/briefing_materials.md"
+FACTS_PY="${TSP_HOME}/scripts/ops/premarket_facts.py"
 mkdir -p "$LOG_DIR" "$(dirname "$OUT")"
 
 PY=${TSP_HOME}/scripts/trading/.venv/bin/python3
@@ -59,8 +61,23 @@ if [ -z "$NEWS_BLOCK" ]; then
   NEWS_BLOCK="(增量新闻不可用: fetch_rc=$INCR_RC)"
 fi
 
+# 区块0: 盘前事实（隔夜外盘 / 连板股 / 风险公告 / 停复牌 / 新股）
+# eltdx + 腾讯 gtimg + 新浪期指。失败不阻断早报, 只留一行说明。
+FACTS=""
+if [ -f "$FACTS_PY" ]; then
+  FACTS=$("$PY" "$FACTS_PY" 2>>"${LOG_DIR}/briefing_materials_${DATE}.log")
+  FACTS_RC=$?
+  if [ -z "$FACTS" ]; then
+    FACTS="(盘前事实不可用: premarket_facts rc=$FACTS_RC)"
+  fi
+else
+  FACTS="(盘前事实脚本缺失: $FACTS_PY)"
+fi
+
 {
 echo "# 早报素材 · 生成于 $(date '+%Y-%m-%d %H:%M:%S')"
+echo
+echo "$FACTS"
 echo
 echo "## 区块1：昨日复盘（daily_board_review_v6，读 LGDB 7899）"
 echo

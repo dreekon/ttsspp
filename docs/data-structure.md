@@ -305,7 +305,7 @@ data/
 | `scripts/trading/scripts/import_news_to_ext.py` | 新闻写入 ext 表 | trading venv |
 | `scripts/trading/scripts/collect_etf_adj_factor.py` | ETF 复权因子采集 | **采集用 trading venv、重算用 backend venv**（两步不同解释器） |
 
-运维类脚本在 `scripts/ops/`：`memory_audit.py`/`memory_sync.py`（只读体检）、`rotate_logs.sh`、`dsh_rpc.py`/`dsh_schedule_migrate.py`、`stockdb_mirror_deploy.md`。
+运维类脚本在 `scripts/ops/`：`memory_audit.py`/`memory_sync.py`（只读体检）、`rotate_logs.sh`、`premarket_facts.py`（盘前事实，早报区块0）、`dsh_rpc.py`/`dsh_schedule_migrate.py`、`stockdb_mirror_deploy.md`。
 
 ### 4.2 `kline_etf_daily` 曾被股票数据污染（2026-11-02 发现并已修复）
 
