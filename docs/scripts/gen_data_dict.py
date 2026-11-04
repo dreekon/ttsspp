@@ -29,6 +29,7 @@ TABLES = {
     "adj_factor": "股票复权因子",
     "adj_factor_etf": "ETF 复权因子",
     "fund_nav": "基金净值（单文件）",
+    "user_trades": "用户交易流水（单文件，同花顺历史成交）",
 }
 
 # 字段 -> 说明（跨表共用；同名字段须口径一致，否则在此写清条件）
@@ -74,6 +75,27 @@ FIELD_DESC = {
     "nav": "单位净值",
     "acc_nav": "累计净值涨幅（%）",
     "created_at": "采集时间戳",
+    # ── user_trades（用户交易流水）专用；其余表无同名列，不会串味 ──
+    "name": "证券名称",
+    "action": "操作（历史成交写 买入/卖出）",
+    "qty": "成交数量（股）",
+    "price": "成交均价（元）",
+    "fee": "手续费合计（佣金+印花税+其他杂费，元）",
+    "cash_balance": "资金余额（元）",
+    "position_balance": "股票余额（本表无此列，**恒为 0**，不伪造）",
+    "market": "交易市场（沪Ａ/深Ａ）",
+    "seq": "流水主键（成交日期+成交时间+成交编号，长度 20~30 位不定）",
+    "updated_at": "写入时间戳",
+}
+
+# 表级字段说明覆盖：同名字段在不同表口径不同时用，优先于 FIELD_DESC。
+# 结构 {表名: {字段: 说明}}；只写与 FIELD_DESC 不一致的字段。
+FIELD_DESC_BY_TABLE = {
+    "user_trades": {
+        "date": "成交日（**不是**交收日，后者 T+1）",
+        "trade_date": "成交日（与 `date` 同值）",
+        "code": "6 位代码；资金类流水用 `CASH` 占位",
+    },
 }
 
 
@@ -97,8 +119,10 @@ def render() -> str:
             lines.append(f"单文件，共 {d.height} 行\n")
         lines.append("| 字段 | 类型 | 说明 |")
         lines.append("| :--- | :--- | :--- |")
+        overrides = FIELD_DESC_BY_TABLE.get(t, {})
         for c in d.columns:
-            lines.append(f"| `{c}` | {d[c].dtype} | {FIELD_DESC.get(c, '')} |")
+            desc = overrides.get(c) or FIELD_DESC.get(c, '')
+            lines.append(f"| `{c}` | {d[c].dtype} | {desc} |")
         lines.append("")
     return "\n".join(lines)
 

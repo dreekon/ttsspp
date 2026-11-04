@@ -241,7 +241,7 @@ curl -s "http://10.10.10.10:3021/realtime?symbols=510300.SH,501225.SH"
 | `同花顺大单` | 同花顺采集 | ❌ 缺 |
 | `同花顺自选` | 同花顺采集 | ❌ 缺 |
 | `同花顺行业资金流` | 同花顺采集 | ❌ 缺 |
-| `资金流水` | 用户交易记录 | ❌ 缺 |
+| `资金流水` | 用户交易记录 | ✅ `data/user_trades/` 读侧主源；LGDB 侧主键 `(date,seq)` 双写备份 |
 
 ---
 
@@ -260,6 +260,7 @@ data/
 ├── kline_index_enriched/     指数日K含指标
 ├── kline_minute/             分钟K (symbol/datetime/OHLC/volume/amount/source)
 ├── fund_nav/part.parquet     基金净值 (code/date/nav/acc_nav/source/created_at)  ← 2026-10-23 新建
+├── user_trades/part.parquet  用户交易流水 (date/seq/code/action/qty/price/fee/cash_balance) ← 读侧主源
 ├── instruments/instruments.parquet            股票维表
 ├── instruments_etf/instruments_etf.parquet    ETF/LOF 维表
 ├── instruments_index/                         指数维表
@@ -270,7 +271,7 @@ data/
 └── user_data/                secrets.json / api_tokens.json / auth.json / preferences.json
 ```
 
-**分区规范**：除 `fund_nav`（单文件全历史）外，日级数据统一 `date=YYYY-MM-DD/part.parquet`。
+**分区规范**：除 `fund_nav` 与 `user_trades`（均为单文件全历史）外，日级数据统一 `date=YYYY-MM-DD/part.parquet`。
 这是**官方数据格式**，所有日级表（含 `ext_data/<id>/timeseries/`）一律照此，不做年/月合并。
 旧有的「不要建碎分区（年/月粒度粗文件）」偏好**已于 2026-11-02 废弃**，不要再据此写合并/归档脚本。
 

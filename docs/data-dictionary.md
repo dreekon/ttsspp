@@ -421,6 +421,41 @@ LGDB 的 `close` 是不复权，但 `pre_close` 是**复权后**的。
 | `source` | String | 数据来源标记 |
 | `created_at` | String | 采集时间戳 |
 
+### `data/user_trades/` — 用户交易流水（单文件，同花顺历史成交）
+
+单文件，共 883 行
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `date` | String | 成交日（**不是**交收日，后者 T+1） |
+| `trade_date` | String | 成交日（与 `date` 同值） |
+| `code` | String | 6 位代码；资金类流水用 `CASH` 占位 |
+| `name` | String | 证券名称 |
+| `action` | String | 操作（历史成交写 买入/卖出） |
+| `qty` | Float64 | 成交数量（股） |
+| `price` | Float64 | 成交均价（元） |
+| `amount` | Float64 | 成交额（元） |
+| `fee` | Float64 | 手续费合计（佣金+印花税+其他杂费，元） |
+| `cash_balance` | Float64 | 资金余额（元） |
+| `position_balance` | Float64 | 股票余额（本表无此列，**恒为 0**，不伪造） |
+| `market` | String | 交易市场（沪Ａ/深Ａ） |
+| `source` | String | 数据来源标记 |
+| `updated_at` | String | 写入时间戳 |
+| `seq` | String | 流水主键（成交日期+成交时间+成交编号，长度 20~30 位不定） |
+
+**口径要点（读这张表前必看）**：
+
+| 项 | 说明 |
+| :--- | :--- |
+| 写入路径 | `scripts/trading/.venv/bin/python3 scripts/trading/scripts/import_trades.py <导出.xls>`；**必须用 trading venv**，backend venv 无 `requests` 会使 LGDB 写入静默失败（只落本地） |
+| 双写目标 | 本地 `data/user_trades/part.parquet`（读侧主源）+ LGDB `资金流水`（主键 `date`+`seq`）；`/api/trades/*` 只读本地，本地缺失才回退 LGDB |
+| 主键 | `(date, seq)`；`seq` = 成交日期+成交时间+成交编号，**长度 20~30 位不统一**（老格式 20/21 位），按字符串或整数排序都不等于时间序 |
+| 持仓怎么算 | 买 qty − 卖 qty，见 `GET /api/trades/positions`；**不能用 `position_balance`**（恒 0），也不能用交割单的「股票余额」（是该笔卖出**之前**的余额） |
+| 已跳过 | 金自来 `132001`（券商闲置资金自动理财，每日几十条报价回购，与交易无关；`--keep-jzz` 可保留） |
+| `cash_balance` 口径 | 来自导出文件「资金余额」列；**不含**躺在金自里的钱，画资金曲线或算可用资金时别当总现金 |
+
+> 本节由 `docs/scripts/gen_data_dict.py` 的 `TABLES` + `FIELD_DESC_BY_TABLE` 生成，重跑即可同步；口径要点为人工维护。
+
 ### 4.12 扩展数据表 `data/ext_data/`
 
 由 `backend/app/api/ext_data.py` 管理，分 `snapshot`（全量快照）与 `timeseries`（按日分区）两种模式。
