@@ -2176,3 +2176,157 @@ git revert -m 1 9cf0193d   # 撤销 v0.3.23
 ```bash
 git revert -m 1 a6d4c5e0
 ```
+
+## §31 ext 回补「当日标的清单」四级兜底：修 `kline_daily_ext` 每日空转（2026-11-04）
+
+### 31.1 现象
+
+`data/kline_daily_ext/` 与 `data/kline_etf_daily_ext/` 的末分区停在 `date=2026-10-30`，
+**2026-11-03 与 2026-11-04 两个交易日全空**。每日日志形态固定：
+
+```
+ext 回补: 1 天, 股票 5992 只 / ETF 2202 只
+[WARNING] ext 回补 2026-11-04: 索引中无该日期键 (ymd=20261104), 可能索引过期 —— 本日 0 只可补, 未写入任何分区
+ext 回补完成: 0 行, 失败 0, 写入 {'stock': 0, 'etf': 0}
+```
+
+注意第一行「股票 5992 只 / ETF 2202 只」是**全市场只数**，不是本日实际要补的只数 ——
+读日志时极易误判成「任务正常跑了」。
+
+### 31.2 先排除的两个可能
+
+| 可能 | 实测 | 结论 |
+| :--- | :--- | :--- |
+| 数据源没有 | `curl "http://10.10.10.10:7899/?cmd=len&t=日k:600519:20261104&json=1"` → `1`；11-03 同 | **不是**，LGDB 有数 |
+| 任务没执行 | 11-03 试 4 次、11-04 试 8 次，日志齐全 | **不是**，任务在跑 |
+
+> 探 LGDB 必须用 `backend/app/services/lgdb_endpoint.py` 里的真源 `10.10.10.10:7899`，
+> **不是 `10.10.10.15:7899`**（.15 已停服，curl 返 000）。
+
+### 31.3 根因
+
+```
+索引缓存的 mtime 判据允许最多 1 天旧 (DEFAULT_MAX_AGE_DAYS = 1)
+  → 每晚 23:00 那次重试重建索引时，LGDB 只有到「昨天」的日K
+  → 重建出的索引必然缺「今天」
+  → 次日 19:00 主管道复用一个仅差 1 天、判为「未过期」的缓存
+  → symbols_for_day() 返回 []
+  → 每天 0 只空转
+```
+
+内容侧证据：`data/.cache/lgdb_daily_index.json` 最新日期键 = `20261103`（6501 天），
+而 LGDB 侧 `20261104` 有 7608 条键。**索引永远落后一天，正好卡在 mtime 判据的容忍边界上。**
+
+### 31.4 放大器：管道重试把 1 次空转放大成 12 次
+
+`core_ready` 判据是「enriched 分区行数 ≥ 全市场 90%」（`ENRICHED_COVERAGE_MIN = 0.90`）。
+11-03 / 11-04 都判不成就绪，于是 `daily_pipeline_retry`
+（`CronTrigger(day_of_week="mon-fri", hour="20-23,0-7", minute=0)`）每小时重试整个管道，
+**每次重试都再调一次 Step 2.4**。问题被放大 12 倍，但根因不变。
+
+### 31.5 关键数据：为什么必须取并集，不能只信本地
+
+| 日期 | 本地日K（股+ETF） | LGDB 索引当日 | 本地独有 | **索引独有** |
+| :--- | ---: | ---: | ---: | ---: |
+| 2026-10-30 | 7744 | 7594 | 152 | **2** |
+| 2026-11-03 | 7745 | 7592 | 155 | **2** |
+
+- 本地独有 155 只抽样探测（`158030` / `158036` / `001381`）**LGDB 全返 0** → 本地有而 LGDB 无，按本地清单拉是白跑。
+- **索引独有 2 只 `002731` / `164902`：LGDB 有（`cmd=len` 返 1），本地日K没有。只信本地清单会永久漏掉这两只。**
+
+→ 结论：**清单必须是并集**。
+
+另外本地当日分区的完整性本身没问题：`kline_daily` 10-30=5570 / 11-03=5569 / 11-04=5571 行；
+`kline_etf_daily` 10-30=2174 / 11-03=2176 / 11-04=2188 行。因为
+`repository._write_daily_partition` 是 **merge-upsert**（按 `(symbol,date)` 合并、原子替换），
+当日分区盘中就被实时行情逐步撑满，19:00 主管道再 upsert 一次即收盘完整版。
+
+### 31.6 改法：`symbols_for_day_plus()` 四级兜底
+
+| 级 | 条件 | 动作 | 日志 |
+| :--- | :--- | :--- | :--- |
+| ① | 索引当日有键 | 直接用（与原行为一致） | — |
+| ② | 索引缺 + 本地当日日K有 | 取 **并集** | `索引 N 只 + 本地 M 只 → 并集 K 只` |
+| ③ | 索引缺 + 本地也没有 | **单键探测** LGDB（`日k:<600519>:<ymd>`，实测 **22ms**） | 见下 |
+| ④ | 全部落空 | 返回 `[]`，由调用方告警 | `可用标的清单为空` |
+
+③ 的三档结果（**不可合并成一档**）：
+
+| 探测结果 | 语义 | 动作 |
+| :--- | :--- | :--- |
+| `present` | LGDB 确实有这天 | **重建全表索引**（`max_age_days=0` 绕过 mtime 判据）拿完整清单 |
+| `absent` | 标杆代码（600519）今天也没有 | 当日确实未入库 → 本轮不写，留待下一轮，只 INFO |
+| `unreachable` | 标杆代码连历史日K都取不到 | LGDB 链路异常 → **WARNING** |
+
+> ⚠️ `present` 时**绝不能只补探测的那一只** —— 单只补进去会写出一个只有 1 行的残缺分区，
+> 比不写更糟。
+
+### 31.7 逐日缺口感官（原判据会吞掉部分缺失）
+
+原判据是**汇总级**的 `total_rows == 0`：只要别的天补成功，`total_rows > 0`，
+「某天缺 2 只」就永远不会告警。改为**逐日粒度**：应补 N 只、实得 M 行，
+不足 90% 即 WARNING，并由 `backfill_dates()` 回传 `thin_days`。
+
+### 31.8 改动清单
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `backend/app/services/lgdb_date_index.py` | 新增 `probe_day()` 三态单键探测、`_len_of()`、常量 `PROBE_CALIBRATION_CODE="600519"` / `PROBE_TIMEOUT=10.0` |
+| `backend/app/services/lgdb_daily_ext_backfill.py` | 新增 `_local_codes_for_day()` / `symbols_for_day_plus()`；`_process_day` 改用新清单；`backfill_dates()` 加逐日缺口告警与 `thin_days` 返回；CLI `main()` 同步 |
+| `backend/app/services/lgdb_ext_backfill_mp.py` | `worker()` 改用 `symbols_for_day_plus()`，避免历史大回补重演静默跳过 |
+| `backend/tests/test_ext_backfill_day_resolution.py` | 新增 10 个用例 |
+
+**未改** `load_date_index` 的 mtime 判据本身 —— 那是 2026-11-01 刚定的共享语义
+（ext / ohlcv / quality_audit 三处共用），本修法只把「当日清单」这一层从「信索引」
+改为「索引 ∪ 本地 ∪ 探测」，不动共享口径。
+
+### 31.9 验证结果
+
+| 项 | 结果 |
+| :--- | :--- |
+| 新增测试 | 10 passed |
+| 后端全量 | **4455 passed / 8 skipped / 1 xfailed**（330.55s） |
+| 唯一失败 | `test_screener_run_all_progressive.py::test_run_all_second_run_orders_by_recorded_timings` —— **既有 flaky**（连跑 3 次 2 红 1 绿，纯上游同样偶发） |
+| 真跑回补 11-03 + 11-04 | **15200 行，失败 0，thin_days []** |
+
+分区验收：
+
+| 分区 | 行数 | pe_ttm 非空 | pb 非空 | total_mv 非空 |
+| :--- | ---: | ---: | ---: | ---: |
+| `kline_daily_ext` 2026-10-30 | 5614 | 5522 | 5614 | 5614 |
+| `kline_daily_ext` 2026-11-03 | 5617 | 5520 | 5617 | 5617 |
+| `kline_daily_ext` 2026-11-04 | 5621 | 5522 | 5621 | 5621 |
+| `kline_etf_daily_ext` 2026-10-30 | 1980 | 0 | 1980 | 1980 |
+| `kline_etf_daily_ext` 2026-11-03 | 1975 | 0 | 1975 | 1975 |
+| `kline_etf_daily_ext` 2026-11-04 | 1987 | 0 | 1987 | 1987 |
+
+> ETF 表 `pe_ttm` 全空属正常：LGDB 的 ETF 记录不带 TTM 市盈率。
+
+抽查 `600519.SH` 2026-11-04：`pre_close 1480.0` / `pct_chg -2.27` / `pb 6.67` /
+`total_mv 1.808e12` / `volume_hand 65434`，口径正常。
+
+### 31.10 代价
+
+- 索引缺当日键时多打 1~2 次 22ms 探测，可忽略。
+- 并集比纯索引多试约 150 只 LGDB 没有的标的（各返 0 行），换来不漏 LGDB 独有的标的。
+  **只在索引缺当日键时才会走到这条分支**，索引正常时行为与改动前完全一致。
+- `present` 时的一次全表重建约 22s / 460MB JSON —— 只在「索引缺键且本地也空」时才触发，
+  正常交易日不会发生。
+
+### 31.11 操作踩坑
+
+1. **`timeout` 命令在 macOS 上不存在**（那是 GNU coreutils）。要限时用
+   `gtimeout`（`brew install coreutils`）或直接给 bash 工具传 `timeoutMs`。
+2. **写 fake client 时 `cmd=len` 绝不能做前缀归并**。第一版测试替身用「最长前缀命中」，
+   导致 `日k:600519` 把 `日k:600519:20261104` 的 1 也算进去，
+   `present` 与 `absent` 分不开、测试假绿。必须精确匹配。
+3. **测 `symbols_for_day_plus` 的探测分支必须 mock `load_date_index`**，否则会真去
+   请求生产 LGDB 并读真实的 `data/.cache/lgdb_daily_index.json`（460MB）。
+
+### 31.12 回滚
+
+```bash
+git revert bb8f9f95
+```
+
+数据侧无需回滚（回补是幂等 merge-upsert）。
