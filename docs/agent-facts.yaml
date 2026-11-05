@@ -91,11 +91,11 @@ facts:
     verified_at: "2026-11-01"
     note: "当前生效的数据源路由读自该文件: daily=fuyao, adj_factor=fuyao, realtime=fuyao, financial=fuyao, minute=lgdb, full_minute=lgdb。对应能力注册表见 backend/app/data_providers/capabilities.py 的 CAPABILITY_REGISTRY (7 项: daily/adj_factor/realtime/minute/depth5/financial/full_minute)。已知问题: full_minute 指向 lgdb 语义不匹配 (当日恒空)。"
   data_source.etf_instruments_count:
-    value: 2267
+    value: 2269
     probe: command
     command: "backend/.venv/bin/python -c \"import polars as pl;print(pl.read_parquet('/Users/admin/projects/tsp/data/instruments_etf/instruments_etf.parquet').height)\""
-    verified_at: "2026-11-01"
-    note: "ETF+LOF 合并维表行数 (2026-10-23 LOF 并入 instruments_etf)。2026-11-01 实测 gtimg 实时对这批返回 2219 只有效 (字段完整率 100%, 0 失败), 差额 48 只为退市/暂停, 非能力缺失。"
+    verified_at: "2026-11-05"
+    note: "ETF+LOF 合并维表行数 (2026-10-23 LOF 并入 instruments_etf)。2026-11-01 实测 gtimg 实时对这批返回 2219 只有效 (字段完整率 100%, 0 失败), 差额 48 只为退市/暂停, 非能力缺失。2026-11-05 复测 2269（维表随新发 ETF 增长，健康检查 G2 会对不一致报 WARN）。"
   data_source.fuyao_api_key:
     value: "/Users/admin/projects/tsp/data/user_data/secrets.json"
     probe: path
