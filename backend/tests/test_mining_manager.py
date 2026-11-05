@@ -119,7 +119,10 @@ def test_start_records_states_events_progress_and_worker_payload(
 
     assert created["status"] == "queued"
     assert progress_recorded.wait(1)
-    assert manager.store.read_summary(run_id) == {"progress": progress}
+    # done/total 会被补成 percent, 轮询路径也能显示进度条
+    assert manager.store.read_summary(run_id) == {
+        "progress": {**progress, "percent": 50}
+    }
     assert [event["type"] for event in manager.store.read_events(run_id)] == [
         "queued",
         "running",
@@ -367,3 +370,69 @@ def test_shutdown_sets_cancel_uses_bounded_join_and_keeps_history(
     assert manager.store.get(run_id) is not None
     with pytest.raises(RuntimeError, match="shut down"):
         manager.start({"factor_names": ["new"]}, "data-v1")
+
+
+def test_auto_screening_runs_in_worker_thread_and_backfills_request(
+    tmp_path: Path,
+    isolated_limiter: HeavyJobLimiter,
+) -> None:
+    """自动挖掘: 建 run 立即返回, L1 筛选在 run 线程里跑并把池回填进 request。"""
+    seen: list[dict[str, Any]] = []
+    screened = threading.Event()
+
+    def screening_runner(request, store, emit, cancel_event):
+        seen.append(request)
+        emit({"phase": "screening", "done": 1, "total": 2})
+        screened.set()
+        return {**request, "factor_names": ["alpha"], "auto_screening": {"pool": ["alpha"]}}
+
+    def worker(task, progress_cb, cancel_event):
+        return {"status": "succeeded", "candidate_count": 1, "elapsed_ms": 1.0}
+
+    manager = MiningJobManager(
+        tmp_path,
+        worker_runner=worker,
+        task_factory=_task_factory,
+        auto_screening_runner=screening_runner,
+    )
+    try:
+        created = manager.start(
+            {"auto": True, "factor_names": [], "budget_profile": "balanced"}, "v1"
+        )
+        run_id = created["run_id"]
+        assert created["status"] == "queued"
+        assert screened.wait(2)
+        terminal = _wait_for_status(manager, run_id, "succeeded")
+        _wait_for_event_types(
+            manager, run_id, ["queued", "running", "progress", "succeeded"]
+        )
+        assert seen and seen[0]["auto"] is True
+        assert terminal["request"]["factor_names"] == ["alpha"]
+        assert terminal["request"]["auto_screening"] == {"pool": ["alpha"]}
+        # 签名是缓存键, 回填 request 后必须保持不变
+        assert terminal["run_signature"] == created["run_signature"]
+    finally:
+        manager.shutdown()
+
+
+def test_auto_screening_without_pool_fails_run_with_reason(tmp_path: Path) -> None:
+    from app.services.mining_manager import AutoScreeningNoFactorsError
+
+    def screening_runner(request, store, emit, cancel_event):
+        raise AutoScreeningNoFactorsError("61 个因子里 0 个达标，未启动挖掘。")
+
+    def worker(task, progress_cb, cancel_event):
+        raise AssertionError("worker must not start when screening yields no pool")
+
+    manager = MiningJobManager(
+        tmp_path,
+        worker_runner=worker,
+        task_factory=_task_factory,
+        auto_screening_runner=screening_runner,
+    )
+    try:
+        run_id = manager.start({"auto": True, "factor_names": []}, "v1")["run_id"]
+        terminal = _wait_for_status(manager, run_id, "failed")
+        assert "0 个达标" in terminal["error"]
+    finally:
+        manager.shutdown()

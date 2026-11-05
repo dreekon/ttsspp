@@ -212,8 +212,13 @@ function connect(runId: string) {
 
   source.addEventListener('progress', event => {
     if (token !== connectionToken) return
+    // 后端 progress 给的是逐因子 done/total (如全量筛选 47/94), 百分比在这里补
+    const payload = eventPayload(event as MessageEvent) as MiningRunProgress
+    const percent = payload.total
+      ? Math.min(100, Math.round(((payload.done ?? 0) / payload.total) * 100))
+      : undefined
     update({
-      progress: eventPayload(event as MessageEvent) as unknown as MiningRunProgress,
+      progress: { ...payload, percent: payload.percent ?? percent },
       reconnecting: false,
     })
     if (!current.cancelling) stopStatusPolling()
@@ -291,8 +296,9 @@ export async function startMining(payload: Parameters<typeof api.miningStart>[0]
   }
 }
 
-/** 自动挖掘: L1 全量筛选在后端同步跑 (数十秒到几分钟)。
- *  模块级提交即返回, 弹窗可立刻关闭; 筛选期间用 progress 呈现, run 创建后走 SSE/轮询。
+/** 自动挖掘: POST /auto 只做可用性校验并立即建 run; L1 全量筛选在 run 工作线程里跑,
+ *  进度经 run 的 progress 事件 (phase=screening) 推过来, 所以这里不需要长超时。
+ *  无达标因子时 run 以 failed 结束, run.error 即原因分布。
  */
 export async function startAutoMining(payload: Parameters<typeof api.miningAutoStart>[0]) {
   closeEvents()
@@ -312,36 +318,19 @@ export async function startAutoMining(payload: Parameters<typeof api.miningAutoS
   try {
     const data = await api.miningAutoStart(payload)
     if (connectionToken !== token || current.runId !== null) return
-    if (data.started && data.run) {
-      const run = data.run
-      trackRun(run.run_id)
-      update({
-        runId: run.run_id,
-        run,
-        progress: run.progress ?? current.progress,
-        isPending: !TERMINAL_STATES.has(run.status),
-      })
-      if (TERMINAL_STATES.has(run.status)) {
-        await refreshTerminalRun(run.run_id, run.status, run, token)
-      } else {
-        connect(run.run_id)
-      }
-      return
-    }
-    // 无达标因子: 不创建任务, 以 task.error 呈现原因分布 (挖掘页红字展示)
-    const screening = data.screening
-    const topReasons = Object.entries(screening?.reason_counts ?? {})
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 3)
-      .map(([reason, count]) => `${reason} ${count} 个`)
-      .join('；')
+    const run = data.run
+    trackRun(run.run_id)
     update({
-      isPending: false,
-      progress: null,
-      error: `${screening?.n_total ?? 0} 个因子里 0 个达标，未启动挖掘。`
-        + (topReasons ? `主要失败原因：${topReasons}。` : '')
-        + '可改选「探索」档（门槛更低）或拉长日期区间后重试。',
+      runId: run.run_id,
+      run,
+      progress: run.progress ?? current.progress,
+      isPending: !TERMINAL_STATES.has(run.status),
     })
+    if (TERMINAL_STATES.has(run.status)) {
+      await refreshTerminalRun(run.run_id, run.status, run, token)
+    } else {
+      connect(run.run_id)
+    }
   } catch (error) {
     if (connectionToken !== token || current.runId !== null) return
     update({

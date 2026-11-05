@@ -156,7 +156,6 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
     app.state.mining_manager = manager
 
     monkeypatch.setattr(mining_api, "require_mining_availability", lambda *a, **k: None)
-    monkeypatch.setattr(mining_api, "enriched_partition_dates", lambda *a, **k: ["2026-08-31"])
     monkeypatch.setattr(mining_api, "build_data_fingerprint", lambda *a, **k: {"fp": 1})
     return SimpleNamespace(client=TestClient(app), manager=manager, store=store)
 
@@ -171,11 +170,12 @@ def _screening(pool: list[str]) -> dict[str, Any]:
     }
 
 
-def test_auto_start_contract_with_pool(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        auto_mining, "screen_all_factors",
-        lambda *a, **k: _screening(["f1", "f2"]),
-    )
+def test_auto_start_returns_run_without_screening(client: Any) -> None:
+    """POST /auto 不再同步筛选: 立即建 run 返回, 筛选项由 run 线程回填。
+
+    回归点: 以前筛选同步跑在这里 (实测约 210s), 前端 30s 超时后请求仍在服务端继续,
+    用户重试会撞上挖掘并发槽。
+    """
     response = client.client.post("/api/backtest/mining/auto", json={"asset_type": "stock"})
     assert response.status_code == 200
     body = response.json()
@@ -184,27 +184,46 @@ def test_auto_start_contract_with_pool(client: Any, monkeypatch: pytest.MonkeyPa
     call = client.manager.start_calls[0]
     assert call["source"] == "auto"
     request = call["request"]
-    assert request["factor_names"] == ["f1", "f2"]
+    # 因子池留空, 由工作线程的 L1 筛选回填; 签名因此不依赖筛选结果
+    assert request["factor_names"] == []
     assert request["strategy_ids"] == []
     assert request["auto"] is True
-    assert request["auto_screening"]["pool"] == ["f1", "f2"]
-    # 持久化 roundtrip: 任务存储里的 request 保留筛选摘要, 供结果页展示
-    manifest = client.store.get(body["run"]["run_id"])
-    assert manifest is not None
-    assert manifest["request"]["auto_screening"]["n_total"] == 61
+    assert "auto_screening" not in request
+    assert client.store.get(body["run"]["run_id"]) is not None
 
 
-def test_auto_start_no_qualified_factors(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_screen_into_request_backfills_pool(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     monkeypatch.setattr(
         auto_mining, "screen_all_factors",
-        lambda *a, **k: _screening([]),
+        lambda *a, **k: _screening(["f1", "f2"]),
     )
-    response = client.client.post("/api/backtest/mining/auto", json={})
-    assert response.status_code == 200
-    body = response.json()
-    assert body["started"] is False
-    assert body["reason"] == "no_qualified_factors"
-    assert client.manager.start_calls == []
+    progress: list[dict[str, Any]] = []
+    request = {"auto": True, "factor_names": [], "asset_type": "stock", "budget_profile": "balanced"}
+    updated = auto_mining.screen_into_request(
+        request, object(), data_dir=tmp_path, emit=progress.append,
+    )
+    assert updated["factor_names"] == ["f1", "f2"]
+    assert updated["auto_screening"]["n_total"] == 61
+    assert updated["asset_type"] == "stock"
+    assert any(step.get("phase") == "screening" for step in progress)
+
+
+def test_screen_into_request_raises_without_pool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any,
+) -> None:
+    from app.services.mining_manager import AutoScreeningNoFactorsError
+
+    monkeypatch.setattr(
+        auto_mining, "screen_all_factors",
+        lambda *a, **k: {**_screening([]), "reason_counts": {"预测力弱": 61}},
+    )
+    with pytest.raises(AutoScreeningNoFactorsError) as excinfo:
+        auto_mining.screen_into_request(
+            {"auto": True, "asset_type": "stock"}, object(), data_dir=tmp_path,
+        )
+    message = str(excinfo.value)
+    assert "0 个达标" in message
+    assert "预测力弱" in message
 
 
 def test_auto_start_rejects_bad_date_range(client: Any) -> None:

@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from itertools import pairwise
@@ -240,12 +240,17 @@ class FactorBacktestService:
         config: FactorBatchConfig,
         *,
         regime_by_date: Mapping[object, Any] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> FactorBatchResult:
         from app.services.heavy_job_limiter import shared_heavy_job_limiter
 
         with shared_heavy_job_limiter.slot("exclusive"):
             return self._with_snapshot_retry(
-                lambda: self._run_batch(config, regime_by_date=regime_by_date)
+                lambda: self._run_batch(
+                    config,
+                    regime_by_date=regime_by_date,
+                    on_progress=on_progress,
+                )
             )
 
     def _run_batch(
@@ -253,8 +258,13 @@ class FactorBacktestService:
         config: FactorBatchConfig,
         *,
         regime_by_date: Mapping[object, Any] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> FactorBatchResult:
-        """在同一份 Panel 上依次评估多个因子, 避免重复读取和计算指标。"""
+        """在同一份 Panel 上依次评估多个因子, 避免重复读取和计算指标。
+
+        on_progress(done, total): 每评估完一个因子调用一次, 供长批次 (自动挖掘筛选)
+        呈现进度; 不参与计算, 异常不影响批处理结果。
+        """
         t0 = time.perf_counter()
         run_id = uuid.uuid4().hex[:10]
         factor_names = list(dict.fromkeys(config.factor_names))
@@ -295,6 +305,9 @@ class FactorBacktestService:
             and self._fundamentals_missing()
         )
         items: list[FactorBatchItem] = []
+        total = len(factor_names)
+        if on_progress is not None:
+            on_progress(0, total)
         for factor_name in factor_names:
             item_t0 = time.perf_counter()
             factor_config = FactorConfig(
@@ -378,6 +391,8 @@ class FactorBacktestService:
                     elapsed_ms=round((time.perf_counter() - item_t0) * 1000, 1),
                     error=str(exc),
                 ))
+            if on_progress is not None:
+                on_progress(len(items), total)
 
         n_symbols = max((item.n_symbols for item in items), default=0)
         n_dates = max((item.n_dates for item in items), default=0)

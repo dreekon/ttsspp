@@ -1772,11 +1772,10 @@ export interface MiningAutoStartPayload {
   force?: boolean
 }
 
+/** POST /auto 只做可用性校验 + 建 run; 筛选项由 run 线程回填到 run.request.auto_screening。 */
 export interface MiningAutoStartResponse {
   started: boolean
-  reason?: string
-  run?: MiningRun
-  screening?: AutoScreening
+  run: MiningRun
 }
 
 export interface MiningResultSummary {
@@ -4087,6 +4086,8 @@ export const api = {
   miningRun: (runId: string) =>
     request<MiningRun>(`/api/backtest/mining/runs/${encodeURIComponent(runId)}`),
 
+  // 自动挖掘在响应前同步跑 L1 全量因子筛选 (实测 ~210s), 不能用默认 30s 超时
+  // 只做可用性校验 + 建 run (筛选已挪到 run 线程), 用默认超时即可
   miningAutoStart: (payload: MiningAutoStartPayload) =>
     request<MiningAutoStartResponse>('/api/backtest/mining/auto', {
       method: 'POST',

@@ -31,7 +31,6 @@ from app.services.mining_jobs import (
     MiningRunValidationError,
 )
 from app.services.mining_preflight import (
-    enriched_partition_dates,
     mining_availability,
     require_mining_availability,
 )
@@ -335,13 +334,16 @@ def cancel_run(run_id: str, request: Request) -> dict[str, Any]:
 
 @router.post("/auto")
 def start_auto_run(payload: MiningAutoStartRequest, request: Request) -> dict[str, Any]:
-    """自动挖掘: L1 统计筛选全量因子 → 达标池 → 复用挖掘任务管理启动嵌套样本外验证。
+    """自动挖掘: 建 run 立刻返回 → L1 全量筛选在 run 线程内执行 → 达标池进入挖掘。
 
-    筛选结果随请求持久化 (request.auto_screening), 供结果页展示达标因子清单与
-    失败原因分布; 无达标因子时返回 started=false 而不是报错。
+    L1 筛选实测约 3-4 分钟 (94 因子 × 近一年日频检验)。它以前同步跑在本接口里,
+    前端 30s 超时后请求仍在服务端继续跑, 用户重试会撞上挖掘并发槽。
+    现在筛选挪到 run 的工作线程: 本接口只做可用性校验 + 建 run, 进度走 run 的
+    progress 事件 (phase=screening, 逐因子 done/total)。筛选结果随请求持久化
+    (request.auto_screening), 供结果页展示达标因子清单与失败原因分布;
+    无达标因子时 run 以 failed 结束, error 即用户可见原因。
     """
     _require_mining_lock(request)
-    from app.services.auto_mining import screen_all_factors
 
     manager = _manager(request)
     data_dir = request.app.state.repo.store.data_dir
@@ -353,21 +355,6 @@ def start_auto_run(payload: MiningAutoStartRequest, request: Request) -> dict[st
             start=payload.start,
             end=payload.end,
         )
-        engine = getattr(request.app.state, "backtest_engine", None)
-        if engine is None:
-            from app.backtest.engine import BacktestEngine
-
-            engine = BacktestEngine(request.app.state.repo)
-            request.app.state.backtest_engine = engine
-        all_dates = enriched_partition_dates(data_dir, payload.asset_type)
-        screen_end = payload.end or (all_dates[-1] if all_dates else date.today())
-        screening = screen_all_factors(
-            engine,
-            asset_type=payload.asset_type,
-            start=payload.start,
-            end=screen_end,
-            profile=payload.budget_profile,
-        )
     except (MiningRunValidationError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except EnrichedGenerationUnavailableError as exc:
@@ -376,11 +363,10 @@ def start_auto_run(payload: MiningAutoStartRequest, request: Request) -> dict[st
             detail="行情数据正在更新(enriched 发布中), 请等数据更新完成后再开始挖掘",
         ) from exc
 
-    if not screening["pool"]:
-        return {"started": False, "reason": "no_qualified_factors", "screening": screening}
-
+    # factor_names 留空: 由工作线程的 L1 筛选回填 (见 app.services.auto_mining.screen_into_request),
+    # 签名因此不依赖筛选结果, 重跑才能命中同一条 run 缓存。
     worker_request = {
-        "factor_names": screening["pool"],
+        "factor_names": [],
         "strategy_ids": [],
         "symbols": None,
         "asset_type": payload.asset_type,
@@ -395,7 +381,6 @@ def start_auto_run(payload: MiningAutoStartRequest, request: Request) -> dict[st
         "beam_width": 12,
         "max_finalists": MAX_FINALISTS,
         "auto": True,
-        "auto_screening": screening,
     }
     try:
         fingerprint = build_data_fingerprint(
@@ -418,7 +403,7 @@ def start_auto_run(payload: MiningAutoStartRequest, request: Request) -> dict[st
         ) from exc
     except MiningRunStoreError as exc:
         raise HTTPException(status_code=500, detail="failed to persist mining run") from exc
-    return {"started": True, "run": _project_run(manager.store, manifest), "screening": screening}
+    return {"started": True, "run": _project_run(manager.store, manifest)}
 
 
 @router.get("/runs/{run_id}/result")

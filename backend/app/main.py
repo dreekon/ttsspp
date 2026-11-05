@@ -163,7 +163,27 @@ async def _application_lifespan(app: FastAPI):
         from app.services.mining_jobs import MiningRunStore
         from app.services.mining_manager import MiningJobManager
 
-        mining_manager = MiningJobManager(store.data_dir)
+        # 自动挖掘的 L1 全量筛选在 run 线程里跑 (实测约 3-4 分钟), 不能同步等在
+        # POST /api/backtest/mining/auto 的响应里。用闭包把 app 传进去, 筛选期间
+        # 还能复用启动后构建的 backtest_engine。
+        def _auto_screening_runner(
+            request_doc: dict, run_store, emit, _cancel_event
+        ) -> dict:
+            from app.services.auto_mining import screen_into_request
+
+            engine = getattr(app.state, "backtest_engine", None)
+            if engine is None:
+                from app.backtest.engine import BacktestEngine
+
+                engine = BacktestEngine(repo)
+                app.state.backtest_engine = engine
+            return screen_into_request(
+                request_doc, engine, data_dir=repo.store.data_dir, emit=emit
+            )
+
+        mining_manager = MiningJobManager(
+            store.data_dir, auto_screening_runner=_auto_screening_runner
+        )
     # A degraded instance must never rewrite another owner's live run manifests.
     with startup_phase(logger, "mining run recovery"):
         recovered_mining_runs = (

@@ -13,14 +13,19 @@ q 值缺失时按"通过"处理 (探索档小样本下 BH 校正保守)。
 """
 from __future__ import annotations
 
+import logging
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any, Literal
 
 from app.backtest.factor import FactorBacktestService, FactorBatchConfig
 from app.factors.registry import factor_columns_view
+
+logger = logging.getLogger(__name__)
 
 Profile = Literal["exploratory", "balanced", "strict"]
 
@@ -110,10 +115,12 @@ def screen_all_factors(
     end: date,
     profile: str,
     max_factors: int = MAX_AUTO_POOL,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """L1 全量筛选: 注册表全部适用因子批量检验 → 达标池 + 失败原因分布。
 
     start=None 时取近 SCREEN_WINDOW_DAYS 天; 显式 start 只会收紧 (不放宽) 筛选窗口。
+    on_progress(done, total): 逐因子进度回调; 回调异常一律吞掉, 不影响筛选结果。
     """
     gate = SCREEN_GATES.get(profile)
     if gate is None:
@@ -126,15 +133,34 @@ def screen_all_factors(
     ]
     screen_start = max(start or date.min, end - timedelta(days=SCREEN_WINDOW_DAYS))
     began = time.perf_counter()
+    total = len(candidates)
+
+    def emit(on_progress: Callable[[int, int], None] | None, done: int) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(done, total)
+        except Exception:  # 进度回调故障 (IPC/取消) 不应让筛选失败
+            logger.debug("auto mining screening progress callback failed", exc_info=True)
+
     service = FactorBacktestService(engine)
-    batch = service.run_batch(FactorBatchConfig(
-        factor_names=candidates,
-        symbols=None,
-        start=screen_start,
-        end=end,
-        rebalance="daily",
-        asset_type=asset_type,
-    ))
+    # 只在需要进度时才传 on_progress: 保持无进度调用与既有签名/替身兼容。
+    extra = (
+        {}
+        if on_progress is None
+        else {"on_progress": lambda done, _total: emit(on_progress, done)}
+    )
+    batch = service.run_batch(
+        FactorBatchConfig(
+            factor_names=candidates,
+            symbols=None,
+            start=screen_start,
+            end=end,
+            rebalance="daily",
+            asset_type=asset_type,
+        ),
+        **extra,
+    )
     elapsed_ms = round((time.perf_counter() - began) * 1000, 1)
 
     qualified: list[dict[str, Any]] = []
@@ -191,3 +217,82 @@ def screen_all_factors(
         "reason_counts": dict(sorted(reason_counts.items(), key=lambda kv: -kv[1])),
         "elapsed_ms": elapsed_ms,
     }
+
+
+def screen_into_request(
+    request: dict[str, Any],
+    engine: Any,
+    *,
+    data_dir: Any = None,
+    emit: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """自动挖掘的 L1 筛选入口: 在挖掘 run 的工作线程内执行, 结果回填 request。
+
+    原先这段跑在 ``POST /api/backtest/mining/auto`` 的同步响应里 (实测约 210s),
+    HTTP 超时后请求仍在服务端继续跑。挪到 run 线程后: 接口立即返回 run_id,
+    进度经 emit 落到 run 的 progress 事件 (SSE 可见), 且可被取消。
+
+    - 无达标因子抛 AutoScreeningNoFactorsError, 由 manager 落成 failed + error;
+    - 筛选结果写回 ``request["auto_screening"]``, 因子池覆盖 ``factor_names``。
+    """
+    from app.backtest.engine import BacktestEngine
+    from app.services.mining_manager import AutoScreeningNoFactorsError
+    from app.services.mining_preflight import enriched_partition_dates
+
+    if engine is None:
+        if data_dir is None:
+            raise ValueError("auto mining screening requires data_dir")
+        engine = BacktestEngine(_repo_for_data_dir(data_dir))
+    emit = emit or (lambda _progress: None)
+    end = _optional_date(request.get("end"))
+    if end is None:
+        all_dates = enriched_partition_dates(data_dir, str(request.get("asset_type") or "stock"))
+        end = all_dates[-1] if all_dates else date.today()
+    emit({"phase": "screening", "label": "全量因子筛选", "done": 0, "total": 0})
+    screening = screen_all_factors(
+        engine,
+        asset_type=str(request.get("asset_type") or "stock"),
+        start=_optional_date(request.get("start")),
+        end=end,
+        profile=str(request.get("budget_profile") or "balanced"),
+        on_progress=lambda done, total: emit({
+            "phase": "screening",
+            "label": f"全量因子筛选 {done}/{total}",
+            "done": done,
+            "total": total,
+        }),
+    )
+    if not screening["pool"]:
+        reasons = "；".join(
+            f"{reason} {count} 个" for reason, count in list(screening["reason_counts"].items())[:3]
+        )
+        raise AutoScreeningNoFactorsError(
+            f"{screening['n_total']} 个因子里 0 个达标，未启动挖掘。"
+            + (f"主要失败原因：{reasons}。" if reasons else "")
+            + "可改选「探索」档（门槛更低）或拉长日期区间后重试。"
+        )
+    emit({
+        "phase": "screening",
+        "label": f"筛选完成 {screening['n_qualified']}/{screening['n_total']} 个达标",
+        "done": screening["n_total"],
+        "total": screening["n_total"],
+    })
+    return {
+        **request,
+        "factor_names": list(screening["pool"]),
+        "auto_screening": screening,
+    }
+
+
+def _optional_date(value: Any) -> date | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
+
+
+def _repo_for_data_dir(data_dir: Any) -> Any:
+    from app.tickflow.repository import DataStore, KlineRepository
+
+    return KlineRepository(DataStore(Path(data_dir)))

@@ -31,6 +31,23 @@ TaskFactory = Callable[[str, Path, dict[str, Any]], dict[str, Any]]
 _SUCCESS_STATUSES = {"succeeded", "succeeded_with_budget_exhausted"}
 _SHUTDOWN_JOIN_SECONDS = 1.0
 
+# 自动挖掘的 L1 预筛选: (request, store, emit, cancel_event) -> 更新后的 request。
+# screening 在 run 线程内执行 (可被取消), 结果写回 manifest.request 供结果页展示。
+AutoScreeningRunner = Callable[
+    [dict[str, Any], MiningRunStore, Callable[[dict[str, Any]], None], threading.Event],
+    dict[str, Any],
+]
+
+
+class AutoScreeningNoFactorsError(RuntimeError):
+    """没有达标因子: run 以 failed 结束, 自身文案即用户可见原因。"""
+
+
+def _is_auto_screening_pending(request: Any) -> bool:
+    if not isinstance(request, dict) or not request.get("auto"):
+        return False
+    return not isinstance(request.get("auto_screening"), dict)
+
 
 class MiningJobManager:
     """Coordinate mining persistence, capacity, cancellation, and worker threads."""
@@ -43,12 +60,14 @@ class MiningJobManager:
         *,
         kind: str = "mining",
         store: MiningRunStore | None = None,
+        auto_screening_runner: AutoScreeningRunner | None = None,
     ) -> None:
         self._data_dir = Path(data_dir).resolve()
         self._kind = kind
         self._store = store if store is not None else MiningRunStore(self._data_dir)
         self._worker_runner = worker_runner
         self._task_factory = task_factory
+        self._auto_screening_runner = auto_screening_runner
         self._lock = threading.RLock()
         self._threads: dict[str, threading.Thread] = {}
         self._cancel_events: dict[str, threading.Event] = {}
@@ -66,6 +85,8 @@ class MiningJobManager:
         source: str = "manual",
         run_id: str | None = None,
     ) -> dict[str, Any]:
+        """创建并启动 run。request 带 ``auto`` 且没有 ``auto_screening`` 时, 视为自动挖掘
+        的筛选待做: 建 run 立即返回, L1 筛选在工作线程里执行并回调进度。"""
         signature = compute_run_signature(request, data_fingerprint)
         with self._lock:
             if self._shutdown:
@@ -177,9 +198,14 @@ class MiningJobManager:
                 manifest = self._store.get(run_id)
                 if manifest is None:
                     raise KeyError(run_id)
+                request_doc = manifest["request"]
+                if _is_auto_screening_pending(request_doc):
+                    request_doc = self._run_auto_screening(run_id, request_doc, cancel_event)
+                    if request_doc is None:
+                        return
                 payload = {
                     "run_id": run_id,
-                    "request": manifest["request"],
+                    "request": request_doc,
                     "data_fingerprint": manifest["data_fingerprint"],
                     "source": source,
                 }
@@ -204,6 +230,35 @@ class MiningJobManager:
                 self._threads.pop(run_id, None)
                 self._cancel_events.pop(run_id, None)
 
+    def _run_auto_screening(
+        self,
+        run_id: str,
+        request: dict[str, Any],
+        cancel_event: threading.Event,
+    ) -> dict[str, Any] | None:
+        """在工作线程内跑 L1 筛选, 结果写回 run 的 request (供结果页展示)。
+
+        返回更新后的 request; 取消时返回 None (终态已置 cancelled)。
+        筛选失败 / 无达标因子抛异常, 由 _run_job 统一落 failed + error。
+        """
+        def emit(progress: dict[str, Any]) -> None:
+            self._record_progress(run_id, progress, cancel_event)
+
+        runner = self._auto_screening_runner
+        if runner is None:
+            raise RuntimeError("auto mining screening runner is not configured")
+        try:
+            updated = runner(request, self._store, emit, cancel_event)
+        except HeavyJobCancelledError:
+            return None
+        if not isinstance(updated, dict):
+            raise TypeError("auto screening runner must return the updated request")
+        with self._lock:
+            if cancel_event.is_set():
+                return None
+            self._store.update_request(run_id, updated)
+        return updated
+
     def _mark_running(self, run_id: str, cancel_event: threading.Event) -> bool:
         with self._lock:
             if cancel_event.is_set():
@@ -221,11 +276,22 @@ class MiningJobManager:
     ) -> None:
         if not isinstance(progress, dict):
             raise TypeError("mining progress must be a compact dict")
+        # 逐因子进度常只给 done/total (如全量筛选 47/94), 百分比在这里补,
+        # 轮询路径 (run.progress) 也能直接显示进度。
+        normalized = dict(progress)
+        total = normalized.get("total")
+        if (
+            normalized.get("percent") is None
+            and isinstance(total, int | float)
+            and not isinstance(total, bool)
+            and total > 0
+        ):
+            normalized["percent"] = min(100, round(float(normalized.get("done") or 0) / float(total) * 100))
         with self._lock:
             if cancel_event.is_set():
                 return
-            self._store.append_event(run_id, "progress", progress)
-            self._store.write_summary(run_id, {"progress": progress})
+            self._store.append_event(run_id, "progress", normalized)
+            self._store.write_summary(run_id, {"progress": normalized})
 
     def _finish_success(
         self,

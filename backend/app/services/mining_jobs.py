@@ -196,6 +196,30 @@ class MiningRunStore:
             manifest = self._required_manifest(safe_run_id)
             return self._transition_locked(manifest, status, error=error)
 
+    def update_request(self, run_id: str, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Replace a queued/running run's request (自动挖掘筛选完成后回填筛选项)。
+
+        ``run_signature`` 保持创建时的值: 签名是去重缓存键, 若随筛选结果变化,
+        同一用户重跑会因池内顺序不同而绕过缓存。
+        """
+        if not isinstance(request, Mapping):
+            raise MiningRunValidationError("request must be a mapping")
+        safe_run_id = self._validate_run_id(run_id)
+        canonical_request = canonicalize_request(request)
+        with _STORE_LOCK:
+            manifest = self._required_manifest(safe_run_id)
+            if manifest.get("status") in TERMINAL_RUN_STATUSES:
+                raise MiningRunValidationError(
+                    f"cannot update request of terminal run: {safe_run_id}"
+                )
+            updated = {
+                **manifest,
+                "request": canonical_request,
+                "updated_at": _now_iso(),
+            }
+            _atomic_write_json(self._run_dir(safe_run_id) / "manifest.json", updated)
+        return updated
+
     def write_summary(self, run_id: str, summary: Mapping[str, Any]) -> dict[str, Any]:
         """Atomically replace a run's scalar or compact aggregate summary."""
         if not isinstance(summary, Mapping):
