@@ -24,7 +24,7 @@
 | 项 | 值 / 命令 |
 | :--- | :--- |
 | 真源 | `10.10.10.3`（macOS nuc10，黑苹果 Intel i7-10710U / **48GB**）`/Users/admin/projects/tsp` |
-| **当前版本** | **以 `cat VERSION` 为准**。分支名 `main-custom` **不含版本号**（2026-11-01 前叫 `upstream/v0.3.17`，名字是 10-26 创建时的历史残留，曾被误判成「项目还在 v0.3.17」）。判断版本只看 `cat VERSION` / `git describe --tags`（后者形如 `v0.3.30-92-g979c0ea8`，含 tag 之后的提交数，不是精确 HEAD 版本号） |
+| **当前版本** | **以 `cat VERSION` 为准**。主线分支是 `main`（2026-11-05 由 `main-custom` 重命名；更早叫 `upstream/v0.3.17` / `port/nas-a-tier`）。**分支名不含版本号**，判断版本只看 `cat VERSION` / `git describe --tags`（后者形如 `v0.3.30-92-g979c0ea8`，含 tag 之后的提交数，不是精确 HEAD 版本号）。旧的 v0.3.8 回退快照保留在 tag `pre-v0.3.9-upgrade-20261020` |
 | 判活 | `launchctl print gui/$(id -u)/com.tickflow.tsp` 含 `state = running`。`launchctl list \| grep tickflow` 也能查到（当前 6 个单元，含主服务 `com.tickflow.tsp`） |
 | **健康端点** | **只认 `/health`**：`curl -fsS http://127.0.0.1:8888/health` 返回 `{"status":"ok","version":...}`。**不要用 `/api/health`** —— 后端没有该路由，请求会被 SPA catch-all 接住，返回 `200 text/html` 的 `index.html`，看着像活的其实不是接口（路由定义 `backend/app/api/routes.py:69`，catch-all `backend/app/main.py:819`） |
 | 重启 | `launchctl kickstart -k gui/$(id -u)/com.tickflow.tsp`，然后轮询 `curl -fsS :8888/health` 直到 `status=="ok"`（enriched 重算 4~10s） |

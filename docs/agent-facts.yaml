@@ -47,11 +47,11 @@ facts:
     probe: path
     verified_at: "2026-10-20"
   tsp.repo.branch:
-    value: "main-custom"
+    value: "main"
     probe: command
     command: "git -C /Users/admin/projects/tsp branch --show-current"
-    verified_at: "2026-11-02"
-    note: "2026-11-02 实测。历史名 port/nas-a-tier → upstream/v0.3.17 → 现 main-custom。**分支名不含版本号**，判版本只看 VERSION / git describe --tags。此前 probe=none + 陈旧值导致该字段两个月无人发现漂移，曾让多个 agent 误判项目仍在 v0.3.17。"
+    verified_at: "2026-11-05"
+    note: "2026-11-05 实测。2026-11-05 由 main-custom 重命名为 main；历史名 port/nas-a-tier → upstream/v0.3.17 → main-custom。**分支名不含版本号**，判版本只看 VERSION / git describe --tags。旧的 v0.3.8 回退快照保留在 tag pre-v0.3.9-upgrade-20261020，不要把它当成主线。"
   tsp.git.upstream:
     value: "https://github.com/shy3130/tick-stock-panel.git"
     probe: none
