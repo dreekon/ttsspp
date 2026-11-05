@@ -28,7 +28,7 @@
 | 判活 | `launchctl print gui/$(id -u)/com.tickflow.tsp` 含 `state = running`。`launchctl list \| grep tickflow` 也能查到（当前 6 个单元，含主服务 `com.tickflow.tsp`） |
 | **健康端点** | **只认 `/health`**：`curl -fsS http://127.0.0.1:8888/health` 返回 `{"status":"ok","version":...}`。**不要用 `/api/health`** —— 后端没有该路由，请求会被 SPA catch-all 接住，返回 `200 text/html` 的 `index.html`，看着像活的其实不是接口（路由定义 `backend/app/api/routes.py:69`，catch-all `backend/app/main.py:819`） |
 | 重启 | `launchctl kickstart -k gui/$(id -u)/com.tickflow.tsp`，然后轮询 `curl -fsS :8888/health` 直到 `status=="ok"`（enriched 重算 4~10s） |
-| 跑测试 | `cd backend && uv run --quiet --with pytest --with pytest-asyncio python -m pytest tests -q`（**venv 内无 pytest**） |
+| 跑测试 | `cd backend && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV uv run --quiet --with pytest --with pytest-asyncio python -m pytest tests -q`（**venv 内无 pytest**）。`env -u` 三个变量不能省：Hermes/agent 上下文里 `PYTHONPATH` 指向 3.14 的 site-packages，会串进 3.11 的 pytest 子进程，报 324 个 collection error（`pydantic_core` ImportError），看着像代码坏了其实只是环境污染 |
 | 前端构建 | **必须 `cd frontend`** 再 `pnpm install && pnpm build`；类型检查 `npx tsc --noEmit`。**仓库根没有 `package.json` / `pnpm-lock.yaml`**，在根跑 `pnpm build` 会报 `ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND`，在根跑 `pnpm install` 会凭空生成 manifest 垃圾文件 |
 | 日志 | `data/tsp-stdout.log` / `data/tsp-stderr.log` |
 | 登录 | `POST /api/auth/login` 换 cookie `tf_session`；明文 token 在 `data/user_data/auth.json`→`sessions`。**失败 5 次锁 IP 5 分钟** |

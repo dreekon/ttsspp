@@ -1,0 +1,18 @@
+{
+  "name": "TSP backend (pytest)",
+  "kind": "python",
+  "bootstrap": [],
+  "build": [],
+  "test": [
+    "cd backend && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV uv run --quiet --with pytest --with pytest-asyncio python -m pytest tests -q"
+  ],
+  "start": null,
+  "port": 8888,
+  "readinessPath": "/health",
+  "evidence": [
+    "手写配方，替代自动检测：仓库根的 docker-compose.yml 会让 detect 得出 build=docker compose build / start=docker compose up，在现役交易机（launchd com.tickflow.tsp 常驻，8888 在服务）上不可接受，且其 test 阶段为空、产不出证据。",
+    "test 用 AGENTS.md 的规范命令（backend/.venv 内无 pytest，必须 uv run --with pytest）。",
+    "必须 env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV：Hermes 上下文里 PYTHONPATH 指向 3.14 的 site-packages，会串进 3.11 的 pytest 子进程，导致 324 个 collection error（pydantic_core ImportError）。实测清掉即恢复 4563 collected。",
+    "start=null：TSP 由 launchd 常驻，verify 不得起停现役服务；探活请直接 curl :8888/health（不要用 /api/health，那是 SPA 兜底返 HTML）。"
+  ]
+}
