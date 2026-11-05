@@ -13,21 +13,23 @@
 
 ---
 
-# 机器事实与速查（2026-10-23）
+# 机器事实与速查（2026-11-05）
 
 > 本段只放**高频操作入口**和**不读就会出错的红线**。细节一律按需查下表，不要凭记忆猜。
 > 易变值（数量/版本/端口）真源：`docs/agent-facts.yaml`（带探针，可直接跑验活）。
+> **本表每条命令都经过实测**（2026-11-05 全表复核）；改本表前先跑一遍，不要把「看着对」的命令写进来。
 
 ## 本机速查
 
 | 项 | 值 / 命令 |
 | :--- | :--- |
-| 真源 | `10.10.10.3`（macOS nuc10，黑苹果 Intel i7-10710U / 32GB）`/Users/admin/projects/tsp` |
-| **当前版本** | **以 `cat VERSION` 为准**。分支名 `main-custom` **不含版本号**（2026-11-01 前叫 `upstream/v0.3.17`，名字是 10-26 创建时的历史残留，曾被误判成「项目还在 v0.3.17」）。判断版本只看 `cat VERSION` / `git describe --tags` |
-| 判活 | `launchctl print gui/$(id -u)/com.tickflow.tsp`（**`launchctl list \| grep tickflow` 查不到属正常**） |
-| 重启 | `launchctl kickstart -k gui/$(id -u)/com.tickflow.tsp`，等 `curl :8888/api/health` 返 200（enriched 重算 4~10s） |
+| 真源 | `10.10.10.3`（macOS nuc10，黑苹果 Intel i7-10710U / **48GB**）`/Users/admin/projects/tsp` |
+| **当前版本** | **以 `cat VERSION` 为准**。分支名 `main-custom` **不含版本号**（2026-11-01 前叫 `upstream/v0.3.17`，名字是 10-26 创建时的历史残留，曾被误判成「项目还在 v0.3.17」）。判断版本只看 `cat VERSION` / `git describe --tags`（后者形如 `v0.3.30-92-g979c0ea8`，含 tag 之后的提交数，不是精确 HEAD 版本号） |
+| 判活 | `launchctl print gui/$(id -u)/com.tickflow.tsp` 含 `state = running`。`launchctl list \| grep tickflow` 也能查到（当前 6 个单元，含主服务 `com.tickflow.tsp`） |
+| **健康端点** | **只认 `/health`**：`curl -fsS http://127.0.0.1:8888/health` 返回 `{"status":"ok","version":...}`。**不要用 `/api/health`** —— 后端没有该路由，请求会被 SPA catch-all 接住，返回 `200 text/html` 的 `index.html`，看着像活的其实不是接口（路由定义 `backend/app/api/routes.py:69`，catch-all `backend/app/main.py:819`） |
+| 重启 | `launchctl kickstart -k gui/$(id -u)/com.tickflow.tsp`，然后轮询 `curl -fsS :8888/health` 直到 `status=="ok"`（enriched 重算 4~10s） |
 | 跑测试 | `cd backend && uv run --quiet --with pytest --with pytest-asyncio python -m pytest tests -q`（**venv 内无 pytest**） |
-| 前端构建 | **必须 `cd frontend`** 再 `pnpm install && pnpm build`；类型检查 `npx tsc --noEmit`。**仓库根的 `package.json` 只有占位 `test` 脚本，在根跑 `pnpm build` 会报 `Command "build" not found`**，且 `pnpm install` 会在根生成 `package.json`/`pnpm-lock.yaml` 两个垃圾文件 |
+| 前端构建 | **必须 `cd frontend`** 再 `pnpm install && pnpm build`；类型检查 `npx tsc --noEmit`。**仓库根没有 `package.json` / `pnpm-lock.yaml`**，在根跑 `pnpm build` 会报 `ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND`，在根跑 `pnpm install` 会凭空生成 manifest 垃圾文件 |
 | 日志 | `data/tsp-stdout.log` / `data/tsp-stderr.log` |
 | 登录 | `POST /api/auth/login` 换 cookie `tf_session`；明文 token 在 `data/user_data/auth.json`→`sessions`。**失败 5 次锁 IP 5 分钟** |
 
@@ -37,8 +39,8 @@
 
 | 数据 | 来源 | 备注 |
 | :--- | :--- | :--- |
-| 股票实时行情 / 日K / 复权 / 财务 | **fuyao**（aicubes.cn，同花顺官方 API） | 走插件路由 `backend/app/plugins/fuyao/`；密钥 `FUYAO_API_KEY` 已配 |
-| **ETF/LOF 实时价** | **gtimg**（qt.gtimg.cn） | fuyao 快照只含股票、TickFlow 是 Free 档，两者都拿不到。**已覆盖全市场**：2026-11-01 实测维表 2267 只 → gtimg 返回 2219 只有效（字段完整率 100%，0 失败），差额为退市/暂停非能力缺失。实现 `services/gtimg_realtime.py` |
+| 股票实时行情 / 日K / 复权 / 财务 | **fuyao**（aicubes.cn，同花顺官方 API） | 走插件路由 `backend/app/plugins/fuyao/`；密钥 `FUYAO_API_KEY` 已配在 `data/user_data/secrets.json` |
+| **ETF/LOF 实时价** | **gtimg**（qt.gtimg.cn），经桥 `10.10.10.10:3021/realtime` | fuyao 快照只含股票、TickFlow 是 Free 档，两者都拿不到。实现是 `quote_service._fetch_etf_realtime_via_bridge()`（`services/gtimg_realtime.py` 已于 2026-10-26 删除，别再引用）。覆盖数以 `docs/agent-facts.yaml` 和健康检查为准，本表不写死 |
 | 分钟K（股票） | gtimg 盘中 + LGDB 盘后 | 北交所无官方 OHLC，只有 buffer 合成（判缺口看 `source` 不看行数） |
 | 分钟K（ETF/LOF） | gtimg | `kline_etf_minute/` |
 | **ETF 日K（历史）** | **LGDB 回补脚本**（`lgdb_backfill_lof_etf.py`） | **不是 TickFlow**；当日盘中由 `intraday_persist.py` 分钟聚合写 `gtimg_agg`，次日转正 |
@@ -54,7 +56,7 @@
 | 想知道什么 | 读哪里 |
 | :--- | :--- |
 | **数据结构、字段口径、gtimg/LGDB 接口细节、本地目录布局、净值表结构** | **[`docs/data-structure.md`](docs/data-structure.md)** |
-| 开放面有哪些端点 | `curl "http://127.0.0.1:8888/api/openapi.json?tier=a"`（**规则表是唯一契约源**；端点数会随二开增长，别在文档里写死数字——2026-11-01 实测 77） |
+| 开放面有哪些端点 | `curl "http://127.0.0.1:8888/api/openapi.json?tier=a"`（**规则表是唯一契约源**；端点数会随二开增长，别在文档里写死数字——2026-11-05 实测 77 个 path / 83 个 method+path 操作） |
 | 网关 scope 规则 | `backend/app/services/api_gateway.py` 的 `_RULES` |
 | LGDB 表名与字段定义 | `scripts/trading/scripts/lgdb_schema.py` |
 | 二开变更历史与回滚方式 | `docs/secondary-development-changelog.md` |
@@ -66,9 +68,9 @@
 
 ## 红线（不读会出事）
 
-- 🔴 **开放面加规则必须用全路径，不能用前缀**。匹配语义是 `path == prefix or path.startswith(prefix + "/")`，写 `/api/s10` 会连带放开 `/api/s10/config` 这种写端点。契约快照测试 `tests/test_openapi_contract.py` 会拦下无意识变更。
+- 🔴 **开放面加规则必须用全路径，不能用前缀**。匹配语义是 `path == prefix or path.startswith(prefix + "/")`，写 `/api/s10` 会连带放开 `/api/s10/config` 这种写端点。契约快照测试 `backend/tests/test_openapi_contract.py` 会拦下无意识变更。
 - 🔴 **归档/删除脚本前必须全仓 grep 引用**。删任务 ≠ 只删注册，还要删调用点。
 - 🔴 **`git read-tree --reset -u` / `checkout -- .` / `stash drop` 前必须 `tar czf` 备份**（曾静默丢 5 个已改文件）。
-- 🔴 **不要在 NAS（10.10.10.10）改代码**。那里是**数据读服务 + 采集端**（stockdb 7899 / 桥 3021），代码真源只有本机 `/Users/admin/projects/tsp`；NAS 上无 TSP 服务单元（2026-11-01 实测 `tsp` unit 不存在、旧的 `/vol1/1000/appdata/tsp` 副本已清理）。
-- 🔴 **`app/services/**` 不得新增反向 `import app.api`**。守卫是「只禁新增」棘轮，不是清零（上游自有 **5 处**倒挂，见 `tests/test_layering_no_service_to_api.py` 的 `ALLOWLIST`：v0.3.9 的 4 处 + v0.3.24 新增 `quote_service → api.regime`）。
+- 🔴 **不要在 NAS（10.10.10.10）改代码**。那里是**数据读服务 + 采集端**（stockdb 7899 / 桥 3021），代码真源只有本机 `/Users/admin/projects/tsp`；NAS 上**没有 `tsp.service`**（2026-11-05 实测：在跑的是 `stockdb.service`、`lgdb-tsp-bridge.service`；旧的 `/vol1/1000/appdata/tsp` 副本已清理）。
+- 🔴 **`app/services/**` 不得新增反向 `import app.api`**。守卫是「只禁新增」棘轮，不是清零（上游自有 **5 处**倒挂，见 `backend/tests/test_layering_no_service_to_api.py` 的 `ALLOWLIST`：v0.3.9 的 4 处 + v0.3.24 新增 `quote_service → api.regime`）。
 - 🔴 **全路径 vs 前缀、当日键、polars 按位置对齐** —— 这三个坑的具体机理见 `docs/data-structure.md` 与 `.workbuddy/memory/MEMORY.md`，改数据代码前先看。

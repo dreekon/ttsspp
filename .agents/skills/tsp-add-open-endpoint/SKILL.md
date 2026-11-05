@@ -96,8 +96,9 @@ cd backend && uv run --quiet --with pytest --with pytest-asyncio \
 
 ```bash
 launchctl kickstart -k gui/$(id -u)/com.tickflow.tsp
-# 等 health 200（enriched 重算 4~10s）
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8888/api/health
+# 等 /health 返回 {"status":"ok"}（enriched 重算 4~10s）
+# ⚠️ 必须用 /health；/api/health 不是接口，会被 SPA catch-all 接住返 200 text/html
+curl -fsS http://127.0.0.1:8888/health
 ```
 
 | 场景 | 期望 |

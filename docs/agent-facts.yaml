@@ -13,6 +13,11 @@ facts:
     probe: http
     verified_at: "2026-10-22"
     note: "面板本体（uvicorn 直出 SPA）。注意不是公网域名的反代，两者是同一项目的两套应用"
+  tsp.service.health_path:
+    value: "/health"
+    probe: none
+    verified_at: "2026-11-05"
+    note: "**判活只认 /health**（返 {\"status\":\"ok\",\"version\":...}）。/api/health 不是接口：后端无此路由，请求被 SPA catch-all（backend/app/main.py:819，真接口 backend/app/api/routes.py:69）接住，返回 200 + text/html 的 index.html —— 用它做探针会把「服务已挂」判成健康。2026-11-05 实测：/health=200 application/json，/api/health=200 text/html。所有 agent 的探针/看门狗/健康检查脚本一律用 /health。"
   tsp.mcp.transport:
     value: "stdio (mcp-server/src/tsp_mcp_server/server.py → MCPServer.run())"
     probe: none
