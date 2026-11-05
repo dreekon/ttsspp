@@ -50,10 +50,18 @@ def safe_int(v):
 
 
 def to_bs_code(code):
-    """纯数字code -> baostock格式 sh.{code} / sz.{code}"""
-    if code.startswith("6"):       # 600/601/603/605/688 上海主板+科创板
-        return f"sh.{code}"
-    return f"sz.{code}"            # 000/001/002/003/159/300/301 深圳主板+创业板+ETF
+    """纯数字code -> baostock格式 sh.{code} / sz.{code}
+
+    判据与后端 backend/app/services/symbol_codec.py 一致：北交所最先判（bj.），
+    沪市含 5xx/6xx/9xx（900xxx 沪B）。原写法只看 "6" 开头，会把 510300/588000/
+    501xxx 等沪市基金和 900xxx 沪B 全部写成 sz.xxx —— baostock 返空，静默漏补。
+    """
+    c = str(code).strip()
+    if c.startswith(("920", "43", "83", "87", "88")):
+        return f"bj.{c}"
+    if c[:1] in "569":
+        return f"sh.{c}"           # 5xx/58x 沪市基金、6xx 沪市股票、900xxx 沪B
+    return f"sz.{c}"               # 000/001/002/003/159/300/301 深市 + 北交所旧码段兜底
 
 
 def has_today_data(conn, code, today_str):

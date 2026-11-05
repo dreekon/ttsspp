@@ -245,6 +245,32 @@ curl -s "http://10.10.10.10:3021/realtime?symbols=510300.SH,501225.SH"
 
 ---
 
+## 三·五、裸 6 位代码 → symbol：唯一入口 `app.services.symbol_codec`
+
+成交/持仓（`data/user_trades/part.parquet`）、LGDB 回报、自选导入拿到的都是**裸 6 位代码**（`600519`），
+而 `kline_daily` / `kline_etf_daily` / `instruments*` 存的是**带交易所后缀的 symbol**（`600519.SH`）。
+这条转换 2026-11-05 前在至少 10 处各写一遍，其中 4 处是真错（都造成过事故或静默丢数）：
+
+| 位置 | 原写法 | 后果 | 现状 |
+| :--- | :--- | :--- | :--- |
+| `s10_momentum._symbol_of` | `569`→SH 判在北交所之前 | 顺序与统一判据相反（对 920xxx 侥幸未错） | 走 `symbol_from_bare` |
+| `dragon_tiger.derive_thscode` | 只认 4/8 段 → 漏 `920` | 920xxx 返 `None`，北交所上榜记录被静默丢弃 | 走 `symbol_from_bare` |
+| `ext_data.normalize_symbol` | 只查股票维表 + 回退「6→SH 其余→SZ」 | 2269 只 ETF/LOF 全进股票分支，其中 1174 只（50x/58x 沪市基金）被写成 `.SZ` | 走 `symbol_from_bare` + 两张维表的 lookup |
+| `scripts/…/sync_positions_to_lots.py` | `sym[0] in "569"`→SH | **北交所持仓写成 920xxx.SH**（正是「持仓→日K」链路） | 内联同一判据 |
+
+**判据（维表优先，规则兜底）**：裸码先查 `instruments`（股票）与 `instruments_etf`（ETF/LOF）两张维表 ——
+实测两张表 `code` 唯一且互不重叠（5890 + 2269 只），命中即确定。维表查不到（新上市、未同步）才回退纯规则：
+
+```python
+if c.startswith(("920", "43", "83", "87", "88")): return c + ".BJ"   # 必须最先判
+if c[0] in "569":                                 return c + ".SH"
+return c + ".SZ"
+```
+
+**不要在本模块之外再拼 `.SH/.SZ/.BJ`**；也不要用 `resolve_asset_type` 代替它 —— 那个吃的是**带后缀** symbol，
+裸码一律落到 `stock` 分支。取行情接口（gtimg/通达信）的 `sh600519`/`bj920178` 用 `external_vendor_code()`，
+它与存储 symbol 是两套格式。守卫：`backend/tests/test_symbol_codec.py`（含「纯规则 vs 生产维表全量零不符」对账）。
+
 ## 四、本地数据布局
 
 ```

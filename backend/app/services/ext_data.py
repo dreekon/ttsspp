@@ -18,6 +18,7 @@ import polars as pl
 
 from app.market_time import cn_now, cn_today
 from app.services.fs_utils import atomic_write_parquet, atomic_write_text
+from app.services.symbol_codec import build_code_lookup, symbol_from_bare
 
 logger = logging.getLogger(__name__)
 
@@ -640,23 +641,15 @@ def detect_symbol_candidates(df: pl.DataFrame) -> tuple[list[str], list[str]]:
     return symbol_candidates, code_candidates
 
 
-def build_code_lookup(data_dir: Path) -> dict[str, str]:
-    """从 instruments 维表构建 code → symbol 映射。"""
-    path = data_dir / "instruments" / "instruments.parquet"
-    if not path.exists():
-        return {}
-    try:
-        df = pl.read_parquet(path, columns=["code", "symbol"])
-        return dict(zip(df["code"].to_list(), df["symbol"].to_list()))
-    except Exception:
-        return {}
-
-
 def normalize_symbol(series: pl.Series, lookup: dict[str, str] | None = None) -> pl.Series:
     """将 symbol 列标准化为 代码.交易所 格式。
 
-    优先使用 instruments 维表查找 code → symbol，确保 100% 准确。
-    查不到时按规则兜底：6开头 → .SH，其余 → .SZ。
+    走 `symbol_codec` 的唯一判据：股票与 ETF/LOF 两张维表都查，维表查不到才按码段
+    规则兜底。此前的 `lookup` 只含 `instruments`（股票）一张表，回退规则又写死
+    「6 开头 → .SH，其余 → .SZ」，于是 ETF/LOF 全部落进股票分支：实测 2269 只
+    ETF/LOF 裸码在股票维表里**一只都查不到**，其中 1174 只（50x/58x 沪市基金）
+    会被写成 `.SZ`。传了 `lookup` 时先查它（兼容既有调用与测试替身），未命中再走
+    统一入口。
     """
     _lookup = lookup or {}
 
@@ -667,17 +660,10 @@ def normalize_symbol(series: pl.Series, lookup: dict[str, str] | None = None) ->
         # 已经是标准格式（含 .），直接返回
         if "." in val:
             return val
-        # 纯6位数字代码 → 优先查维表
-        if len(val) == 6 and val.isdigit():
-            mapped = _lookup.get(val)
-            if mapped:
-                return mapped
-            # 兜底规则
-            if val.startswith(("6",)):
-                return f"{val}.SH"
-            else:
-                return f"{val}.SZ"
-        return val
+        mapped = _lookup.get(val)
+        if mapped:
+            return mapped
+        return symbol_from_bare(val) or val
 
     return series.map_elements(_fix_one, return_dtype=pl.Utf8)
 

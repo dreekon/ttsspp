@@ -46,6 +46,22 @@ TSP_BASE = os.environ.get("TSP_BASE", "http://127.0.0.1:8888")
 LOT_ID_PREFIX = "lot_pos_"
 
 
+def bare_code_to_symbol(code: str) -> str:
+    """6 位裸码 → 带交易所后缀的 symbol。
+
+    与后端 `backend/app/services/symbol_codec.py` 同一判据：**北交所必须最先判**
+    （920xxx 首位是 "9"，若按 `c[0] in "569"` 先判沪市就会写成 `.SH`）。
+    """
+    c = str(code).strip()
+    if not c or len(c) != 6 or not c.isdigit():
+        raise SystemExit(f"持仓代码不是 6 位裸码: {code!r}")
+    if c.startswith(("920", "43", "83", "87", "88")):
+        return f"{c}.BJ"
+    if c[0] in "569":
+        return f"{c}.SH"
+    return f"{c}.SZ"
+
+
 def _token() -> str | None:
     """从 data/user_data/auth.json 取一个可用 session token。"""
     for root in (Path(__file__).resolve().parents[3], Path.cwd()):
@@ -137,9 +153,8 @@ def main() -> int:
             skip += 1
             continue
 
-        # code 是 6 位裸码，lot 需要带后缀的 symbol
-        suffix = "SH" if sym_raw[0] in ("5", "6", "9") else "SZ"
-        symbol = f"{sym_raw}.{suffix}"
+        # code 是 6 位裸码，lot 需要带后缀的 symbol（判据见 bare_code_to_symbol）
+        symbol = bare_code_to_symbol(sym_raw)
         lid = lot_id(symbol)
 
         payload = {

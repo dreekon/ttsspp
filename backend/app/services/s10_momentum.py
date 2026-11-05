@@ -27,6 +27,7 @@ from datetime import date, datetime, timedelta
 import httpx
 
 from app.services.lgdb_endpoint import LGDB_URL
+from app.services.symbol_codec import symbol_from_bare
 
 logger = logging.getLogger(__name__)
 
@@ -121,13 +122,14 @@ def atr14(highs: list[float], lows: list[float], closes: list[float]) -> float |
 
 # ── 本地日K 读取（首选数据源，失败才回落 LGDB）────────────────────────
 def _symbol_of(code: str) -> str:
-    """6 位代码 → 带交易所后缀的 symbol（与维表口径一致）。"""
-    c = str(code).strip()
-    if c[0] in "569":
-        return f"{c}.SH"
-    if c.startswith(("920", "43", "83", "87")):
-        return f"{c}.BJ"
-    return f"{c}.SZ"
+    """6 位代码 → 带交易所后缀的 symbol（走 `symbol_codec` 的唯一判据）。
+
+    这里原先自带一份后缀规则，把沪市 `"569"` 判在北交所之前 —— 对 `920xxx` 属侥幸
+    未出错（920 不在 "569" 里），但与统一判据顺序相反，正是 2026-10-29 事故的写法。
+    """
+    sym = symbol_from_bare(code)
+    # 非 6 位数字：S10 池里不应出现，保底沿用原行为（.SZ）
+    return sym if sym is not None else f"{str(code).strip()}.SZ"
 
 
 def _rows_from_local(code: str, repo, today: date | None = None) -> list[dict] | None:

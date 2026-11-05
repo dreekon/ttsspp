@@ -22,6 +22,7 @@ from datetime import date as date_cls
 from pathlib import Path
 
 from app.market_time import cn_today
+from app.services.symbol_codec import symbol_from_bare
 
 logger = logging.getLogger(__name__)
 
@@ -93,34 +94,23 @@ def _boards_of(provider, board_type: str, iso: str | None) -> dict:
     }
 
 
-_TICKER_RE = re.compile(r"^(\d{6})(?:\.[A-Za-z]{2})?$")
-
-
 def derive_thscode(ticker: object) -> str | None:
     """由 ticker 推导带市场后缀的 thscode (如 002731 → 002731.SZ)。
 
     fuyao 对退市整理期股 / B 股返回的 thscode 可能为 null (ticker 有值),
-    不能把 null 透传给前端 (各消费方按 string 契约使用)。规则:
-      6xxxxx / 900xxx (沪B)         → .SH
-      0xxxxx / 3xxxxx / 200xxx(深B)  → .SZ
-      4xxxxx / 8xxxxx (北交所)       → .BJ
+    不能把 null 透传给前端 (各消费方按 string 契约使用)。
+
+    判据走 `symbol_codec.symbol_from_bare` 的唯一入口。此处原先自带一份规则，
+    漏了北交所 920xxx 码段 → 920xxx 一律返回 None，北交所券商上榜记录被
+    `normalize_stock_items` 静默丢弃（只打 WARNING）。维表可覆盖 920xxx 与
+    900xxx/200xxx（沪B/深B），规则兜底与之同判据。
     """
     if not isinstance(ticker, str):
         return None
     raw = ticker.strip()
-    m = _TICKER_RE.match(raw)
-    if not m:
+    if not raw:
         return None
-    if "." in raw:
-        return raw
-    code = m.group(1)
-    if code.startswith("900") or code[0] == "6":
-        return f"{code}.SH"
-    if code.startswith("200") or code[0] in ("0", "3"):
-        return f"{code}.SZ"
-    if code[0] in ("4", "8"):
-        return f"{code}.BJ"
-    return None
+    return symbol_from_bare(raw)
 
 
 def normalize_stock_items(items: object) -> list[dict]:
