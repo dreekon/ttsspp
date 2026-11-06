@@ -164,8 +164,10 @@ def test_core_ready_reads_written_state(tmp_path):
 
 def test_missing_summary_without_state(tmp_path):
     missing = ps.missing_summary(tmp_path, DAY)
-    assert len(missing) == 1
+    assert len(missing) == 2
     assert "完全没有运行记录" in missing[0]
+    # 管道没跑 → ETF 分区自然也没有, 两条缺口都要报
+    assert "ETF 日K" in missing[1]
 
 
 def test_missing_summary_reports_gaps(tmp_path):
@@ -199,3 +201,69 @@ def test_attempts_capped(tmp_path):
 def test_coverage_threshold(tmp_path, rows, expected):
     _write_enriched(tmp_path, DAY, rows)
     assert ps.compute_readiness(_result(), tmp_path, DAY)["core_ready"] is expected
+
+
+# ---- ETF 品种覆盖检查 (2026-11-04 事故: ETF 分区丢 87 只 REIT/LOF 却一直「就绪」) ----
+
+def _write_etf(data_dir, day: date, n: int, *, with_source: bool = True) -> None:
+    part = data_dir / "kline_etf_daily" / f"date={day.isoformat()}"
+    part.mkdir(parents=True, exist_ok=True)
+    data = {"symbol": [f"{510000 + i:06d}.SH" for i in range(n)], "date": [day] * n}
+    if with_source:
+        data["source"] = ["gtimg_agg"] * n
+    pl.DataFrame(data).write_parquet(part / "part.parquet")
+
+
+def test_etf_coverage_missing_partition(tmp_path):
+    cov = ps.etf_coverage(tmp_path, DAY)
+    assert cov["available"] is False
+    assert cov["ok"] is False
+
+
+def test_etf_coverage_ok_when_no_loss(tmp_path):
+    _write_etf(tmp_path, date(2026, 10, 31), 2176)
+    _write_etf(tmp_path, DAY, 2176)
+    cov = ps.etf_coverage(tmp_path, DAY)
+    assert cov["available"] is True
+    assert cov["lost"] == 0
+    assert cov["ok"] is True
+
+
+def test_etf_coverage_flags_symbol_loss(tmp_path):
+    """11-04 复刻: 2176 → 2109, 丢 87 只。"""
+    prev = date(2026, 10, 31)
+    _write_etf(tmp_path, prev, 2176)
+    _write_etf(tmp_path, DAY, 2109)
+    cov = ps.etf_coverage(tmp_path, DAY)
+    assert cov["prev_rows"] == 2176
+    assert cov["rows"] == 2109
+    assert cov["lost"] == 67  # 2109 只全部来自 prev 的前 2109 只
+    assert cov["ok"] is False
+
+
+def test_etf_coverage_tolerates_small_loss_in_large_universe(tmp_path):
+    """大盘子 1% 容差与自检一致: 2176 只里少 4 只(停牌)不应报未就绪。"""
+    prev = date(2026, 10, 31)
+    _write_etf(tmp_path, prev, 2176)
+    _write_etf(tmp_path, DAY, 2172)
+    cov = ps.etf_coverage(tmp_path, DAY)
+    assert cov["lost"] == 4
+    assert cov["ok"] is True
+
+
+def test_missing_summary_reports_etf_gap(tmp_path):
+    _write_etf(tmp_path, date(2026, 10, 31), 2176)
+    _write_etf(tmp_path, DAY, 2109)
+    _write_enriched(tmp_path, DAY, 5570)
+    ps.record_attempt(tmp_path, DAY, _result(), trigger="cron")
+    missing = ps.missing_summary(tmp_path, DAY)
+    assert any("ETF 日K" in m and "少" in m for m in missing)
+
+
+def test_missing_summary_ok_when_etf_complete(tmp_path):
+    prev = date(2026, 10, 31)
+    _write_etf(tmp_path, prev, 2176)
+    _write_etf(tmp_path, DAY, 2176)
+    _write_enriched(tmp_path, DAY, 5570)
+    ps.record_attempt(tmp_path, DAY, _result(), trigger="cron")
+    assert ps.missing_summary(tmp_path, DAY) == []

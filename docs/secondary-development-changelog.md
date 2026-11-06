@@ -33,6 +33,22 @@ python3 scripts/upgrade_check.py <目标Tag或分支>
 | A9 | enriched 补 name/股本 | L3 源码 | `tickflow/repository.py` | 常开 | 无 | instruments 缓存缺失→先刷新；ETF name 回退 JOIN 失败→记 `warning`（不再静默） |
 | A10 | S10 溢价监控卡 + 盘中推送 | L3 前端 + 调度 | 前端 `components/dashboard/S10PremiumWidget.tsx`、`components/dashboard/registry.tsx`；后端 `api/s10_premium.py`、`services/s10_events.py`、`services/s10_push.py`、`jobs/trading_scripts.py` | 常开 | 处于连续竞价时段（推送） | 净值取不到→LOF 兜底（先取 `cfg`，历史 `cfg` 未绑定 P0 已修）；token 缺失→静默不推 |
 | A11 | 交易脚本族并入仓库 | L3 源码 + 脚本 | 后端 `jobs/trading_scripts.py`、`services/news_analysis.py`；脚本 `scripts/trading/`（含 `hermes_scripts/`；`.venv`/`news/`/`logs/` 不入库） | 常开 | 无 | 执行器注入 `HOME`/`TRADING_BASE`，缺脚本或失败只记 `WARNING` |
+| A12 | 回补写入口径：不删品种、不裁列 | L3 源码 | `services/lgdb_backfill_lof_etf.py::write_into` / `_merge_partition_frame`；运维脚本 `scripts/ops/repair_etf_daily_missing.py` | 常开 | 无 | 合并失败按天跳过并打印，不静默丢行 |
+
+### A12 说明（2026-11-05）
+
+`write_into` 原来用「ext∩维表」当白名单，并**顺手把既有分区里的域外品种删掉**，
+还把分区 `select` 裁成 8 列。2026-11-04 因此丢了 87 只 REIT/LOF（它们不在
+`kline_etf_daily_ext` 里），同日 `source` 列也被裁掉。
+
+现在三条边界由测试锁死（`backend/tests/test_lgdb_backfill_write_into.py`，8 条）：
+
+1. `allowed` 只过滤本次新写入，**不再删除既有行**；清污染必须显式 `purge=True`
+2. 合并保留既有全部列（`source` / `quote_ts` / `turnover` …），新行按 `fill_columns` 打标
+3. 新建分区前与「更早的最近一个分区」比品种，缺品 > 3 只**拒绝创建**
+
+值优先级：默认既有值优先（防 LGDB 的 `amount=0/10000` 盖掉真值）；
+`auth_columns` 里的列由权威源覆盖，实现「盘后用权威数据覆盖价格」。
 
 ### 1.1 开关矩阵（谁能静默启用/关闭外挂）
 
@@ -2397,3 +2413,251 @@ git revert bb8f9f95
 - 只改两个环境变量的默认值，仍可用 `MAX_MB=… TAIL_LINES=…` 覆盖，历史归档不受影响，
   copytruncate 执行顺序未动。
 - 回滚：`git revert` 本提交。
+
+## §34 Schema 契约与数据健康快照（2026-11-06）
+
+### 34.1 新写入 schema 真源
+
+新增 `backend/app/services/schema_registry.py`，登记核心 Parquet 表的列名、类型、顺序、
+主键和写入语义。仓库的日K merge、实时 merge、实时 enriched 覆写和精确修补在落盘前
+统一调用 `normalize_frame()`：
+
+- 缺列补 null、已有列按契约 cast、契约列按规范顺序排列；
+- 默认保留 `repair_source` 等审计额外列，避免修复标记被静默丢掉；
+- 历史分区**不重写**，读侧继续走 `scan_parquet_compat` / `scan_daily_parquet`；
+- merge-upsert 时 `source` / `quote_ts` 为 null 不再抹掉同键已有值。
+
+### 34.2 只读审计与健康快照
+
+- `scripts/ops/schema_audit.py`：只读扫描 schema 变体、缺列、多列、列序/类型差异；
+  默认不因历史漂移失败，`--fail-on-drift` 才按最近 N 个文件返回非零。
+- `backend/app/services/data_health.py`：输出覆盖、新鲜度、schema、跨表 symbol 差集；
+  维表分母排除名称含“退市”/“认购款”的明确非交易行，并把排除数量单独暴露。
+- `GET /api/data/status` 新增 `coverage_ratio`、`schema_ok`、`consistency_ok`、`status`
+  和完整 `health` 对象；`health` loader 使用独立 60s TTL，不在请求线程做重扫描。
+- `docs/known-gaps.yaml` 登记已确认、暂不自动修复的缺口，避免与新事故混淆。
+
+### 34.3 验证
+
+- `uv run ... pytest tests -q`：**4647 passed, 8 skipped, 1 xfailed**。
+- 新增/修改的 schema、health、repository、status 相关测试：144 passed。
+- 新增文件 `ruff check` / `ruff format --check` 通过；`git diff --check` 无输出。
+- 未重写任何历史 Parquet；审计脚本和健康快照均为只读。
+
+## §35 P1 口径闭环：指数分母 / 维表状态 / 涨跌停价 / ETF 复权 / ref_close（2026-11-06）
+
+### 35.1 指数分母与维表状态落库
+
+- `instrument_status.apply_instrument_status()` 统一了股票/ETF/指数的状态派生，
+  并接入 `sync_instruments()`、`sync_index_instruments()`、`sync_etf_instruments()`
+  的写盘前链路；手工入口仍是 `scripts/ops/derive_instrument_status.py`。
+- 指数用**最新分区**判定源覆盖：`.BJ` + fuyao → `provider_unsupported`，
+  最新分区未出现 → `no_recent_data`。25 日并集会永久掩盖 2026-11-04 后的
+  31 只固定缺口，因此不用于指数。
+- 落库结果：股票 tradable 5726、ETF 2251、指数 568；健康快照指数 `568/568 green`。
+
+### 35.2 权威涨跌停价
+
+- eltdx 网关新增 `/price-limits`，回填脚本 `scripts/ops/backfill_price_limits.py`
+  分批读取 `DailyPriceLimit` 并写入 `instruments.limit_up/limit_down`。
+- `instrument_sync._preserve_limit_prices()` 只保留同日 `as_of` 的权威价；
+  跨日不继承，避免昨天的涨跌停价被当成今天。
+- 端口澄清：网关在 **8775**（`eltdx_gateway.sh` 写死 `--port 8775`）；8765 是
+  Hermes sidecar，不是 eltdx。
+- 已重启网关（`com.tickflow.tsp.eltdx`）并全量落库：请求 5726 只、解析 5577 只
+  （97.4%）、失败批次 0；`001381.SZ`（IPO 前 5 日）写哨兵 `10000.0`。
+  最终 tradable 5726 = 真实价 5576 + 哨兵 1 + `missing_pre_close` 149（老退市标的）。
+- 新增护栏：单次请求 ≤200 只，省略 `codes` 直接 400 —— 否则全市场单请求会
+  把网关共享锁占住数分钟，连带阻塞 `/limit-board`、`/market-mood`。
+
+### 35.3 ETF 复权复核
+
+- `classify_review()` 把 17 行 3x/4x/5x 整数倍跳变判为份额折算并清空复核清单；
+  非整数倍异常仍留人工复核。2026-07-01 前无 ext 的覆盖瓶颈不变。
+
+### 35.4 `ref_close` 列
+
+- `kline_daily_ext` / `kline_etf_daily_ext` 契约新增 `ref_close`；股票由
+  `close/(1+pct_chg/100)` 计算，ETF 用 `pre_close`。
+- `price_limits.add_ref_close()` 提供读侧兜底；`scripts/ops/backfill_ext_ref_close.py`
+  已回补最近 5 个分区（10-29..11-05），历史全量不迁移。
+- 实测 `|close/ref_close-1-pct_chg|` 最大 `2.5e-14 pp`。
+
+### 35.5 验证
+
+- 定向与相邻模块回归：`154 passed`；D5 落库后网关/回填/涨跌停三文件
+  `61 passed`。
+- 后端全量：**4684 passed, 8 skipped, 1 xfailed**（220.47s）。
+- 新增 `test_lgdb_daily_ext_ref_close.py`、`test_backfill_price_limits.py`、
+  `test_eltdx_gateway_contract.py` 的 `codes` 护栏用例，并扩展状态/同步/复权测试；
+  本轮改动文件 Ruff 无新增告警（两文件 7 条历史告警与 HEAD 版本一致）。
+- `git diff --check` 无输出。
+
+### 35.6 健康检查接入 H1~H4（N1-3）
+
+- `scripts/trading/scripts/system_health_check.py` 的 parquet 探针新增
+  `schema_contract()`，一次性产出 H1~H4 事实，内部复用
+  `schema_audit.audit_tables()` 与 `data_health.health_snapshot()`。
+- 口径：H1 registry 缺表=红；H2 最近 5 分区缺列=红（列序漂移=告警）；
+  H3 最新分区少列=红；H4 `daily↔enriched` 不一致或日K出现维表外品种=红，
+  `daily↔ext` 源缺口=告警。
+- 自测补了 4 条坏输入（缺表 / 缺列 / 丢列 / 边界不一致），`--self-test` 34/34。
+- 实跑：`28/29 通过`，唯一失败为既有 F2（近 24h 日志 ERROR 计数）。
+- N1-1 结论同步确认：`_write_daily_partition()` 等 5 处写入口都走 `normalize_frame()`，
+  `kline_etf_daily/date=2026-11-06` 列序已符合契约 → 新分区自愈，历史漂移不迁移。
+
+### 35.7 eltdx 原始 summary 留档 + 盘后补跑签名修复 + 财务同步移出主进程（2026-11-06）
+
+- **M11 原始 summary 留档**：`scripts/ops/eltdx_gateway.py` 新增
+  `snapshot_raw()`，`/limit-board` 与 `/market-mood` 每次取数都把上游
+  `N002~N014` 原值追加到 `data/eltdx_raw/<kind>/<date>.jsonl`，带
+  `fetched_at`（`+08:00`）与派生行。同一天多次调用**追加不覆盖** ——
+  11-05 实测同日两次 `N010/N012/N014` 分别是 34/16/34 与 17/8/17，
+  只留最后一份就无法判断哪次对。目录可用 `TSP_ELTDX_RAW_DIR` 覆盖；
+  写失败只告警，不影响取数。
+- **网关端口默认值**：`--port` 默认从 8765 改为 **8775**（8765 是 Hermes
+  sidecar，也会回 `/health`，手工起网关时极易查错进程）。
+- **P0 盘后补跑修复**：`_pipeline_with_state()` 的 `_inner()` 原本不收参数，
+  而 `_pipeline_retry` 会传目标交易日 → 2026-11-06 00:00~07:00 八次补跑
+  全部 `TypeError`（整晚没有兜底）。改为模块级函数，`_inner(day_override=None)`
+  同时支持「APScheduler 无参调用」与「补跑传日期」；新增
+  `test_pipeline_job_accepts_optional_day_override` 锁住两种形态。
+- **财务全量同步移出主进程**：同步此前跑在主服务线程里，重启即丢进度，
+  且 income 表在 17:25 后 30 分钟无日志（上游请求疑似无超时）。改为
+  launchd 一次性 job（`/tmp/com.tickflow.finsync.plist` 引导，表级
+  `subprocess.run(timeout=3600)`），每张表独立子进程，卡住只砍该表。
+  `data/financials/` 的落盘语义不变（单表完成后整表写 `part.parquet`）。
+- **N0-6 落地后暴露的两个断路点（同一条链，均已修）**：
+  1. `daily_health._read()` 的 `kind` 白名单没跟上新种类 → 状态文件里一出现
+     `symbol_regression` 就整份判「无法读取」，boot 修补抛
+     `DailyIntegrityError`。改为只校验「非空字符串」，结构校验（布尔/日期/枚举
+     资产类型）保留；新增 `test_daily_health_state.py` 锁定。
+  2. `integrity_check.KIND_LABELS[i.kind]` 对未知 kind 直接 `KeyError`。
+     补 `symbol_regression` 标签并改成 `.get(kind, kind)` 降级；
+     `test_report_renders_symbol_regression_and_unknown_kinds` 锁定。
+  3. **少品种把整个资产锁死**：`symbol_regression` 以 `needs_raw=True` 进入
+     `daily_health` 后，`assert_usable` 把它当 blocking。指数 11-04 少 31 只
+     （`provider_unsupported`）→ 股票/ETF 的 `assert_usable` 直接抛错，
+     回测、选股、enriched 缓存全部停摆（实测 `stock/etf/index` 三族全 BLOCKED）。
+     改为 `assert_usable` 跳过 `symbol_regression`：仍保留在状态里供报告与
+     修补重试，但不阻断其它品种计算；`snapshot/missing/corrupt` 照旧阻断。
+  结论：**「检测到了」不等于「能修」**，N0-6 的验收必须跑到 `run_repair` 真正
+  开始拉数，而不是只看到 9 issues；同时要验证修不回来的源缺口不会把计算锁死。
+
+### 36. known-gaps 接入完整性判定（2026-11-06）
+
+- **新增匹配模块**：`backend/app/services/known_gaps.py`。按
+  `table` + 可选 `kind` + `since/until` + `symbols`/`symbol_prefixes` 匹配；
+  多品种 issue 必须全部命中，避免用旧缺口掩盖新增品种；只有
+  `status: accepted` 参与降级。
+- **判定接入点**：
+  - `data_integrity.accepted_gap / is_accepted / pending_issues`；
+  - `integrity_check._repairable()`：accepted 不计 `repairable_count`、
+    不进 `run_repair`；报告新增 `accepted` / `known_gap` / `accepted_count`，
+    全为 accepted 时 `status="accepted"`；
+  - `daily_health.assert_usable()`：accepted 条目不阻断计算；未登记
+    `symbol_regression` 重新变为 blocking（去掉 11-06 的临时全量跳过）；
+  - `record_scan / record_issues`：accepted 不写入状态文件；
+  - boot 自检、日更 Step 0 / 收盘后复扫、实时行情门禁均先过滤 accepted。
+- **登记项**：新增 `index-symbol-regression-2026-11-04`（31 只 fuyao
+  不覆盖指数）与 `etf-lof-sparse-2026-10-30`（160~169 / 501 码段 LOF）；
+  `index-fuyao-unsupported` 的 `since` 改为 11-04。
+- **存量清理**：`scripts/ops/prune_integrity_state.py` 默认 dry-run，
+  `--apply` 前自动备份。实测 524 条（ETF 485 / 指数 31 / 股票 8）全部为
+  `symbol_regression`：99 条命中 accepted，425 条超出 7 天扫描窗口；清理后
+  状态为 0，三族 `assert_usable` 放行。
+- **验收**：`scan_recent_integrity()` 仍报 6 个坏分区（检测未削弱）；
+  7 天自检报告 `status=accepted / accepted_count=6 / repairable_count=0`；
+  全量后端测试 `4717 passed, 8 skipped, 1 xfailed`；前端类型检查通过，
+  `DataIntegrityPanel` 6 条测试通过。
+
+### 37. 少品种观测窗口、停牌容差与升级冲突面清单（2026-11-06 夜）
+
+- **P0 根因**：`daily_health.record_scan` 无条件持久化扫描窗口内所有 issue。
+  30 天自检会把 10-08 起的历史 `symbol_regression` 重新写回状态（实测 425 条），
+  这些源缺口重拉补不回来，再次把 stock/etf 计算锁死。修复：
+  - `record_scan` 只持久化自动修复窗口（`AUTO_REPAIR_MAX_LAG_DAYS=5`）内的
+    `symbol_regression`；窗口外的从状态清理，仅保留在报告；
+  - `assert_usable` 跳过过期 `symbol_regression`（防御旧状态文件）；
+  - `_repairable` 对过期 `symbol_regression` 返回 False，不进修补队列；
+  - 报告新增 `report_only` / `report_only_count` / `status="observed"`，
+    前端显示「仅报告」而不是「待处理」。
+  - 验收：真实数据 30 天自检 → 状态 0 条、`repairable=0`、三族
+    `assert_usable` 放行；7 天报告 `status=accepted`。
+- **停牌误报**：`scan_recent_integrity` 的少品种容差从绝对 3 只改为
+  `max(3, 前一日品种数 × 1%)`。5570 只股票里 4 只停牌不再阻断；
+  11-04 的 87/2176≈4% 仍能抓到。真实 30 天窗口里 ETF 10-30、11-02~11-05
+  的 7~17 只缺口不再报；10-27/10-29 的 22~25 只（>1%）仍报但已超窗口，
+  仅报告。
+- **测试污染**：`test_integrity_symbol_repair.py::test_backoff_blocks_then_expires`
+  改用 tmp JobStore，不再往真实 `data/job_store` 写 failed 任务；历史 26 个
+  `test cleanup` 任务已移到 `/tmp/tsp-jobstore-test-junk-20261106`。
+- **测试超时**：`test_data_integrity_api.finished` 的 3 秒 deadline 对 polars
+  冷缓存重算过紧（HEAD 版本同样失败），改为 15 秒。
+- **升级隔离**：新增 [`upgrade-manifest.yaml`](upgrade-manifest.yaml) 与
+  [`upgrade-playbook.md`](upgrade-playbook.md)，把 24 个被修改的官方文件
+  （`core_patches`，含 patch_points/tests）与 8 个新增后端模块、10 个运维脚本
+  （`new_modules`）分开登记；`scripts/ops/upgrade_surface.py` 用 git 对比
+  baseline，发现「改了官方文件但未登记」的隐性分叉。
+- **验收**：后端全量 `4721 passed, 8 skipped, 1 xfailed`；前端
+  `tsc --noEmit`、`DataIntegrityPanel` 7 条测试通过；升级清单 3 条结构测试
+  通过，`upgrade_surface.py` 输出 `modified_core=24 / declared_core=24 /
+  failures=0`。
+
+### 38. 少品种容差口径统一、自检日历回退与升级审计修正（2026-11-06 23:30）
+
+- **少品种容差只改了一半（新发现）**：`scan_recent_integrity` 已用
+  `max(3, 前一日 × 1%)`，但 `partition_regression`（整分区写前守卫）、
+  `is_regression` / `format_audit`（离线审计）、`pipeline_state.etf_coverage`
+  （08:00 就绪告警）、`index_sync._end_etf_coverage_audit`（ETF 覆盖审计）
+  仍是固定 3 只。后果：5570 只股票里 4 只停牌会拒绝整分区覆盖；2176 只 ETF
+  里 4 只停牌仍会报「ETF 未就绪」。已统一走 `symbol_loss_tolerance(prev_rows)`，
+  并加 3 条回归测试（写前守卫比例容差、ETF 覆盖 4 只停牌放行）。
+- **30 天自检 `unconfirmed`（已修）**：`scan_recent_integrity` 新增
+  `_scan_calendar()`，fuyao 日历不可用时读本地
+  `data/trading_calendar/all.parquet`（只含开市日，覆盖 2006~2026-12-31）。
+  节假日不再被列成「缺失待核实」；本地表过期时仍按原逻辑退化。
+  实测 11-06/11-07 的 30 天 deep 扫描均 7 个 `symbol_regression`、
+  0 个 `unconfirmed`；重启后重新自检报告
+  `status=observed / uncertain_count=0 / report_only_count=6 /
+  accepted_count=1`（10-26 回补后 report_only 降为 5）。
+- **升级冲突面脚本误判 `custom/`（已修）**：`upgrade_surface.py` 的
+  `CORE_GLOBS` 把 `backend/app/custom/**`、`frontend/src/custom/**` 也算成
+  官方核心，二开目录改文件会被误报未登记。已增加 `CUSTOM_GLOBS` 排除，
+  并加测试锁定；`upgrade-playbook.md` 增加「我们自己的功能在哪」分层清单。
+- **历史 ETF 10-26 回补（已完成）**：dry-run 确认 LGDB 0 只、当日分钟K
+  可重聚合 80 只；备份分区后写入 80 行（`source=gtimg_agg`），10-26 从
+  2094 → 2174 行，缺口 96 → 16（1% 容差内）。10-08/10-19/10-21/10-27/
+  10-29 的 LGDB 与分钟K均取不到，保持仅报告。注意 10-26 补齐后，10-27
+  相对前一日缺口由 25 暴露为 105（57 只 508 + 23 只 180 + LOF），是真实
+  缺口，不得用前一日价格冒充。
+- **验收**：定向 86 passed；后端全量
+  `4729 passed, 8 skipped, 1 xfailed`（251s）；`upgrade_surface.py`
+  `modified_core=24 / declared_core=24 / failures=0`；`/health` ok，
+  `blocking_assets=[]`。
+
+### 39. 上游 v0.3.31 升级（2026-11-06）
+
+- **原则**：官方实现为基线，本地只保留上游没有的能力；与上游重复的
+  ETF 分钟分表实现直接删除，避免后续升级重复冲突。
+- **合并面**：v0.3.30→v0.3.31 共 4 个上游提交、113 个文件；文本冲突仅
+  `backend/app/services/kline_sync.py` 与 `backend/tests/test_minute_routing.py`。
+- **本地增量（仅 3 处）**：
+  1. `_realtime_snapshot_records()`：日K实时快照走偏好数据源，不绕过 provider
+     直连 TickFlow；
+  2. 分钟分区 canonical 列对齐 / 残缺分区保留（`_align_minute_columns`、
+     `_read_minute_partition_wide`）；
+  3. `_fetch_minute_single()` 的 gtimg 实时前置源。
+- **删除的重复实现**：本地 ETF 分钟 `symbol=`→`date=` 迁移、null-datetime
+  清理及 `test_minute_etf_routing.py`。依据：本机 `data/kline_etf_minute`
+  无历史 `symbol=` 分区、446 个分区无 null datetime；官方 v0.3.31 已覆盖
+  ETF 分表、混合同步、部分失败保留和窗口选择。
+- **新增官方能力**：Lightweight Charts 个股详情、ETF 三位小数、自选按需
+  补齐（`daily_bootstrap`）、ext 按日/日内粒度、开放个股详情 `ctx.ui`、
+  `data_updated` SSE。
+- **待办覆盖**：不解决 T1~T16 的数据完整性/覆盖根因；逐项评估见
+  [`upgrade-v0.3.31-impact-2026-11-06.md`](upgrade-v0.3.31-impact-2026-11-06.md)。
+- **验证**：后端全量 `4758 passed, 8 skipped, 1 xfailed`；前端
+  `tsc --noEmit` 通过、`vitest run` 643 条通过、`vite build` 通过。
+- **待提交**：升级尚未 commit；提交后把 `upgrade-manifest.yaml` baseline
+  更新为新 HEAD，再跑 `upgrade_surface.py` 清零。

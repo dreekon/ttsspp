@@ -311,6 +311,123 @@ def test_interior_history_hole_not_flagged(tmp_path):
     assert issues == []
 
 
+def test_symbol_regression_flagged(tmp_path):
+    # 周四 10 只 → 周五只剩 5 只: 静默丢品种必须能报出。
+    symbols = [f"60000{i}.SH" for i in range(10)]
+    _write_daily_partition(tmp_path, "kline_daily", THURSDAY, None, symbols)
+    _write_daily_partition(tmp_path, "kline_daily", FRIDAY, None, symbols[:5])
+
+    issues = scan_recent_integrity(tmp_path, today=TODAY)
+    regressions = [i for i in issues if i.kind == "symbol_regression"]
+
+    assert len(regressions) == 1
+    assert regressions[0].day == FRIDAY
+    assert set(regressions[0].symbols) == set(symbols[5:])
+
+
+def test_symbol_loss_within_tolerance_not_flagged(tmp_path):
+    # 容差 3 只以内视为停牌/退市噪声。
+    symbols = [f"60000{i}.SH" for i in range(10)]
+    _write_daily_partition(tmp_path, "kline_daily", THURSDAY, None, symbols)
+    _write_daily_partition(tmp_path, "kline_daily", FRIDAY, None, symbols[:7])
+
+    issues = scan_recent_integrity(tmp_path, today=TODAY)
+
+    assert [i for i in issues if i.kind == "symbol_regression"] == []
+
+
+def test_report_renders_symbol_regression_and_unknown_kinds(tmp_path, monkeypatch):
+    """自检报告不能因 kind 不在标签表里 KeyError —— 否则检测到了却修不了。
+
+    2026-11-06：`symbol_regression` 接入 `scan_recent_integrity()` 后，
+    `KIND_LABELS[i.kind]` 直接 KeyError，boot 自动修补整条链路失败。
+    """
+    from app.services import integrity_check, known_gaps
+
+    gap_path = tmp_path / "known-gaps.yaml"
+    gap_path.write_text(
+        "version: 1\ngaps:\n"
+        "  - id: test-etf-gap\n"
+        "    table: kline_etf_daily\n"
+        "    kind: symbol_regression\n"
+        "    since: '2026-11-05'\n"
+        "    status: accepted\n"
+        "    symbols: ['510300.SH']\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(known_gaps, "DEFAULT_PATH", gap_path)
+
+    known = IntegrityIssue(
+        date(2026, 11, 5), "kline_etf_daily", "symbol_regression",
+        symbols=("510300.SH",), reason="较前一交易日少 1 只品种",
+    )
+    future = IntegrityIssue(
+        date(2026, 11, 5), "kline_daily", "brand_new_kind",
+        symbols=("600000.SH",), reason="未来新增的种类",
+    )
+    report = integrity_check._make_report(
+        tmp_path, 5, ["etf", "stock"], date(2026, 11, 5), [known, future]
+    )
+
+    rows = {r["kind"]: r for r in report["issues"]}
+    assert rows["symbol_regression"]["kind_label"] == "较前一交易日少品种"
+    assert rows["brand_new_kind"]["kind_label"] == "brand_new_kind"  # 降级成原文
+    # 已登记的少品种不进修补队列；未登记的新 kind 仍然可修复。
+    assert rows["symbol_regression"]["accepted"] is True
+    assert rows["symbol_regression"]["known_gap"] == "test-etf-gap"
+    assert rows["symbol_regression"]["repairable"] is False
+    assert rows["brand_new_kind"]["repairable"] is True
+    assert report["repairable_count"] == 1  # 只有未知 kind 那颗计入
+
+
+def test_pipeline_repair_step_does_not_run_on_symbol_regression_only(tmp_path, monkeypatch):
+    """19:00 管道的第一个动作是 repair_known_data；只剩「少品种」时不能去修补。
+
+    2026-11-06 实测：指数 11-04 少 31 只被当成可修复，run_repair 修不掉后抛
+    「修补后仍有 N 个问题」，管道在 Step 0 直接终止，当晚日更没有跑。
+    """
+    import json
+
+    from app.services import integrity_check
+
+    state = {
+        "version": 1,
+        "entries": [
+            {
+                "asset_type": "index",
+                "day": "2026-11-04",
+                "symbol": "000013.SH",
+                "needs_raw": True,
+                "needs_enriched": True,
+                "kind": "symbol_regression",
+                "reason": "较前一交易日少 31 只品种（容差 3）",
+            }
+        ],
+        "revisions": {},
+    }
+    path = tmp_path / "user_data" / "daily_integrity_state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+    called = []
+    # 钉子钉在「repairable_count=0 时不得进入修补」，扫描细节由上面
+    # `_make_report` 的用例覆盖（tmp 目录没有真实分区, deep 扫描会额外造
+    # missing issue, 不是这里要测的东西）。
+    monkeypatch.setattr(
+        integrity_check,
+        "run_check",
+        lambda *a, **kw: {"id": "r1", "repairable_count": 0, "issues": []},
+    )
+    monkeypatch.setattr(
+        integrity_check, "run_repair", lambda *a, **kw: called.append(a)
+    )
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+
+    integrity_check.repair_known_data(repo, capset=object())
+
+    assert called == [], "只有少品种时不得触发修补"
+
+
 def test_etf_family_independent(tmp_path):
     # ETF 族近期无活动 → 不判定, 即便股票族有问题
     _write_daily_partition(tmp_path, "kline_daily", FRIDAY, _ts_ms(FRIDAY, time(11, 58)))
@@ -822,6 +939,46 @@ def test_calendar_fetch_failure_serves_last_known(monkeypatch):
     monkeypatch.setattr(app.data_providers, "custom", fake)
     di._CAL = (0.0, _CAL_FAKE_2026_09)  # fetched_at=0 → TTL 过期 → 重新探测失败
     assert _trading_calendar() == _CAL_FAKE_2026_09
+
+
+def test_scan_calendar_falls_back_to_local_table(tmp_path, monkeypatch):
+    """fuyao 日历不可用时，本地 trading_calendar/all.parquet 仍能回答开市日。"""
+    fake = SimpleNamespace(is_custom_provider=lambda name: False)
+    monkeypatch.setattr(app.data_providers, "custom", fake)
+    di._CAL = (0.0, None)
+
+    part = tmp_path / "trading_calendar"
+    part.mkdir()
+    pl.DataFrame({
+        "date": [date(2026, 9, 24), date(2026, 9, 25), date(2026, 9, 28)],
+        "is_open": [True, False, True],
+    }).write_parquet(part / "all.parquet")
+
+    assert di._scan_calendar(tmp_path) == {date(2026, 9, 24), date(2026, 9, 28)}
+
+
+def test_local_calendar_avoids_holiday_unconfirmed(tmp_path, monkeypatch):
+    """本地日历覆盖时，节假日不进候选，不应出现 unconfirmed。"""
+    fake = SimpleNamespace(is_custom_provider=lambda name: False)
+    monkeypatch.setattr(app.data_providers, "custom", fake)
+    di._CAL = (0.0, None)
+
+    part = tmp_path / "trading_calendar"
+    part.mkdir()
+    pl.DataFrame({
+        "date": [
+            date(2026, 9, 21), date(2026, 9, 22), date(2026, 9, 23),
+            date(2026, 9, 24), date(2026, 9, 28),
+        ],
+        "is_open": [True] * 5,
+    }).write_parquet(part / "all.parquet")
+    for day in (date(2026, 9, 22), date(2026, 9, 23), date(2026, 9, 24)):
+        _write_daily_partition(tmp_path, "kline_etf_daily", day, None)
+
+    issues = scan_recent_integrity(
+        tmp_path, today=date(2026, 9, 28), lookback_days=7, deep=True,
+    )
+    assert issues == []
 
 
 def test_scan_no_false_missing_when_etf_lags_over_holiday(tmp_path, monkeypatch):

@@ -36,6 +36,8 @@ from pathlib import Path
 import polars as pl
 
 from app.market_time import CN_TZ, cn_today
+from app.services.daily_partition_audit import diff_day, symbol_loss_tolerance
+from app.services import known_gaps
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +79,33 @@ class IntegrityIssue:
     symbols: tuple[str, ...] = ()
     reason: str = ""
     files: tuple[str, ...] = ()
+
+
+def accepted_gap(issue: IntegrityIssue, *, gaps: list[dict] | None = None) -> dict | None:
+    """命中 known-gaps.yaml 的 accepted 项时返回登记项；否则 None。"""
+    return known_gaps.matching_gap(
+        issue.table, issue.day, issue.kind, issue.symbols, gaps=gaps,
+    )
+
+
+def is_accepted(issue: IntegrityIssue, *, gaps: list[dict] | None = None) -> bool:
+    """该 issue 是否已被人工登记为 accepted（检测仍保留，只改判定）。"""
+    return accepted_gap(issue, gaps=gaps) is not None
+
+
+def pending_issues(
+    issues: Iterable[IntegrityIssue],
+    *,
+    gaps: list[dict] | None = None,
+) -> list[IntegrityIssue]:
+    """过滤掉 accepted 的已知缺口，只留下仍需处理/阻断计算的问题。"""
+    loaded = known_gaps.load_known_gaps() if gaps is None else gaps
+    return [
+        issue for issue in issues
+        if known_gaps.matching_gap(
+            issue.table, issue.day, issue.kind, issue.symbols, gaps=loaded,
+        ) is None
+    ]
 
 
 def active_daily_tables() -> tuple[str, ...]:
@@ -367,14 +396,19 @@ def inspect_daily_partition(data_dir: Path, table: str, day: date, *, deep: bool
     return None
 
 
-def _candidate_days(today: date, lookback_days: int) -> list[date]:
+def _candidate_days(
+    today: date,
+    lookback_days: int,
+    calendar: set[date] | None = None,
+) -> list[date]:
     """最近 lookback_days 自然日内、严格早于今天的交易日。
 
-    fuyao 交易日历可用时按真实日历过滤 (休市日不进候选, 消除节假日误报 —
+    fuyao / 本地交易日历可用时按真实日历过滤 (休市日不进候选, 消除节假日误报 —
     2026 中秋 09-25 休市日曾被当缺失日, realtime_gate 409 死锁);
-    从未取到日历时回退工作日近似 (历史行为)。
+    两者都不可用时回退工作日近似 (历史行为)。
     """
-    calendar = _trading_calendar()
+    if calendar is None:
+        calendar = _trading_calendar()
     days: list[date] = []
     for offset in range(1, lookback_days + 1):
         d = today - timedelta(days=offset)
@@ -424,6 +458,33 @@ def _trading_calendar() -> set[date] | None:
         return _CAL[1]
 
 
+def _scan_calendar(data_dir: Path) -> set[date] | None:
+    """自检用交易日历：fuyao 优先，不可用时读本地 `trading_calendar/all.parquet`。
+
+    本地表只含开市日（`is_open=True`），覆盖 2006 至当年年末，足以消除
+    「日历不可用 → 工作日近似 → 节假日被列为 unconfirmed」的噪声。
+    超出本地表范围时仍返回 None，由调用方按原逻辑退化为待核实。
+
+    这里直接读 parquet，不复用 `trading_calendar.load()` 的进程级缓存：
+    后者只按时间缓存、不区分 data_dir，自检/测试切目录时会拿到上一个目录的日历。
+    """
+    calendar = _trading_calendar()
+    if calendar is not None:
+        return calendar
+    try:
+        path = Path(data_dir) / "trading_calendar" / "all.parquet"
+        if not path.exists():
+            return None
+        df = pl.read_parquet(path, columns=["date", "is_open"])
+        if df.is_empty():
+            return None
+        opened = set(df.filter(pl.col("is_open"))["date"].to_list())
+        return opened or None
+    except Exception:  # noqa: BLE001 — 本地日历坏了仍回退原逻辑
+        logger.warning("本地交易日历读取失败: %s", data_dir, exc_info=True)
+        return None
+
+
 def scan_recent_integrity(
     data_dir: Path,
     *,
@@ -460,10 +521,10 @@ def scan_recent_integrity(
                     continue
         partitions[table] = existing
 
-    candidates = set(_candidate_days(today, lookback_days))
+    calendar = _scan_calendar(data_dir)
+    candidates = set(_candidate_days(today, lookback_days, calendar))
     unconfirmed: set[date] = set()
     if deep:
-        calendar = _trading_calendar()
         known_days = set().union(*partitions.values())
         # 没有权威日历时, 其他资产的本地分区可以证明当天确实开市;
         # 其余工作日仅列为待核实, 不拿节假日假缺口反复重拉。
@@ -482,6 +543,7 @@ def scan_recent_integrity(
     for table in selected:
         base = data_dir / table
         existing = partitions[table]
+        existing_days = sorted(existing)
         latest = max(existing) if existing else None
         # 族内近期无活动 → 不判定 (首次启动 / 长期停用)
         if latest is None or (not deep and latest < window_start):
@@ -506,6 +568,32 @@ def scan_recent_integrity(
             issue = inspect_daily_partition(data_dir, table, day, deep=deep)
             if issue is not None:
                 issues.append(issue)
+                continue
+            # 品种回归: 当日分区比前一交易日少超过容差 → 静默丢品种。
+            # 这是 2026-11-04 ETF 丢 87 只事故暴露的盲区, 必须进入自动检查。
+            position = existing_days.index(day)
+            if position > 0:
+                prev_day = existing_days[position - 1]
+                diff = diff_day(
+                    data_dir,
+                    table,
+                    day.isoformat(),
+                    prev_day.isoformat(),
+                )
+                tolerance = symbol_loss_tolerance(diff.prev_rows)
+                if len(diff.lost) > tolerance:
+                    issues.append(
+                        IntegrityIssue(
+                            day=day,
+                            table=table,
+                            kind="symbol_regression",
+                            symbols=tuple(diff.lost),
+                            reason=(
+                                f"较前一交易日 {prev_day} 少 {len(diff.lost)} 只品种"
+                                f"（容差 {tolerance}）"
+                            ),
+                        )
+                    )
 
     issues.sort(key=lambda i: (i.day, i.table))
     return issues
@@ -614,6 +702,7 @@ def describe_issues(issues: list[IntegrityIssue]) -> str:
         reason = {
             "snapshot": "停机前的盘中快照", "missing": "缺失",
             "corrupt": "文件损坏或为空", "invalid": "日K数值异常", "unconfirmed": "缺失待核实",
+            "symbol_regression": "较前一交易日少品种",
         }.get(kind, "需要检查")
         parts.append(f"{labels.get(table, '日K')}：{day_text} 的数据为{reason}")
     return "；".join(parts)
@@ -752,29 +841,48 @@ def boot_integrity_check(app_state) -> None:
     if not issues:
         logger.info("boot integrity check: 近 %d 个交易日数据完整", SCAN_WINDOW_DAYS)
         return
-    earliest = earliest_issue_day(issues)
-    logger.warning("boot integrity check: %s (共 %d 个坏分区)", describe_issues(issues), len(issues))
-    if not within_auto_repair_window(earliest):
-        logger.warning(
-            "integrity: 最早坏日 %s 超出自动修复窗口(%d 天), 请在数据页手动执行数据修正",
-            earliest, AUTO_REPAIR_MAX_LAG_DAYS,
+    pending = pending_issues(issues)
+    if not pending:
+        logger.info(
+            "boot integrity check: %d 个坏分区均命中已登记缺口, 不自动修复",
+            len(issues),
         )
         return
+    logger.warning("boot integrity check: %s (共 %d 个坏分区)", describe_issues(pending), len(pending))
+    # accepted 的源缺口不进自动修补队列：重拉补不回来，只会让每轮 boot/管道
+    # 都跑一遍注定失败的修补。
+    actionable = [
+        issue
+        for issue in pending
+        if within_auto_repair_window(issue.day)
+    ]
+    if not actionable:
+        logger.warning(
+            "integrity: 坏分区均超出自动修复窗口(%d 天, 最早 %s), "
+            "请在数据页手动执行数据修正",
+            AUTO_REPAIR_MAX_LAG_DAYS, earliest_issue_day(pending),
+        )
+        return
+    earliest = earliest_issue_day(actionable)
     with contextlib.suppress(Exception):
         launch_integrity_repair(
             app_state, earliest, "boot_integrity_check",
-            symbols=_stock_snapshot_symbols(issues),
+            symbols=_stock_snapshot_symbols(actionable),
         )
 
 
 def _stock_snapshot_symbols(issues: list[IntegrityIssue]) -> list[str] | None:
     """issues 里股票日K快照坏分区可定位的缺陷标的并集 (定向修复用; 空则全市场)。"""
-    if any(i.table == "kline_daily" and (i.kind != "snapshot" or not i.symbols) for i in issues):
+    target_kinds = {"snapshot", "symbol_regression"}
+    if any(
+        i.table == "kline_daily" and (i.kind not in target_kinds or not i.symbols)
+        for i in issues
+    ):
         return None
     symbols = {
         s
         for i in issues
-        if i.table == "kline_daily" and i.kind == "snapshot"
+        if i.table == "kline_daily" and i.kind in target_kinds
         for s in i.symbols
     }
     return sorted(symbols) if symbols else None

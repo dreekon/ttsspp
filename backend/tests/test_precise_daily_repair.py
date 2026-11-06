@@ -160,7 +160,7 @@ def test_mixed_real_repair_and_nontrading_cleanup_preserve_healthy_rows(env, mon
     residue = frame(BAD_DAY, (placeholder,), (float("nan"),)).with_columns(
         pl.lit(0.0).alias("volume"), pl.lit(0.0).alias("amount"),
     )
-    pl.concat([base, residue]).write_parquet(path)
+    pl.concat([base, residue], how="diagonal_relaxed").write_parquet(path)
     original = path.read_bytes()
     monkeypatch.setattr(kline_sync, "iter_daily_frames", lambda *a, **kw: iter([frame(BAD_DAY, (A,), (10.0,))]))
     report = integrity_check.run_check(env.root, asset_types=["stock"])

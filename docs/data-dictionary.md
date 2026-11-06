@@ -146,19 +146,19 @@ TSP 当前接入了 **5 个数据源** + **1 个外部候选**。下表是「**�
 
 #### 3.1.2 `pre_close` 与「前一日 close」的差 ≠ 错
 
-`kline_daily_ext.pre_close` 是**已按当日除权调整**的前收，直接拿它与前一交易日的 `close` 比会看到偏差：
+`kline_daily_ext.pre_close` 是**原始昨收**（上一交易日未除权收盘价），不是 `pct_chg` 的分母。除权日直接拿它与 `close` 算涨跌幅会看到偏差：
 
 **实测 2026-10-30**：5520 行可比对，**11 行不相等**（000728/000807/000958/002249/002941/300788/301003/601878/603630/688409 等）。这 11 行**全部**在 `adj_factor` 里有 2026-10-30 的除权事件（派息 0.05~0.887 元）。按 `前收×(1+送股)−派息` 复算后**偏差 0**。
 
-> 判据：`pre_close != prev_close` 时先查当日 `adj_factor`，**别当数据错误**。不查就报「口径不一致」是误报。
+> 判据：`pre_close != prev_close` 时先查当日 `adj_factor`，**别当数据错误**；涨跌幅用 `pct_chg`，或用 `close/(1+pct_chg/100)` 反推交易所参考价，不要用 `close/pre_close-1`。
 
 ### 3.2 LGDB 自身矛盾（已验证）
 
-LGDB 的 `close` 是不复权，但 `pre_close` 是**复权后**的。
+LGDB 的 `close` 是不复权，但源侧 `pre_close` 是**按当日除权调整的参考价**（`pct_chg` 的分母），不是原始昨收。
 
 **实测**：600519 在 20260626，`pre_close=1184.08`（=1212.10/1.0236639）而 `close=1168.63`，官方 `pct_chg=-1.30%`；用 close 链式算得 **-3.59%**，差 2.29 个百分点（正是分红 28.024 元）。
 
-> 🔴 **红线**：**涨跌幅必须用 `pre_close` 算，不能拿 close 链式相减。**
+> 🔴 **红线**：**涨跌幅必须用 `pct_chg` 或 `close/(1+pct_chg/100)`，不能拿 close 链式相减；TSP 本地股票 ext 的 `pre_close` 是原始昨收，不要与 LGDB 源侧同名字段混用。**
 
 ### 3.3 成交量单位
 
@@ -210,12 +210,195 @@ LGDB 的 `close` 是不复权，但 `pre_close` 是**复权后**的。
 
 ## 四、本地数据表字段字典
 
-> 以下字段表由脚本（`docs/scripts/gen_data_dict.py`）从真实 parquet 自动生成，**字段名/类型准确**。说明列为人工维护。
-> 表结构或字段口径变更后重跑生成脚本，**不要手改表格**。
+> 以下表格由 `docs/scripts/gen_data_dict.py` 从真实 parquet 生成，字段名/类型必须与磁盘一致，**不要手改**。
+> 表数 = 磁盘上实际有 parquet 的数据表数（不含 `cache/`、`logs/`、`backup-staging/`、`research/` 等非数据目录）。
+
+### `data/adj_factor/` — 股票复权因子
+
+单文件 `all.parquet`，共 57894 行
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `symbol` | String | TSP 标准代码（如 600519.SH） |
+| `trade_date` | Date | 除权发生日 |
+| `ex_factor` | Float64 | 除权因子（单事件比值，非累积） |
+| `dividend` | Float64 | 每股分红 |
+| `bonus` | Float64 | 每股送股 |
+| `allot` | Float64 | 每股配股 |
+| `allot_price` | Float64 | 配股价 |
+| `prev_close` | Float64 | 除权前收盘 |
+
+### `data/adj_factor_etf/` — ETF 复权因子
+
+单文件 `all.parquet`，共 266 行
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `symbol` | String | TSP 标准代码（如 600519.SH） |
+| `trade_date` | Date | 除权发生日 |
+| `ex_factor` | Float64 | 除权因子（单事件比值，非累积） |
+| `source` | String | 数据来源标记 |
+
+### `data/ext_data/ext_gn_ths/` — 扩展数据：同花顺概念归属（快照）
+
+单文件 `part.parquet`，共 5586 行
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `股票代码` | String | 6 位代码（同花顺原始列） |
+| `股票简称` | String | 股票简称（同花顺原始列） |
+| `所属概念` | String | 所属概念（可能多值） |
+| `symbol` | String | TSP 标准代码（如 600519.SH） |
+| `code` | String | 6 位原始代码 |
+
+### `data/ext_data/ext_hy_ths/` — 扩展数据：同花顺行业归属（快照）
+
+单文件 `part.parquet`，共 5583 行
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `股票代码` | String | 6 位代码（同花顺原始列） |
+| `股票简称` | String | 股票简称（同花顺原始列） |
+| `所属同花顺行业` | String | 所属同花顺行业（可能多值） |
+| `symbol` | String | TSP 标准代码（如 600519.SH） |
+| `code` | String | 6 位原始代码 |
+
+### `data/ext_data/ext_limit_board/` — 扩展数据：涨停/跌停/炸板明细
+
+分区数 **2529**，范围 `2016-06-01 ~ 2026-11-05`，最新分区 `date=2026-11-05` 共 133 行（timeseries）
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `symbol` | String | TSP 标准代码（如 600519.SH） |
+| `date` | String | 交易日 |
+| `name` | String | 证券名称 |
+| `limit_type` | String | limit_up / limit_down / broken |
+| `limit_reason` | String | 涨停原因（通达信） |
+| `limit_reason_extra` | String | 涨停原因补充 |
+| `industry` | String | 所属行业 |
+| `seal_amount` | Float64 | 封单额（元） |
+| `limit_time` | String | 首次封板时间 |
+| `broken_count` | Int64 | 炸板次数 |
+| `board_level` | Int64 | 当前板数 |
+| `highest_board_level` | Int64 | 历史最高板数 |
+| `consecutive_limit_days` | Int64 | 连续涨跌停天数 |
+| `success_rate` | Float64 | 封板成功率 |
+| `code` | String | 6 位原始代码 |
+
+### `data/ext_data/ext_market_mood/` — 扩展数据：市场情绪汇总
+
+分区数 **1703**，范围 `2019-10-28 ~ 2026-11-05`，最新分区 `date=2026-11-05` 共 1 行（timeseries）
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `date` | String | 交易日 |
+| `up` | Int64 | 上涨家数 |
+| `down` | Int64 | 下跌家数 |
+| `limit_up` | Int64 | 涨停价（权威源；≥10000 为「无涨跌停限制」哨兵） |
+| `limit_down` | Int64 | 跌停价（权威源；≥10000 为哨兵） |
+| `broken` | Int64 | 炸板数 |
+| `amount` | Float64 | 成交额（元） |
+| `amount_alt` | Float64 | 成交额（备用口径） |
+| `hot1` | String | 最热概念 Top1 |
+| `hot1_count` | Int64 | Top1 家数 |
+| `hot2` | String | 最热概念 Top2 |
+| `hot2_count` | Int64 | Top2 家数 |
+| `hot3` | String | 最热概念 Top3 |
+| `hot3_count` | Int64 | Top3 家数 |
+
+### `data/ext_data/news_count/` — 扩展数据：每股新闻热度
+
+分区数 **56**，范围 `2026-09-03 ~ 2026-11-05`，最新分区 `date=2026-11-05` 共 418 行（timeseries）
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `symbol` | String | TSP 标准代码（如 600519.SH） |
+| `date` | String | 交易日 |
+| `count` | Int64 | 当日该股新闻条数 |
+| `code` | String | 6 位原始代码 |
+
+### `data/ext_data/news_feed/` — 扩展数据：新闻原文
+
+分区数 **56**，范围 `2026-09-03 ~ 2026-11-05`，最新分区 `date=2026-11-05` 共 1429 行（timeseries）
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `symbol` | String | TSP 标准代码（如 600519.SH） |
+| `date` | String | 交易日 |
+| `published_at` | String | 发布时间 |
+| `category` | String | 新闻分类 |
+| `feed_title` | String | RSS 源名称 |
+| `title` | String | 标题 |
+| `url` | String | 原文链接 |
+| `summary` | String | 摘要 |
+| `hash` | String | 去重哈希 |
+| `code` | String | 6 位原始代码 |
+
+### `data/fund_nav/` — 基金净值（单文件）
+
+单文件 `part.parquet`，共 205 行
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `code` | String | 6 位原始代码 |
+| `date` | Date | 交易日 |
+| `nav` | Float64 | 单位净值 |
+| `acc_nav` | Float64 | 累计净值涨幅（%） |
+| `source` | String | 数据来源标记 |
+| `created_at` | String | 采集时间戳 |
+
+### `data/instruments/` — 股票维表
+
+单文件 `instruments.parquet`，共 5890 行
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `symbol` | String | TSP 标准代码（如 600519.SH） |
+| `name` | String | 证券名称 |
+| `code` | String | 6 位原始代码 |
+| `exchange` | String | 交易所（SH/SZ/BJ） |
+| `region` | String | 地区 |
+| `type` | String | 证券类型（股票细分） |
+| `listing_date` | String | 上市日期 |
+| `total_shares` | Float64 | 总股本（股） |
+| `float_shares` | Float64 | 流通股本（股） |
+| `tick_size` | Float64 | 最小价格变动单位 |
+| `limit_up` | Float64 | 权威涨停价；`as_of == 行情日` 才生效，≥10000 表示当日无涨跌停限制 |
+| `limit_down` | Float64 | 权威跌停价；同上 |
+| `as_of` | Date | 该行权威字段的取值日（跨日不继承） |
+| `status` | String | 状态（tradable/delisted/suspended/placeholder） |
+| `is_tradable` | Boolean | 是否可交易（分母口径） |
+
+### `data/instruments_etf/` — ETF/LOF 维表
+
+单文件 `instruments_etf.parquet`，共 2269 行
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `symbol` | String | TSP 标准代码（如 600519.SH） |
+| `name` | String | 证券名称 |
+| `code` | String | 6 位原始代码 |
+| `asset_type` | String | 资产类型（etf/reit/…） |
+| `status` | String | 状态（tradable/delisted/suspended/placeholder） |
+| `is_tradable` | Boolean | 是否可交易（分母口径） |
+
+### `data/instruments_index/` — 指数维表
+
+单文件 `instruments_index.parquet`，共 599 行
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `symbol` | String | TSP 标准代码（如 600519.SH） |
+| `name` | String | 证券名称 |
+| `code` | String | 6 位原始代码 |
+| `asset_type` | String | 资产类型（etf/reit/…） |
+| `status` | String | 状态（tradable/delisted/suspended/placeholder） |
+| `is_tradable` | Boolean | 是否可交易（分母口径） |
+| `source_coverage` | String | 源覆盖判定（covered/no_recent_data/provider_unsupported） |
 
 ### `data/kline_daily/` — 股票日K（原始价）
 
-分区数 **6499**，最新分区 `date=2026-10-30` 共 5570 行
+分区数 **6503**，范围 `2000-01-04 ~ 2026-11-05`，最新分区 `date=2026-11-05` 共 5570 行（partition）
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
@@ -231,7 +414,7 @@ LGDB 的 `close` 是不复权，但 `pre_close` 是**复权后**的。
 
 ### `data/kline_daily_enriched/` — 股票日K + 指标
 
-分区数 **6499**，最新分区 `date=2026-10-30` 共 5570 行
+分区数 **6503**，范围 `2000-01-04 ~ 2026-11-05`，最新分区 `date=2026-11-05` 共 5570 行（partition）
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
@@ -253,13 +436,14 @@ LGDB 的 `close` 是不复权，但 `pre_close` 是**复权后**的。
 
 ### `data/kline_daily_ext/` — 股票日K 扩展（含估值）
 
-分区数 **6493**，最新分区 `date=2026-10-26` 共 5616 行
+分区数 **6500**，范围 `2000-01-04 ~ 2026-11-05`，最新分区 `date=2026-11-05` 共 5521 行（partition）
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
 | `symbol` | String | TSP 标准代码（如 600519.SH） |
 | `date` | Date | 交易日 |
-| `pre_close` | Float64 | 前收盘（**复权口径**，涨跌幅须用此字段算） |
+| `pre_close` | Float64 | 原始昨收（不复权；除权日不是 pct_chg 分母，不要用它直接算涨跌幅） |
+| `ref_close` | Float64 | 除权参考价：`close/(1+pct_chg/100)`，用于涨跌幅反算 |
 | `turnover` | Float64 | 换手率（%） |
 | `pct_chg` | Float64 | 涨跌幅（%），官方口径 |
 | `amplitude` | Float64 | 振幅（%） |
@@ -276,23 +460,47 @@ LGDB 的 `close` 是不复权，但 `pre_close` 是**复权后**的。
 
 ### `data/kline_etf_daily/` — ETF/LOF 日K（原始价）
 
-分区数 **5449**，最新分区 `date=2026-10-30` 共 2174 行
+分区数 **5454**，范围 `2004-03-22 ~ 2026-11-06`，最新分区 `date=2026-11-06` 共 2180 行（partition）
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
 | `symbol` | String | TSP 标准代码（如 600519.SH） |
-| `close` | Float64 | 收盘价（`*_daily`=原始价；`*_enriched`=**前复权**） |
+| `date` | Date | 交易日 |
 | `open` | Float64 | 开盘价 |
 | `high` | Float64 | 最高价 |
 | `low` | Float64 | 最低价 |
+| `close` | Float64 | 收盘价（`*_daily`=原始价；`*_enriched`=**前复权**） |
 | `volume` | Float64 | 成交量（**手**） |
 | `amount` | Float64 | 成交额（元） |
+| `source` | String | 数据来源标记 |
+
+### `data/kline_etf_daily_ext/` — ETF/LOF 日K 扩展
+
+分区数 **3105**，范围 `2014-01-15 ~ 2026-11-05`，最新分区 `date=2026-11-05` 共 2076 行（partition）
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `symbol` | String | TSP 标准代码（如 600519.SH） |
 | `date` | Date | 交易日 |
+| `pre_close` | Float64 | 除权参考价（pct_chg 分母；ETF 复权事件可用 close_{t-1}/pre_close 反推） |
+| `ref_close` | Float64 | 与 pre_close 同值（ETF 侧口径一致） |
+| `turnover` | Float64 | 换手率（%） |
+| `pct_chg` | Float64 | 涨跌幅（%），官方口径 |
+| `amplitude` | Float64 | 振幅（%） |
+| `is_st` | Boolean | 是否 ST |
+| `vol_ratio` | Float64 | 量比 |
+| `total_share` | Int64 | 总股本（股） |
+| `float_share` | Int64 | 流通股本（股） |
+| `total_mv` | Int64 | 总市值（元） |
+| `float_mv` | Int64 | 流通市值（元） |
+| `pe_ttm` | Float64 | 市盈率 TTM |
+| `pb` | Float64 | 市净率 |
+| `volume_hand` | Float64 | 成交量（手） |
 | `source` | String | 数据来源标记 |
 
 ### `data/kline_etf_enriched/` — ETF/LOF 日K + 指标
 
-分区数 **5270**，最新分区 `date=2026-10-30` 共 2173 行
+分区数 **5275**，范围 `2005-02-23 ~ 2026-11-06`，最新分区 `date=2026-11-06` 共 2180 行（partition）
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
@@ -309,32 +517,25 @@ LGDB 的 `close` 是不复权，但 `pre_close` 是**复权后**的。
 | `raw_low` | Float64 | 最低价（不复权） |
 | `quote_ts` | Int64 | 行情时间戳（unix 秒） |
 
-### `data/kline_etf_daily_ext/` — ETF/LOF 日K 扩展
+### `data/kline_etf_minute/` — ETF/LOF 分钟K
 
-分区数 **3098**，最新分区 `date=2026-10-26` 共 1980 行
+分区数 **446**，范围 `2025-01-02 ~ 2026-11-06`，最新分区 `date=2026-11-06` 共 509565 行（partition）
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
 | `symbol` | String | TSP 标准代码（如 600519.SH） |
-| `date` | Date | 交易日 |
-| `pre_close` | Float64 | 前收盘（**复权口径**，涨跌幅须用此字段算） |
-| `turnover` | Float64 | 换手率（%） |
-| `pct_chg` | Float64 | 涨跌幅（%），官方口径 |
-| `amplitude` | Float64 | 振幅（%） |
-| `is_st` | Boolean | 是否 ST |
-| `vol_ratio` | Float64 | 量比 |
-| `total_share` | Int64 | 总股本（股） |
-| `float_share` | Int64 | 流通股本（股） |
-| `total_mv` | Int64 | 总市值（元） |
-| `float_mv` | Int64 | 流通市值（元） |
-| `pe_ttm` | Float64 | 市盈率 TTM |
-| `pb` | Float64 | 市净率 |
-| `volume_hand` | Float64 | 成交量（手） |
+| `datetime` | Datetime(time_unit='us', time_zone=None) | 分钟时间戳 |
+| `open` | Float64 | 开盘价 |
+| `high` | Float64 | 最高价 |
+| `low` | Float64 | 最低价 |
+| `close` | Float64 | 收盘价（`*_daily`=原始价；`*_enriched`=**前复权**） |
+| `volume` | Float64 | 成交量（**手**） |
+| `amount` | Float64 | 成交额（元） |
 | `source` | String | 数据来源标记 |
 
 ### `data/kline_index_daily/` — 指数日K
 
-分区数 **2017**，最新分区 `date=2026-10-30` 共 599 行
+分区数 **2021**，范围 `2018-07-06 ~ 2026-11-05`，最新分区 `date=2026-11-05` 共 568 行（partition）
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
@@ -350,7 +551,7 @@ LGDB 的 `close` 是不复权，但 `pre_close` 是**复权后**的。
 
 ### `data/kline_index_enriched/` — 指数日K + 指标
 
-分区数 **2017**，最新分区 `date=2026-10-30` 共 599 行
+分区数 **2021**，范围 `2018-07-06 ~ 2026-11-05`，最新分区 `date=2026-11-05` 共 568 行（partition）
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
@@ -367,9 +568,9 @@ LGDB 的 `close` 是不复权，但 `pre_close` 是**复权后**的。
 | `raw_low` | Float64 | 最低价（不复权） |
 | `quote_ts` | Int64 | 行情时间戳（unix 秒） |
 
-### `data/kline_minute/` — 分钟K
+### `data/kline_minute/` — 股票分钟K
 
-分区数 **441**，最新分区 `date=2026-10-30` 共 1347106 行
+分区数 **446**，范围 `2025-01-02 ~ 2026-11-06`，最新分区 `date=2026-11-06` 共 1256866 行（partition）
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
@@ -383,47 +584,76 @@ LGDB 的 `close` 是不复权，但 `pre_close` 是**复权后**的。
 | `amount` | Float64 | 成交额（元） |
 | `source` | String | 数据来源标记 |
 
-### `data/adj_factor/` — 股票复权因子
+### `data/mainline_history/` — 主线排行历史（单文件）
 
-单文件，共 57874 行
-
-| 字段 | 类型 | 说明 |
-| :--- | :--- | :--- |
-| `symbol` | String | TSP 标准代码（如 600519.SH） |
-| `trade_date` | Date | 除权发生日 |
-| `ex_factor` | Float64 | 除权因子（单事件比值，非累积） |
-| `dividend` | Float64 | 每股分红 |
-| `bonus` | Float64 | 每股送股 |
-| `allot` | Float64 | 每股配股 |
-| `allot_price` | Float64 | 配股价 |
-| `prev_close` | Float64 | 除权前收盘 |
-
-### `data/adj_factor_etf/` — ETF 复权因子
-
-单文件，共 211 行
+单文件 `part.parquet`，共 92655 行
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `symbol` | String | TSP 标准代码（如 600519.SH） |
-| `trade_date` | Date | 除权发生日 |
-| `ex_factor` | Float64 | 除权因子（单事件比值，非累积） |
-
-### `data/fund_nav/` — 基金净值（单文件）
-
-单文件，共 130 行
-
-| 字段 | 类型 | 说明 |
-| :--- | :--- | :--- |
-| `code` | String | 6 位原始代码 |
 | `date` | Date | 交易日 |
-| `nav` | Float64 | 单位净值 |
-| `acc_nav` | Float64 | 累计净值涨幅（%） |
+| `kind` | String | 主线分类 |
+| `member` | String | 板块/概念成员 |
+| `limit_up_count` | UInt32 | 涨停家数 |
+| `ge2_count` | UInt32 | ≥2 板家数 |
+| `max_boards` | UInt32 | 最高板数 |
+| `boards_sum` | UInt32 | 板数合计 |
+| `rungs_filled` | UInt32 | 已填梯队档位 |
+| `leader_symbol` | String | 龙头代码 |
+| `score` | Float64 | 状态得分 |
+| `rank` | UInt32 | 排名 |
+
+### `data/regime_history/` — 市场状态/情绪历史（单文件）
+
+单文件 `part.parquet`，共 6503 行
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `date` | Date | 交易日 |
+| `state` | String | 市场状态标签 |
+| `score` | Int64 | 状态得分 |
+| `limit_up` | Int64 | 涨停价（权威源；≥10000 为「无涨跌停限制」哨兵） |
+| `limit_down` | Int64 | 跌停价（权威源；≥10000 为哨兵） |
+| `broken_limit` | Int64 | 炸板数 |
+| `max_consecutive` | Int64 | 最高连板数 |
+| `seal_rate` | Float64 | 封板率 |
+| `up_count` | Int64 | 上涨家数 |
+| `down_count` | Int64 | 下跌家数 |
+| `up_ratio` | Float64 | 上涨占比 |
+| `index_pct` | Float64 | 指数涨跌幅（%） |
+| `above_ma20_pct` | Float64 | 站上 MA20 占比（%） |
+| `total_amount` | Float64 | 全市场成交额（元） |
+| `avg_turnover` | Float64 | 平均换手率（%） |
+| `avg_pct` | Float64 | 平均涨跌幅（%） |
+| `median_pct` | Float64 | 涨跌幅中位数（%） |
+| `strong_up_pct` | Float64 | 强势上涨占比（%） |
+| `strong_down_pct` | Float64 | 强势下跌占比（%） |
+| `profit_score` | Int64 | 赚钱效应分 |
+| `speculation_score` | Int64 | 投机氛围分 |
+| `resilience_score` | Int64 | 韧性分 |
+| `trend_score` | Int64 | 趋势分 |
+| `first_board` | Int64 | 首板数 |
+| `ge2_count` | Int64 | ≥2 板家数 |
+| `ge3_count` | Int64 | ≥3 板家数 |
+| `ge5_count` | Int64 | ≥5 板家数 |
+| `ladder_completeness` | Float64 | 梯队完整度 |
+| `promo_pool` | Int64 | 晋级基数 |
+| `promo_rate` | Float64 | 晋级率 |
+| `phase` | String | 情绪周期阶段 |
+
+### `data/trading_calendar/` — 交易日历（单文件）
+
+单文件 `all.parquet`，共 5101 行
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `date` | Date | 自然日 |
+| `is_open` | Boolean | 是否 A 股交易日 |
 | `source` | String | 数据来源标记 |
-| `created_at` | String | 采集时间戳 |
+| `updated_at` | Datetime(time_unit='us', time_zone=None) | 写入时间戳 |
 
 ### `data/user_trades/` — 用户交易流水（单文件，同花顺历史成交）
 
-单文件，共 883 行
+单文件 `part.parquet`，共 883 行
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
@@ -442,63 +672,6 @@ LGDB 的 `close` 是不复权，但 `pre_close` 是**复权后**的。
 | `source` | String | 数据来源标记 |
 | `updated_at` | String | 写入时间戳 |
 | `seq` | String | 流水主键（成交日期+成交时间+成交编号，长度 20~30 位不定） |
-
-**口径要点（读这张表前必看）**：
-
-| 项 | 说明 |
-| :--- | :--- |
-| 写入路径 | `scripts/trading/.venv/bin/python3 scripts/trading/scripts/import_trades.py <导出.xls>`；**必须用 trading venv**，backend venv 无 `requests` 会使 LGDB 写入静默失败（只落本地） |
-| 双写目标 | 本地 `data/user_trades/part.parquet`（读侧主源）+ LGDB `资金流水`（主键 `date`+`seq`）；`/api/trades/*` 只读本地，本地缺失才回退 LGDB |
-| 主键 | `(date, seq)`；`seq` = 成交日期+成交时间+成交编号，**长度 20~30 位不统一**（老格式 20/21 位），按字符串或整数排序都不等于时间序 |
-| 持仓怎么算 | 买 qty − 卖 qty，见 `GET /api/trades/positions`；**不能用 `position_balance`**（恒 0），也不能用交割单的「股票余额」（是该笔卖出**之前**的余额） |
-| 已跳过 | 金自来 `132001`（券商闲置资金自动理财，每日几十条报价回购，与交易无关；`--keep-jzz` 可保留） |
-| `cash_balance` 口径 | 来自导出文件「资金余额」列；**不含**躺在金自里的钱，画资金曲线或算可用资金时别当总现金 |
-
-> 本节由 `docs/scripts/gen_data_dict.py` 的 `TABLES` + `FIELD_DESC_BY_TABLE` 生成，重跑即可同步；口径要点为人工维护。
-
-### 4.12 扩展数据表 `data/ext_data/`
-
-由 `backend/app/api/ext_data.py` 管理，分 `snapshot`（全量快照）与 `timeseries`（按日分区）两种模式。
-
-#### `ext_gn_ths` — 同花顺概念归属（snapshot）
-
-5585 行，来源同花顺。
-
-| 字段 | 类型 | 说明 |
-| :--- | :--- | :--- |
-| `symbol` | String | TSP 标准代码 |
-| `code` | String | 6 位代码 |
-| `股票代码` | String | 上游原始代码 |
-| `股票简称` | String | 名称 |
-| `所属概念` | String | **多值，`;` 分隔**（如 `减速器;机器人概念`） |
-
-> ⚠️ **筛选用 `contains` 不要用等号**：后端 `_apply_row_filters` 用 `is_in` 精确匹配，
-> `query_ext_table` 传 `所属概念:减速器` **返回 0 行**（实测）。要么用 `contains`，要么直接读 parquet。
-
-#### `ext_hy_ths` — 同花顺行业归属（snapshot）
-
-5581 行，字段同上，`所属同花顺行业` 替换 `所属概念`。
-
-#### `news_count` — 个股新闻热度（timeseries，48 分区）
-
-| 字段 | 类型 | 说明 |
-| :--- | :--- | :--- |
-| `symbol` | String | 标的 |
-| `date` | String | 日期 |
-| `count` | Int | 提及次数 |
-
-#### `news_feed` — 财经新闻流（timeseries，48 分区）
-
-| 字段 | 类型 | 说明 |
-| :--- | :--- | :--- |
-| `date` | String | 日期 |
-| `published_at` | String | 发布时间 |
-| `category` | String | 分类 |
-| `feed_title` | String | 来源 |
-| `title` | String | 标题 |
-| `url` | String | 链接 |
-| `summary` | String | 摘要 |
-| `hash` | String | 内容哈希 |
 
 ---
 

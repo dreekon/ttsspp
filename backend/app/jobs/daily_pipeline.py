@@ -255,6 +255,7 @@ def run_now(
                 repo.store.data_dir, today=today,
             )
             integrity_issues = [i for i in integrity_issues if i.table in data_integrity.active_daily_tables()]
+            integrity_issues = data_integrity.pending_issues(integrity_issues)
             if integrity_issues:
                 stale_day = data_integrity.earliest_issue_day(integrity_issues, ("kline_daily",))
                 etf_stale_day = data_integrity.earliest_issue_day(integrity_issues, ("kline_etf_daily",))
@@ -918,6 +919,7 @@ def run_now(
             remaining_issues = _di.scan_recent_integrity(repo.store.data_dir, today=today)
             checked_tables = set(_di.active_daily_tables())
             remaining_issues = [i for i in remaining_issues if i.table in checked_tables]
+            remaining_issues = _di.pending_issues(remaining_issues)
             if remaining_issues:
                 stage_errors.append(
                     f"数据修复后完整性仍不通过: {_di.describe_issues(remaining_issues)}"
@@ -1179,6 +1181,47 @@ def _scheduled_pipeline_task(pipeline_fn, *, on_result=None) -> None:
         logger.exception(
             "scheduled lab enqueue failed; daily pipeline remains succeeded"
         )
+
+
+def _record_state(repo_obj, trigger: str, result, state_day=None) -> None:
+    """每次管道跑完登记「当日数据到了没有」(见 services/pipeline_state.py)。
+
+    用管道实际产出判定, 不列数据源清单, 新增数据源自动纳入。
+    """
+    try:
+        from app.market_time import cn_today
+        from app.services.pipeline_state import record_attempt
+
+        record_attempt(
+            repo_obj.store.data_dir, state_day or cn_today(), result, trigger=trigger
+        )
+    except Exception as e:  # noqa: BLE001 — 状态记录失败不得阻断管道
+        logger.warning("pipeline_state 记录失败: %s", e)
+
+
+def _pipeline_with_state(
+    scheduled_task, pipeline_fn, repo_obj, trigger: str, state_day=None
+):
+    """把「跑管道 + 登记状态」包成 APScheduler 可调用的函数。
+
+    `_pipeline_retry` 补跑上一交易日时会传一个日期（位置参数），cron 任务由
+    APScheduler 直接调用则不传 —— 所以 `_inner` 必须接受 0 或 1 个位置参数。
+    2026-11-06 00:00~07:00 的 8 次补跑全部死在 `_inner()` 不收参数（TypeError），
+    等于整晚没有兜底。
+    """
+
+    def _inner(day_override=None):
+        # 复用 _scheduled_pipeline_task 的单飞/执行槽 + pipeline_fn 的 qs.paused()
+        # 与 refresh_cache —— 不能自己直接调 run_now, 否则重试会与实时行情写同一批
+        # parquet 造成竞态。
+        return scheduled_task(
+            pipeline_fn,
+            on_result=lambda r: _record_state(
+                repo_obj, trigger, r, day_override or state_day
+            ),
+        )
+
+    return _inner
 
 
 # ================================================================
@@ -1445,7 +1488,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     )
 
     # 盘后: 日 K + enriched（时间由偏好决定）
-    def _pipeline_then_refresh(on_progress=None, on_result=None):
+    def _pipeline_then_refresh(on_progress=None, on_result=None, override_start_date=None):
         # 与手动触发 (/api/pipeline/run) 对齐: 管道落盘后重建 Polars 内存缓存,
         # 否则 live_agg 的昨日连板数等基准列会停留在旧交易日, 次日开盘连板梯队
         # 整体少算一档 (仅手动触发或重启才会刷缓存, cron 调度路径此前漏了这步)。
@@ -1458,9 +1501,11 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         try:
             if qs:
                 with qs.paused():
-                    result = run_now(repo, capset_live, on_progress=on_progress)
+                    result = run_now(repo, capset_live, on_progress=on_progress,
+                                     override_start_date=override_start_date)
             else:
-                result = run_now(repo, capset_live, on_progress=on_progress)
+                result = run_now(repo, capset_live, on_progress=on_progress,
+                                 override_start_date=override_start_date)
         finally:
             # 即便有阶段软失败(run_now 末尾抛 PipelineStageError), 已落盘的日K/enriched
             # 仍需刷进内存缓存, 否则 live_agg 基准列停留在旧交易日。放 finally 保证部分
@@ -1470,30 +1515,10 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
             on_result(result)
         return result
 
-    # 每次管道跑完登记「当日数据到了没有」(见 services/pipeline_state.py)。
-    # 用管道实际产出判定, 不列数据源清单, 新增数据源自动纳入。
-    def _record_state(trigger: str, result) -> None:
-        try:
-            from app.services.pipeline_state import record_attempt
-            from app.market_time import cn_today
-
-            record_attempt(repo.store.data_dir, cn_today(), result, trigger=trigger)
-        except Exception as e:  # noqa: BLE001 — 状态记录失败不得阻断管道
-            logger.warning("pipeline_state 记录失败: %s", e)
-
-    def _pipeline_with_state(trigger: str):
-        def _inner():
-            # 复用 _scheduled_pipeline_task 的单飞/执行槽 + _pipeline_then_refresh 的
-            # qs.paused() 与 refresh_cache —— 不能自己直接调 run_now, 否则重试会与
-            # 实时行情写同一批 parquet 造成竞态。
-            return _scheduled_pipeline_task(
-                _pipeline_then_refresh,
-                on_result=lambda r: _record_state(trigger, r),
-            )
-        return _inner
-
     scheduler.add_job(
-        _pipeline_with_state("cron"),
+        _pipeline_with_state(
+            _scheduled_pipeline_task, _pipeline_then_refresh, repo, "cron"
+        ),
         trigger=CronTrigger(day_of_week="mon-fri",
                             hour=sched["hour"], minute=sched["minute"],
                             timezone="Asia/Shanghai"),
@@ -1509,14 +1534,30 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     # 数据就绪; 次日 08:00 仍未就绪则报警(列出缺哪些)。
     def _pipeline_retry():
         from app.market_time import cn_today
-        from app.services.pipeline_state import core_ready
+        from app.services.pipeline_state import core_ready, load_state
+        from app.services.trading_calendar import previous_trading_day
 
         day = cn_today()
         if core_ready(repo.store.data_dir, day):
             logger.info("pipeline retry: %s 核心数据已就绪, 跳过", day)
             return
-        logger.info("pipeline retry: %s 核心数据未就绪, 补跑管道", day)
-        _pipeline_with_state("retry")()
+
+        # 判「补跑哪天」不能只看今天: 这个 job 从 20:00 一直跑到次日 07:00,
+        # 而 00:00 之后 cn_today() 已经是**新的一天**, 那天根本还没有收盘数据。
+        # 2026-11-04/05 的实测: 凌晨每次重试都是 5890 只 / 0 行 / 覆盖率 0.0%,
+        # 空转 8 轮, 每轮都从 00:00 跑到 01:45 (真跑完了一整条管道)。
+        # 所以: 今天没就绪、但上一交易日也没就绪时, 补跑的是上一交易日。
+        target = day
+        if not core_ready(repo.store.data_dir, day):
+            prev = previous_trading_day(day, repo.store.data_dir)
+            if prev is not None and not core_ready(repo.store.data_dir, prev):
+                target = prev
+        logger.info("pipeline retry: %s 核心数据未就绪, 补跑管道", target)
+        _pipeline_with_state(
+            _scheduled_pipeline_task, _pipeline_then_refresh, repo, "retry"
+        )(
+            target if target != day else None
+        )
 
     scheduler.add_job(
         _pipeline_retry,

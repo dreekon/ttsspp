@@ -257,6 +257,13 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
             rows.extend(r for r in rs if r["datetime"].startswith(today_prefix))
         logger.info("gtimg %s 分钟拉取: ok=%d failed=%d 当日根=%d",
                     label, len(ok_map), len(failed), len(rows))
+        # 失败清单必须落日志：日K由分钟聚合而来，失败标的当天就没有行，
+        # 只记计数的话事后无法回答「缺哪几只」，也就无法定向重试。
+        # 见 docs/data-remediation-plan-2026-11-05.md R3。
+        if failed:
+            preview = ", ".join(failed[:50])
+            logger.warning("gtimg %s 失败标的 %d 只: %s%s", label, len(failed), preview,
+                           " …" if len(failed) > 50 else "")
         return rows, failed
 
     total_written = 0

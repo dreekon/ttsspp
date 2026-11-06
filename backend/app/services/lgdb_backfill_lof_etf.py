@@ -223,6 +223,14 @@ def fetch_day(code: str, ymd: str) -> tuple[str, dict] | None:
         return None
 
 
+def etf_dim_symbols(data_dir: Path) -> list[str]:
+    """ETF 维表的全部 symbol —— 作为「该表合法品种」的删除域，而不是待补清单。"""
+    path = data_dir / "instruments_etf" / "instruments_etf.parquet"
+    if not path.exists():
+        return []
+    return pl.read_parquet(path, columns=["symbol"])["symbol"].to_list()
+
+
 def symbols_from_ext(data_dir: Path, ext_tbl: str) -> list[str]:
     """从扩展表取 LOF/ETF 标的，**再与 ETF 维表取交集**后才返回。
 
@@ -258,26 +266,125 @@ def symbols_from_ext(data_dir: Path, ext_tbl: str) -> list[str]:
     return sorted(raw & dim)
 
 
-def write_into(data_dir: Path, table: str, by_day: dict[str, list[dict]],
-               dry_run: bool, allowed: list[str] | None = None) -> int:
-    """把按日聚合的新行合并进目标表分区（既有数据优先）。
+KEY = ["symbol", "date"]
+GUARD_MAX_MISSING = 3          # 新建分区相对参照日允许的缺品数
 
-    `allowed` 是**最后一道防线**：只写白名单内的 symbol。上层已按维表+裸码双重
-    校验过，这里再拦一次是为了防止将来有人复用 write_into 传进未过滤的帧
-    —— 2026-10-29 的事故正是「某层以为上游已过滤」造成的。
 
-    另注：既有分区里**已经存在的非白名单行也会被清掉**。否则污染会永久留存：
-    合并逻辑是 keep="first"（旧数据优先），单靠"不写新污染"永远修不掉旧污染。
+def _previous_partition_symbols(data_dir: Path, table: str, day: str) -> set[str] | None:
+    """比 day 早的最近一个分区的品种集合（用于新建分区前的完整性校验）。"""
+    base = data_dir / table
+    if not base.exists():
+        return None
+    earlier = sorted(
+        p for p in base.glob("date=*")
+        if p.is_dir() and p.name[5:] < day and (p / "part.parquet").exists()
+    )
+    if not earlier:
+        return None
+    try:
+        return set(pl.read_parquet(earlier[-1] / "part.parquet", columns=["symbol"])["symbol"])
+    except Exception:  # noqa: BLE001 — 参照分区读不动就不阻断
+        return None
+
+
+def _merge_partition_frame(
+    old: pl.DataFrame,
+    new: pl.DataFrame,
+    auth_columns: tuple[str, ...],
+) -> pl.DataFrame:
+    """单分区合并：行取并集，值按列优先级裁决，既有额外列原样保留。
+
+    默认「既有值优先」——避免权威源的坏值（LGDB 对 LOF 的 `amount=0/10000`）
+    盖掉盘中聚合的真值；`auth_columns` 里的列反过来由新值优先，用来实现
+    "盘后用权威源覆盖价格"的诉求。行永远不会因为新帧更小而消失。
+    """
+    old = old.cast({c: SCHEMA[c] for c in SCHEMA if c in old.columns})
+    joined = old.join(new, on=KEY, how="full", suffix="_auth", coalesce=False)
+    # coalesce=False 时 full join 不会合并键列: 只在 auth 侧出现的行,
+    # symbol/date 会是 null(另一侧在 *_auth 里)。必须显式 coalesce,
+    # 否则新增品种会被写成 (null, null) —— 看着有多一行, 实际是废行。
+    exprs = []
+    for col in KEY:
+        exprs.append(
+            pl.coalesce([pl.col(col), pl.col(f"{col}_auth")]).cast(SCHEMA[col]).alias(col)
+        )
+    for col, dtype in SCHEMA.items():
+        if col in KEY:
+            continue
+        old_col = pl.col(col) if col in old.columns else pl.lit(None, dtype=dtype)
+        auth_col = (
+            pl.col(f"{col}_auth") if f"{col}_auth" in joined.columns
+            else pl.lit(None, dtype=dtype)
+        )
+        exprs.append(
+            (pl.coalesce([auth_col, old_col]) if col in auth_columns
+             else pl.coalesce([old_col, auth_col])).cast(dtype).alias(col)
+        )
+    # 非 SCHEMA 列（source / quote_ts / turnover …）逐列保留：两侧都有则既有优先，
+    # 只有新帧有则取新帧 —— 既不会丢列，也能给补数行打上来源标记。
+    extra, seen = [], set()
+    for col in joined.columns:
+        base = col[:-5] if col.endswith("_auth") else col
+        if base in SCHEMA or base in seen:
+            continue
+        seen.add(base)
+        if f"{base}_auth" in joined.columns and base in joined.columns:
+            extra.append(pl.coalesce([pl.col(base), pl.col(f"{base}_auth")]).alias(base))
+        else:
+            extra.append(pl.col(base).alias(base))
+    return joined.select([*exprs, *extra]).sort("symbol")
+
+
+def write_into(
+    data_dir: Path,
+    table: str,
+    by_day: dict[str, list[dict]],
+    dry_run: bool,
+    allowed: list[str] | None = None,
+    *,
+    auth_columns: tuple[str, ...] = (),
+    purge: bool = False,
+    keep_symbols: list[str] | None = None,
+    reference: dict[str, list[str]] | None = None,
+    max_missing: int = GUARD_MAX_MISSING,
+    fill_columns: dict[str, object] | None = None,
+    report: dict | None = None,
+) -> int:
+    """把按日聚合的新行合并进目标表分区。
+
+    三条硬边界（都是 2026-11-04 事故的教训）：
+
+    1. `allowed` 只过滤**本次要写的行**，删除既有行只认「表域」：
+       `keep_symbols`（该表合法品种，通常是维表）以外的行才算污染。
+       2026-11-04 丢的 87 只 REIT 全部在 ETF 维表和日K里、但不在
+       `kline_etf_daily_ext`（本脚本白名单的来源），若拿 `allowed` 当删除域
+       就会被当"污染"清掉。`purge=True` 保留旧语义（按 `allowed` 删），
+       只给显式调用的场景用。
+    2. 合并保留既有分区的全部列（`source`/`quote_ts`/`turnover` 等），
+       不再 `select(SCHEMA)` 裁成 8 列 —— 那会让同日分区 schema 漂移、溯源丢失。
+    3. 新建分区前用「更早的最近一个分区」当参照；缺品超过 `max_missing`
+       就不创建，避免凭空造出一个残缺分区（缺日会让下游拿到陈旧昨收）。
+
+    值优先级：`auth_columns` 里的列由新帧覆盖（盘后权威），其余列既有值优先。
+
+    `fill_columns` 给本次新写入的行补常量列（如 `{"source": "lgdb"}`），
+    既有行不受影响 —— 用来给补数行留溯源标记。
     """
     allow = set(allowed) if allowed is not None else None
-    written = 0
-    purged = 0
+    # 删除域：显式 keep_symbols 优先；否则 purge=True 退化为「按 allowed 删」(旧语义)
+    keep = set(keep_symbols) if keep_symbols is not None else (allow if purge else None)
+    stats = {
+        "written": 0, "purged": 0, "kept_outside_allowed": 0,
+        "skipped_guard": 0, "missing_vs_reference": 0, "guard_days": [],
+    }
     for i, (d, rows) in enumerate(sorted(by_day.items()), 1):
         if not rows:
             continue
         new = pl.DataFrame(rows).with_columns(
             pl.col("date").str.to_date("%Y-%m-%d")
         ).select(list(SCHEMA.keys())).cast(SCHEMA)
+        for col, value in (fill_columns or {}).items():
+            new = new.with_columns(pl.lit(value).alias(col))
         if allow is not None:
             new = new.filter(pl.col("symbol").is_in(list(allow)))
             if new.is_empty():
@@ -287,26 +394,42 @@ def write_into(data_dir: Path, table: str, by_day: dict[str, list[dict]],
             old = pl.read_parquet(target)
             if old.schema.get("date") == pl.Utf8:
                 old = old.with_columns(pl.col("date").str.to_date("%Y-%m-%d"))
-            old = old.cast({c: SCHEMA[c] for c in SCHEMA if c in old.columns})
-            if allow is not None:
+            if keep is not None:
                 before = old.height
-                old = old.filter(pl.col("symbol").is_in(list(allow)))
-                purged += before - old.height
-            # 既有数据优先：old 在前，keep="first"
-            merged = pl.concat(
-                [old.select(list(SCHEMA.keys())), new], how="vertical_relaxed"
-            ).unique(subset=["symbol", "date"], keep="first").sort("symbol")
+                old = old.filter(pl.col("symbol").is_in(list(keep)))
+                stats["purged"] += before - old.height
+            if allow is not None:
+                stats["kept_outside_allowed"] += old.filter(
+                    ~pl.col("symbol").is_in(list(allow))
+                ).height
+            merged = _merge_partition_frame(old, new, auth_columns)
         else:
-            merged = new.unique(subset=["symbol", "date"], keep="first").sort("symbol")
+            ref = (reference or {}).get(d)
+            if ref is None:
+                ref = _previous_partition_symbols(data_dir, table, d)
+            missing = sorted(set(ref or ()) - set(new["symbol"].to_list()))
+            if len(missing) > max_missing:
+                stats["skipped_guard"] += 1
+                stats["missing_vs_reference"] = max(
+                    stats["missing_vs_reference"], len(missing)
+                )
+                stats["guard_days"].append((d, len(missing)))
+                print(f"    ⛔ 跳过 {d}: 相对参照日缺 {len(missing)} 只"
+                      f"（容差 {max_missing}，样例 {missing[:5]}），"
+                      f"拒绝创建残缺分区", flush=True)
+                continue
+            merged = new.unique(subset=KEY, keep="first").sort("symbol")
         if not dry_run:
             target.parent.mkdir(parents=True, exist_ok=True)
             merged.write_parquet(target)
-        written += merged.height
+        stats["written"] += merged.height
         if i % 300 == 0:
             print(f"    {table}: {i}/{len(by_day)} 天", flush=True)
-    if purged:
-        print(f"    🧹 清除既有分区中 {purged:,} 行非白名单数据", flush=True)
-    return written
+    if stats["purged"]:
+        print(f"    🧹 按 purge=True 清除 {stats['purged']:,} 行域外数据", flush=True)
+    if report is not None:
+        report.update(stats)
+    return stats["written"]
 
 
 def run(data_dir: Path, kind: str, dry_run: bool) -> None:
@@ -382,7 +505,10 @@ def run(data_dir: Path, kind: str, dry_run: bool) -> None:
 
     total_rows = sum(len(v) for v in by_day.values())
     print(f"[{kind}] 取回 {total_rows:,} 行, 覆盖 {len(by_day)} 天, 失败 {fails}")
-    n = write_into(data_dir, table, by_day, dry_run, allowed=syms)
+    n = write_into(
+        data_dir, table, by_day, dry_run, allowed=syms,
+        keep_symbols=etf_dim_symbols(data_dir),
+    )
     print(f"[{kind}] {'[dry-run] ' if dry_run else ''}写入 {table} 后共 {n:,} 行")
 
 

@@ -60,14 +60,31 @@ def financial_status(request: Request):
 
     fs = getattr(request.app.state, "financial_scheduler", None)
     last_sync = fs.last_sync if fs else {}
+    syncing = bool(fs and fs.is_syncing)
+
+    # 三态（M8）：capable(available) / scheduled / landed。
+    # 只有磁盘里真有行才算 landed —— 能力可用但从未同步时，
+    # 前端要能区分「没权限」「没跑过」「源返回空」，而不是看到一个空页面。
+    landed = any(item["rows"] > 0 for item in tables.values())
+    if landed:
+        reason = None
+    elif syncing:
+        reason = "syncing"
+    elif not last_sync:
+        reason = "never_pulled"
+    else:
+        reason = "empty_source"
 
     return {
         "available": True,
         "tables": tables,
         "last_sync": last_sync,
+        "landed": landed,
+        "reason": reason,
+        "schedule": "auto" if fs and fs._running else "manual",
         # 服务端是否正在同步(手动触发)——前端据此显示"同步中"并防重复点击,
         # 且刷新页面后仍能正确反映服务端状态。
-        "syncing": bool(fs and fs.is_syncing),
+        "syncing": syncing,
     }
 
 

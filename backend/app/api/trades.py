@@ -26,7 +26,6 @@ LGDB 直连会**间歇性返回空 body**（与 s10_premium 同一问题，实�
 from __future__ import annotations
 
 import logging
-import time
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -34,7 +33,7 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, Query
 
-from app.services.lgdb_endpoint import LGDB_URL
+from app.services import lgdb_fetch
 
 logger = logging.getLogger(__name__)
 
@@ -59,50 +58,12 @@ TRADE_ACTIONS = BUY_ACTIONS + SELL_ACTIONS + ("通用回购逆回", "通用回�
 
 
 def _lgdb_keys(client: httpx.Client, table: str, *, attempts: int = 3) -> list | None:
-    """LGDB keys（带重试，见模块 docstring）。"""
-    last: Exception | None = None
-    for i in range(attempts):
-        try:
-            r = client.get(
-                LGDB_URL, params={"cmd": "keys", "t": table, "json": "1"}, timeout=15.0
-            )
-            r.raise_for_status()
-            if not r.text.strip():
-                last = ValueError("empty body")
-                continue
-            v = r.json()
-            if isinstance(v, list) and v:
-                return v
-            last = ValueError(f"unexpected payload: {str(v)[:60]}")
-        except Exception as e:  # noqa: BLE001
-            last = e
-        if i + 1 < attempts:
-            time.sleep(0.12 * (i + 1))
-    logger.warning("LGDB keys %s failed after %d attempts: %s", table, attempts, last)
-    return None
+    """LGDB keys（空 body 按 2s/5s/10s 退避，见 `services/lgdb_fetch.py`）。"""
+    return lgdb_fetch.keys(client, table, timeout=15.0, attempts=attempts)
 
 
 def _lgdb_get(client: httpx.Client, key: str, *, attempts: int = 3) -> dict | None:
-    last: Exception | None = None
-    for i in range(attempts):
-        try:
-            r = client.get(
-                LGDB_URL, params={"cmd": "get", "t": key, "json": "1"}, timeout=15.0
-            )
-            r.raise_for_status()
-            if not r.text.strip():
-                last = ValueError("empty body")
-                continue
-            v = r.json()
-            if isinstance(v, list):
-                v = v[0] if v else None
-            return v if isinstance(v, dict) else None
-        except Exception as e:  # noqa: BLE001
-            last = e
-        if i + 1 < attempts:
-            time.sleep(0.12 * (i + 1))
-    logger.warning("LGDB get %s failed: %s", key, last)
-    return None
+    return lgdb_fetch.get(client, key, timeout=15.0, attempts=attempts)
 
 
 def _parse_key(key: str) -> tuple[str, str] | None:

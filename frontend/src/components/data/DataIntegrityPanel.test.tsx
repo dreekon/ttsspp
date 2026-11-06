@@ -97,6 +97,35 @@ it('待核实日期不会显示已通过或提供自动修补', async () => {
   expect(host.textContent).not.toContain('修补已确认问题')
 })
 
+it('已登记缺口标注来源且不提供修补', async () => {
+  vi.mocked(api.dataIntegrity).mockResolvedValue({ report: {
+    ...report, status: 'accepted', repairable_count: 0, accepted_count: 1,
+    issues: [{
+      ...report.issues[0], kind: 'symbol_regression', kind_label: '较前一交易日少品种',
+      repairable: false, accepted: true, known_gap: 'etf-lof-sparse-2026-10-30',
+    }],
+  } })
+  await render()
+  expect(host.textContent).toContain('已登记的已知缺口')
+  expect(host.textContent).toContain('etf-lof-sparse-2026-10-30')
+  expect(host.textContent).not.toContain('修补已确认问题')
+})
+
+it('超出修复窗口的历史观测只报告, 不显示为待处理', async () => {
+  vi.mocked(api.dataIntegrity).mockResolvedValue({ report: {
+    ...report, status: 'observed', repairable_count: 0, report_only_count: 1,
+    issues: [{
+      ...report.issues[0], kind: 'symbol_regression', kind_label: '较前一交易日少品种',
+      repairable: false, report_only: true,
+    }],
+  } })
+  await render()
+  expect(host.textContent).toContain('历史观测仅报告')
+  expect(host.textContent).toContain('仅报告')
+  expect(host.textContent).not.toContain('个待处理分区')
+  expect(host.textContent).not.toContain('修补已确认问题')
+})
+
 it('自检任务失败时在弹窗中显示原因, 运行期间禁用重复操作', async () => {
   vi.mocked(api.dataIntegrity).mockResolvedValue({ report: null })
   await render()

@@ -56,9 +56,11 @@ eltdx（通达信直连）能接，但它**不是**又一条「日K/分钟K/实�
 > 即板块成员当日涨跌幅，**不读涨停原因**。所以涨停原因是**纯新增维度**，不能当修复项。
 
 **B. 市场涨跌家数 + 最热概念**：`include_summary=True` 的 `summary` 单元素 tuple：
-`N002` 上涨 / `N003` 下跌 / `N004` 涨停 / `N005` 跌停 / `N006` 炸板 / `N007`,`N008` 成交额 /
-`N009`+`N010` 最热概念及家数 / `N011`+`N012` 次热 / `N013`+`N014` 第三。
-2026-10-30 实测：涨 893 / 跌 4602 / 涨停 76 / 跌停 49 / 炸板 86，最热「机器人概念」7 家。
+`N002` 上涨 / `N003` 下跌 / **`N005` 收盘涨停 / `N006` 收盘跌停**；`N004` 语义未证实，
+不落库。`N007`,`N008` 成交额 / `N009`+`N010` 最热概念及家数 / `N011`+`N012` 次热 /
+`N013`+`N014` 第三。
+2026-10-30 实测：涨 893 / 跌 4602 / 收盘涨停 49 / 收盘跌停 86，最热「机器人概念」7 家；
+炸板 32 由明细 `limit_type==3` 派生，不是 summary 字段。
 
 **C. 财务三表原始科目**：`f10.finance_report(code, report_type)`
 - 只有 `'zcfzb'`（资产负债 71 列 103 期）、`'lyb'`（**利润表必须传 lyb 不是 lrb**，35 列 104 期）、`'xjllb'`（现金流 69 列 100 期）有数据；
@@ -147,7 +149,7 @@ eltdx（通达信直连）能接，但它**不是**又一条「日K/分钟K/实�
 eltdx (原生 .so, trading venv)
       │  import
       ▼
-scripts/ops/eltdx_gateway.py  ──►  FastAPI 127.0.0.1:8765   （trading venv 起，launchd 常驻）
+scripts/ops/eltdx_gateway.py  ──►  FastAPI 127.0.0.1:8775   （trading venv 起，launchd 常驻）
       │  自己写的扁平端点（不是原生 /rpc 反射）
       ▼
 HTTP
@@ -191,6 +193,11 @@ eltdx 只在一个「外面」的进程里活着，backend 看到的始终是 HT
 >   会被推断成 `Null` 类型，遇到真实值时整批抛 `ComputeError`。回补 2516 个交易日
 >   有 11 天因此丢批。修复：`infer_schema_length=None`。回归测试
 >   `backend/tests/test_ext_sparse_column_schema.py`。
+> - ⚠️ **原始 summary 必须留档（M11，2026-11-06）**：上游同一日期两次调用
+>   `N010/N012/N014` 会返回 34/16/34 与 17/8/17，只落派生列就无法复盘。
+>   网关现在把 `N002~N014` 原值追加到 `data/eltdx_raw/<kind>/<date>.jsonl`
+>   （带 `fetched_at+08:00`、行数、派生行；同日多次调用不覆盖）。
+>   目录可用 `TSP_ELTDX_RAW_DIR` 覆盖，写失败只告警不影响取数。
 
 ### P0 — 网关与「涨停原因/市场情绪」扩展表（核心价值）✅ 已完成
 
@@ -353,8 +360,8 @@ ext_data 就是 TSP 官方的「非行情类数据落库」通道，**不做第�
 
 ## 8. 验证标准（怎么算做完）
 
-- `curl http://127.0.0.1:8765/health` → `{"ok": true}`
-- `curl "http://127.0.0.1:8765/limit-board?date=20261030"` → 161 行，`limit_type` 分布 82/47/32
+- `curl http://127.0.0.1:8775/health` → `{"ok": true}`
+- `curl "http://127.0.0.1:8775/limit-board?date=20261030"` → 161 行，`limit_type` 分布 82/47/32
 - `data/ext_data/ext_limit_board/timeseries/date=2026-10-30/` 存在且行数 161
 - `pytest backend/tests/test_eltdx_gateway_contract.py -q` 全绿（无网络）
 - `POST /api/settings/data-sources/reload` 后 eltdx 出现在源列表且 `available=true`

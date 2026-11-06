@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import date, datetime
 from datetime import time as dt_time
@@ -41,6 +42,7 @@ from app.market_time import CN_TZ, cn_today
 from app.parquet import scan_enriched_parquet
 from app.polars_guard import guarded_collect
 from app.services.minute_adjust import apply_minute_adjustment, minute_basis_is_raw
+from app.services.schema_registry import TABLES, normalize_frame
 from app.startup_diagnostics import startup_phase
 
 logger = logging.getLogger(__name__)
@@ -447,6 +449,9 @@ class KlineRepository:
         # 序列化 parquet 分区的读-改-写: 实时轮询线程、手动 refresh、盘后管道
         # 可能并发 merge/flush 同一分区文件, 无锁会互相覆盖丢数据
         self._write_lock = threading.Lock()
+        # 自选/详情定向补齐的最新行。只供展示回退，不能混入全市场当日策略快照。
+        self._prepared_daily_lock = threading.Lock()
+        self._prepared_daily: OrderedDict = OrderedDict()
 
         # ---- Polars 缓存 ----
         self._enriched_cache: pl.DataFrame | None = None       # 最新一天 (~5500行)
@@ -661,6 +666,8 @@ class KlineRepository:
         导致内存里的旧缓存残留 (clear 数据后看板仍显示旧数据的根因)。
         本方法无条件清空, 供清除数据/重置场景调用。
         """
+        with self._prepared_daily_lock:
+            self._prepared_daily.clear()
         self._enriched_cache = None
         self._enriched_cache_date = None
         self._enriched_history_cache = None
@@ -1413,6 +1420,38 @@ class KlineRepository:
                 return pl.DataFrame(), self._index_enriched_cache_date
             return self._index_enriched_cache, self._index_enriched_cache_date
         return pl.DataFrame(), None
+
+    def remember_prepared_daily(self, asset_type: str, frame: pl.DataFrame) -> None:
+        """保留定向补齐的最新展示行，按已有 generation 验证有效性。"""
+        if frame.is_empty():
+            return
+        snapshot = self.get_enriched_generation_snapshot(asset_type)
+        latest = frame.sort("date").unique(subset=["symbol"], keep="last")
+        with self._prepared_daily_lock:
+            for part in latest.partition_by("symbol"):
+                key = (asset_type, part["symbol"][0])
+                day = part["date"][0]
+                self._prepared_daily[key] = (day, snapshot.through(day), part)
+                self._prepared_daily.move_to_end(key)
+            while len(self._prepared_daily) > 1024:
+                self._prepared_daily.popitem(last=False)
+
+    def get_prepared_daily(self, asset_type: str, symbols: list[str]) -> pl.DataFrame:
+        """热路径仅读有界快照与版本标记，不扫描历史文件或访问上游。"""
+        snapshot = self.get_enriched_generation_snapshot(asset_type)
+        parts = []
+        with self._prepared_daily_lock:
+            for symbol in symbols:
+                key = (asset_type, symbol)
+                entry = self._prepared_daily.get(key)
+                if entry is None:
+                    continue
+                day, version, frame = entry
+                if snapshot.through(day) != version:
+                    del self._prepared_daily[key]
+                else:
+                    parts.append(frame)
+        return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
 
     def get_enriched_history(self, target_date: date, lookback_days: int) -> pl.DataFrame | None:
         """返回预计算的 enriched 历史数据 (仅 lookback 范围, 不含 warmup)。
@@ -2486,6 +2525,9 @@ class KlineRepository:
         ).sort(["symbol", "date"])
         if merged.is_empty():
             raise ValueError("清理后整日日K为空, 需要完整日K数据, 原数据保持不变")
+        table = daily_dirname(asset_type)
+        if table in TABLES:
+            merged = normalize_frame(table, merged)
         with self._write_lock:
             if {p: self._partition_fingerprint(p) for p in part.glob("*.parquet")} != fingerprints:
                 raise ValueError("日K在修补期间发生变化, 请重新自检")
@@ -2752,8 +2794,21 @@ class KlineRepository:
         df.write_parquet(tmp)
         replace_with_retry(tmp, out)
 
+    @staticmethod
+    def _read_partition_quietly(out: Path) -> pl.DataFrame | None:
+        """读现存分区, 不存在/读坏都返回 None (守卫不能成为写入的失败点)。"""
+        if not out.exists():
+            return None
+        try:
+            return pl.read_parquet(out)
+        except Exception as e:  # noqa: BLE001 — 坏分区另由 data_integrity 处理
+            logger.warning("读取现有分区失败, 本跳过覆盖守卫 %s: %s", out, e)
+            return None
+
     def _write_daily_partition(self, df: pl.DataFrame, table: str) -> None:
         """按 date 分区写入 parquet，每个日期一个文件，支持 merge-upsert。"""
+        if table in TABLES:
+            df = normalize_frame(table, df)
         base = self.store.data_dir / table
         generation_asset = {
             "kline_daily_enriched": "stock",
@@ -2801,9 +2856,32 @@ class KlineRepository:
         def _merge(existing: pl.DataFrame) -> pl.DataFrame:
             if existing.is_empty():
                 return incoming.sort(["symbol", "date"])
-            return pl.concat([existing, incoming], how="diagonal_relaxed").unique(
+            merged = pl.concat([existing, incoming], how="diagonal_relaxed").unique(
                 subset=["symbol", "date"], keep="last"
-            ).sort(["symbol", "date"])
+            )
+            # 新写入帧可能没有 source/quote_ts（例如只更新价格/成交量的补数帧）。
+            # upsert 后 null 不应把已有溯源/行情时间戳抹掉；新行仍保持 null。
+            preserve = [
+                column for column in ("source", "quote_ts")
+                if column in existing.columns and column in merged.columns
+            ]
+            if preserve:
+                old_meta = (
+                    existing.select(["symbol", "date", *preserve])
+                    .unique(subset=["symbol", "date"], keep="last")
+                    .rename({column: f"__old_{column}" for column in preserve})
+                )
+                merged = (
+                    merged.join(old_meta, on=["symbol", "date"], how="left")
+                    .with_columns(
+                        *[
+                            pl.coalesce([column, f"__old_{column}"]).alias(column)
+                            for column in preserve
+                        ]
+                    )
+                    .drop([f"__old_{column}" for column in preserve])
+                )
+            return merged.sort(["symbol", "date"])
 
         for _ in range(retries):
             existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
@@ -2856,6 +2934,7 @@ class KlineRepository:
         }.get(asset_type)
         if not table:
             return
+        df = normalize_frame(table, df)
         base = self.store.data_dir / table
         dt = df["date"][0]
         ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
@@ -2937,7 +3016,13 @@ class KlineRepository:
         self.flush_live_daily_asset("stock", df)
 
     def flush_live_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
-        """覆写当天指定资产日K分区 (实时行情落盘, 非merge)。"""
+        """覆写当天指定资产日K分区 (实时行情落盘, 非merge)。
+
+        这是**整分区替换**, 唯一会"少一只就真少一只"的日K写路径 (merge-upsert 的
+        `append_*_daily` 不会)。2026-11-04 `kline_etf_daily` 从 2176 只掉到 2109 只
+        且丢了 source 列, 就是这个语义造成的 —— 所以这里加写入前的品种守卫:
+        新帧若比现存分区少超过容差, 拒绝覆写并告警, 保住更全的那份。
+        """
         if df.is_empty() or "date" not in df.columns:
             return
         table = {
@@ -2947,14 +3032,27 @@ class KlineRepository:
         }.get(asset_type)
         if not table:
             return
+        df = normalize_frame(table, df)
         base = self.store.data_dir / table
         dt = df["date"][0]
         ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
         out = base / f"date={ds}" / "part.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
-        # 覆写语义: 排序在锁外, 锁内只做原子替换。
+        # 覆写语义: 排序在锁外, 锁内只做守卫判定 + 原子替换。
         df_sorted = df.sort(["symbol", "date"])
         with self._write_lock:
+            existing = self._read_partition_quietly(out)
+            if existing is not None:
+                from app.services.daily_partition_audit import partition_regression
+
+                reason = partition_regression(existing, df_sorted)
+                if reason:
+                    logger.error(
+                        "flush_live_daily_asset 拒绝覆写 %s date=%s: %s —— "
+                        "保留现有分区, 丢弃本轮覆盖不全的帧",
+                        table, ds, reason,
+                    )
+                    return
             self._atomic_write_parquet(df_sorted, out)
 
     def flush_live_enriched(self, df: pl.DataFrame) -> None:
@@ -2982,6 +3080,8 @@ class KlineRepository:
         from app.indicators.pipeline import ENRICHED_STORAGE_COLS
         storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
         df_storage = df.select(storage_cols).sort(["symbol"])
+        if table in TABLES:
+            df_storage = normalize_frame(table, df_storage)
         base = self.store.data_dir / table
         ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
         out = base / f"date={ds}" / "part.parquet"

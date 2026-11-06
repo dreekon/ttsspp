@@ -154,6 +154,111 @@ def calendar():
     return opens[-400:]
 
 
+def schema_contract():
+    """H1~H4 的事实：全部复用 schema_audit / data_health，不另写扫描逻辑。"""
+    sys.path.insert(0, os.path.join(root, "backend"))
+    from pathlib import Path
+
+    from app.services import data_health
+    from app.services.schema_audit import audit_tables
+    from app.services.schema_registry import TABLES
+
+    data_dir = Path(data)
+
+    def has_parquet(rel):
+        base = os.path.join(data, rel)
+        for _dirpath, _dirnames, filenames in os.walk(base):
+            if any(f.endswith(".parquet") for f in filenames):
+                return True
+        return False
+
+    # H1: registry 登记的表必须在磁盘上有 parquet；反向只汇报不判错
+    #     （registry 有意只登记核心表，depth5/paper 等不在其中）。
+    # 备份/缓存/隐藏目录不是「表」，不参与反查。
+    ignored = {
+        "cache", "backup-staging", "user_data", "data_sources",
+        "pipeline_state", "job_store", "logs", "archive",
+        "ext_data",  # 容器目录，6 张 ext 表各自在内层
+    }
+    registry = sorted(TABLES)
+    registry_missing = [t for t in registry if not has_parquet(t)]
+    disk_tables = [
+        n for n in sorted(os.listdir(data))
+        if not n.startswith(".") and n not in ignored and has_parquet(n)
+    ]
+    unregistered = [t for t in disk_tables if t not in set(registry)]
+
+    # H2: 最近 5 个分区是否含契约必需列（顺序漂移只算告警）。
+    audit = audit_tables(data_dir, registry, last=5, scan_all=False)
+    h2_missing, h2_order = {}, {}
+    for table, item in audit["tables"].items():
+        recent = item.get("recent") or {}
+        missing, order = set(), False
+        for variant in recent.get("drift") or []:
+            missing.update(variant.get("missing") or [])
+            if not variant.get("order_ok", True):
+                order = True
+        if missing:
+            h2_missing[table] = sorted(missing)
+        if order:
+            h2_order[table] = True
+
+    # H3: 最新分区不得比上一分区少列（列被裁掉是写路径回归的典型症状）。
+    h3_lost = {}
+    for table in registry:
+        base = os.path.join(data, table)
+        if not os.path.isdir(base):
+            continue
+        days = sorted(
+            d for d in os.listdir(base)
+            if d.startswith("date=")
+            and os.path.isfile(os.path.join(base, d, "part.parquet"))
+        )
+        if len(days) < 2:
+            continue
+
+        def cols(day):
+            path = os.path.join(base, day, "part.parquet")
+            return [f.name for f in pq.ParquetFile(path).schema_arrow]
+
+        prev, last = days[-2], days[-1]
+        lost = sorted(set(cols(prev)) - set(cols(last)))
+        if lost:
+            h3_lost[table] = {"prev": prev[5:], "last": last[5:], "lost": lost}
+
+    # H4: 跨表 symbol 覆盖差集（日K vs enriched / ext，日K vs 维表）。
+    snap = data_health.health_snapshot(data_dir)
+    interesting = {"symbol_boundary", "ext_symbol_boundary", "outside_dimension",
+                   "ext_coverage", "no_common_date"}
+    families = {}
+    for name, item in (snap.get("families") or {}).items():
+        issues = []
+        for issue in (item.get("consistency") or {}).get("issues") or []:
+            if issue.get("kind") not in interesting:
+                continue
+            issues.append({
+                k: issue[k]
+                for k in ("kind", "table", "date", "left", "right",
+                          "left_only", "right_only", "count", "ratio")
+                if k in issue
+            })
+        families[name] = {"status": item.get("status"), "issues": issues}
+
+    return {
+        "ok": True,
+        "h1": {
+            "registry": len(registry),
+            "registry_missing": registry_missing,
+            "unregistered_count": len(unregistered),
+            "unregistered": unregistered[:20],
+        },
+        "h2": {"missing": h2_missing, "order_drift": sorted(h2_order)},
+        "h3": h3_lost,
+        "h4": {"status": snap.get("status"), "coverage_ratio": snap.get("coverage_ratio"),
+               "families": families},
+    }
+
+
 def main():
     facts = {"ok": True, "partitions": {}, "errors": {}}
     for key, rel in (
@@ -186,6 +291,10 @@ def main():
                                "enriched_symbols": []}
 
     facts["calendar_open_dates"] = calendar()
+    try:
+        facts["schema_contract"] = schema_contract()
+    except Exception:
+        facts["schema_contract"] = {"ok": False, "error": traceback.format_exc(limit=3)}
     print(json.dumps(facts, ensure_ascii=False))
 
 
@@ -1256,6 +1365,81 @@ def check_g2(ctx: Ctx) -> None:
 
 
 # ---------------------------------------------------------------------------
+# H 契约漂移四查（复用 schema_audit / data_health 的事实）
+# ---------------------------------------------------------------------------
+def _schema_contract(ctx: Ctx) -> Dict[str, Any]:
+    contract = _facts(ctx).get("schema_contract") or {}
+    if not contract.get("ok"):
+        raise AssertionError("schema 探测失败: %s" % (
+            str(contract.get("error") or "missing")[:300]
+        ))
+    return contract
+
+
+@check("H1 契约表集合")
+def check_h1(ctx: Ctx) -> None:
+    """registry 登记的表必须在磁盘有 parquet；未登记表只汇报。"""
+    h1 = _schema_contract(ctx)["h1"]
+    if h1["registry_missing"]:
+        raise AssertionError("registry 登记但磁盘无分区: %s" % (
+            ", ".join(h1["registry_missing"])
+        ))
+    ctx.note("registry %d 张表齐全" % h1["registry"])
+    if h1["unregistered_count"]:
+        ctx.warn("%d 张磁盘表未登记 registry: %s" % (
+            h1["unregistered_count"], ", ".join(h1["unregistered"]),
+        ))
+
+
+@check("H2 最近分区必需列")
+def check_h2(ctx: Ctx) -> None:
+    h2 = _schema_contract(ctx)["h2"]
+    if h2["missing"]:
+        raise AssertionError("最近 5 个分区缺必需列: %s" % (
+            "; ".join("%s 缺 %s" % (t, ",".join(cols))
+                      for t, cols in sorted(h2["missing"].items()))
+        ))
+    if h2["order_drift"]:
+        ctx.warn("列序漂移（按名读取不影响功能）: %s" % ", ".join(h2["order_drift"]))
+    else:
+        ctx.note("最近 5 个分区列齐全")
+
+
+@check("H3 列集合不倒退")
+def check_h3(ctx: Ctx) -> None:
+    h3 = _schema_contract(ctx)["h3"]
+    if h3:
+        raise AssertionError("最新分区比上一分区少列: %s" % (
+            "; ".join("%s %s→%s 丢 %s" % (
+                t, v["prev"], v["last"], ",".join(v["lost"]))
+                for t, v in sorted(h3.items()))
+        ))
+    ctx.note("最新分区未丢列")
+
+
+@check("H4 跨表 symbol 覆盖")
+def check_h4(ctx: Ctx) -> None:
+    h4 = _schema_contract(ctx)["h4"]
+    hard, soft = [], []
+    for family, item in sorted(h4["families"].items()):
+        for issue in item["issues"]:
+            kind = issue["kind"]
+            text = "%s/%s" % (family, kind)
+            if issue.get("left_only") is not None:
+                text += "(左 %s / 右 %s)" % (issue["left_only"], issue["right_only"])
+            if issue.get("count") is not None:
+                text += "(%d 只)" % issue["count"]
+            # daily 与 enriched 必须完全一致、日K不得出现维表外品种 → 硬失败。
+            # daily 与 ext 的差集是**源覆盖缺口**（已在 known-gaps/待办登记），只告警。
+            (hard if kind in {"symbol_boundary", "outside_dimension"} else soft).append(text)
+    if soft:
+        ctx.warn("覆盖类问题: %s" % " | ".join(soft))
+    if hard:
+        raise AssertionError("跨表 symbol 边界不一致: %s" % " | ".join(hard))
+    ctx.note("三族覆盖 %.1f%%" % (float(h4.get("coverage_ratio") or 0) * 100))
+
+
+# ---------------------------------------------------------------------------
 # 运行器
 # ---------------------------------------------------------------------------
 def _run_check(ctx: Ctx, fn) -> Tuple[str, str, List[str], List[str]]:
@@ -1411,6 +1595,36 @@ def run_self_test() -> int:
         {"date": non_trading_iso, "rows": 100},
     ]
 
+    # H1~H4：分别注入「registry 缺表 / 分区缺列 / 丢列 / 跨表边界不一致」。
+    def fake_contract(**patch):
+        fake = copy.deepcopy(base_facts)
+        contract = copy.deepcopy(fake.get("schema_contract") or {})
+        contract["ok"] = True
+        contract.update(patch)
+        fake["schema_contract"] = contract
+        return fake
+
+    h_fail_h1 = fake_contract(h1={
+        "registry": 19,
+        "registry_missing": ["kline_fund_daily"],
+        "unregistered_count": 0,
+        "unregistered": [],
+    })
+    h_fail_h2 = fake_contract(h2={
+        "missing": {"kline_daily": ["quote_ts"]},
+        "order_drift": [],
+    })
+    h_fail_h3 = fake_contract(h3={
+        "kline_daily": {"prev": "2026-11-05", "last": "2026-11-06", "lost": ["amount"]},
+    })
+    h_fail_h4 = fake_contract(h4={
+        "status": "red",
+        "coverage_ratio": 0.9,
+        "families": {"stock": {"status": "red", "issues": [
+            {"kind": "symbol_boundary", "left_only": 5, "right_only": 0},
+        ]}},
+    })
+
     # C6：境内 code 停在 prev2（< prev），跨境全部停在 prev（达标）。
     domestic = [code for code in nav_codes if code not in CROSS_BORDER_CODES]
     domestic_target = (
@@ -1485,6 +1699,10 @@ def run_self_test() -> int:
         ("F5 内存", {"mem_used_pct": 95.0}, "fail", base_facts),
         ("G1 数据源路由", {"prefs_path": fake_prefs}, "fail", base_facts),
         ("G2 ETF 维表规模", {"etf_expected_count": etf_actual + 1}, "warn", base_facts),
+        ("H1 契约表集合", {}, "fail", h_fail_h1),
+        ("H2 最近分区必需列", {}, "fail", h_fail_h2),
+        ("H3 列集合不倒退", {}, "fail", h_fail_h3),
+        ("H4 跨表 symbol 覆盖", {}, "fail", h_fail_h4),
         ("A1 TSP 面板", {"url_8888": html_url}, "fail", base_facts),
         ("A1 TSP 面板", {"url_8888": json_url}, "fail", base_facts),
         ("A2 LGDB 桥", {"url_bridge": json_url}, "fail", base_facts),

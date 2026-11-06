@@ -152,9 +152,10 @@ _TABLE_TTLS = {
     for name in (
         "daily", "enriched", "index_daily", "index_enriched", "index_instruments",
         "etf_daily", "etf_enriched", "etf_instruments", "minute", "adj_factor",
-        "instruments", "financials",
+        "instruments", "financials", "health",
     )
 }
+_TABLE_TTLS["health"] = 60.0
 _status_cache = DataStatusCache({**_TABLE_TTLS, "storage": 60.0, "last_runs": float("inf")})
 
 
@@ -274,13 +275,17 @@ def _safe_aggregate_daily(repo, view: str = "kline_daily") -> dict | None:
     if rng is None:
         return None
 
-    symbols = _count_instruments_symbols(repo)
+    expected_set, denominator = _family_denominator(repo, "stock")
+    covered = _covered_symbols(daily_dir, expected_set)
 
     return {
         "rows": 0,
         "earliest_date": rng[0],
         "latest_date": rng[1],
-        "symbols_covered": symbols,
+        # covered / expected 与 data_health 使用同一可交易分母，避免页面和
+        # 健康快照给出两个答案。
+        "symbols_covered": covered if covered is not None else len(expected_set),
+        **_denominator_fields(expected_set, denominator),
         "trading_days": _trading_days_from_partitions(daily_dir),
     }
 
@@ -318,16 +323,66 @@ def _safe_aggregate_enriched(repo) -> dict | None:
         except Exception:  # noqa: BLE001
             pass
 
-    symbols = _count_instruments_symbols(repo)
+    expected_set, denominator = _family_denominator(repo, "stock")
+    covered = _covered_symbols(enriched_dir, expected_set)
 
     return {
         "rows": 0,
         "fields": fields,
         "earliest_date": rng[0],
         "latest_date": rng[1],
-        "symbols_covered": symbols,
+        "symbols_covered": covered if covered is not None else len(expected_set),
+        **_denominator_fields(expected_set, denominator),
         "trading_days": _trading_days_from_partitions(enriched_dir),
     }
+
+
+def _latest_partition_symbols(table_dir: Path) -> set[str] | None:
+    """最新 date= 分区里实际落盘的 symbol 集合（只读一列，毫秒级）。
+
+    只读一列而不是整表：与 `_safe_aggregate_daily` 的「零数据扫描」原则一致，
+    单分区 ~5500 行，耗时可忽略。
+    """
+    import polars as pl
+
+    latest: Path | None = None
+    for d in sorted(table_dir.iterdir()):
+        if d.is_dir() and d.name.startswith("date=") and len(d.name) == 15:
+            latest = d
+    if latest is None:
+        return None
+    candidates = sorted(latest.glob("*.parquet"))
+    if not candidates:
+        return None
+    try:
+        col = pl.read_parquet(candidates[0], columns=["symbol"]).get_column("symbol")
+        return set(col.cast(pl.Utf8).to_list())
+    except Exception:  # noqa: BLE001 — 统计失败不得让 status 接口 500
+        return None
+
+
+def _family_denominator(repo, family: str) -> tuple[set[str], dict]:
+    """维表可交易分母，与 `data_health.expected_symbols` 同源。"""
+    from app.services.data_health import expected_symbols
+
+    return expected_symbols(repo.store.data_dir, family)
+
+
+def _denominator_fields(expected: set[str], denominator: dict) -> dict:
+    """统一的 denominators 字段；保留裸维表数与排除数便于核查。"""
+    return {
+        "symbols_expected": len(expected),
+        "symbols_raw_expected": denominator["raw"],
+        "symbols_excluded": denominator["excluded"],
+    }
+
+
+def _covered_symbols(table_dir: Path, expected: set[str]) -> int | None:
+    """最新分区中仍属于可交易分母的标的数。"""
+    symbols = _latest_partition_symbols(table_dir)
+    if symbols is None:
+        return None
+    return len(symbols & expected) if expected else len(symbols)
 
 
 def _count_instruments_symbols(repo) -> int:
@@ -481,11 +536,21 @@ def _safe_aggregate_etf_daily(repo) -> dict | None:
             logger.debug("aggregate etf daily fallback failed: %s", e)
             continue
         if row and row[0]:
+            # symbols_covered 原来是 count(DISTINCT symbol) over 全表 = 历史并集
+            # （实测 11-05 报 2203，当日实际只有 2182），与股票日K口径不一致。
+            # 改成最新分区实际落盘数，并使用与 data_health 相同的可交易分母。
+            expected_set, denominator = _family_denominator(repo, "etf")
+            covered = _covered_symbols(
+                repo.store.data_dir / "kline_etf_daily", expected_set
+            )
             return {
                 "rows": int(row[0]),
                 "earliest_date": str(row[1]) if row[1] else None,
                 "latest_date": str(row[2]) if row[2] else None,
-                "symbols_covered": int(row[3] or 0),
+                "symbols_covered": (
+                    covered if covered is not None else len(expected_set)
+                ),
+                **_denominator_fields(expected_set, denominator),
                 "trading_days": int(row[4] or 0),
             }
     return None
@@ -585,6 +650,13 @@ def _safe_aggregate_financials(repo) -> dict | None:
         "rows": total_rows,
         "tables": tables_info,
     }
+
+
+def _safe_aggregate_health(repo) -> dict | None:
+    """覆盖 / 新鲜度 / schema / 跨表一致性快照（只读）。"""
+    from app.services.data_health import health_snapshot
+
+    return health_snapshot(repo.store.data_dir)
 
 
 def _scan_dir_stats(dirpath: Path) -> tuple[int, float]:
@@ -733,6 +805,7 @@ async def status(request: Request) -> dict:
         "adj_factor": _safe_aggregate_adj_factor,
         "instruments": _safe_aggregate_instruments,
         "financials": _safe_aggregate_financials,
+        "health": _safe_aggregate_health,
     }
     loaders = {name: lambda fetch=fetch: fetch(repo) for name, fetch in aggregates.items()}
     loaders["storage"] = lambda: _compute_storage(repo.store.data_dir)
@@ -741,9 +814,15 @@ async def status(request: Request) -> dict:
     last_runs = snapshot.pop("last_runs") or {
         "last_instruments_run": None, "last_pipeline_run": None,
     }
+    health = snapshot.pop("health", None)
     return {
         **snapshot,
         **last_runs,
+        "health": health,
+        "coverage_ratio": (health or {}).get("coverage_ratio"),
+        "schema_ok": (health or {}).get("schema_ok"),
+        "consistency_ok": (health or {}).get("consistency_ok"),
+        "status": (health or {}).get("status"),
         "next_instruments_run": _next_cron_run(scheduler, "pre_market_instruments"),
         "next_pipeline_run": _next_cron_run(scheduler, "daily_pipeline"),
         "checked_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),

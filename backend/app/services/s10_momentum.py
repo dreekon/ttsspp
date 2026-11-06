@@ -26,7 +26,7 @@ from datetime import date, datetime, timedelta
 
 import httpx
 
-from app.services.lgdb_endpoint import LGDB_URL
+from app.services import lgdb_fetch
 from app.services.symbol_codec import symbol_from_bare
 
 logger = logging.getLogger(__name__)
@@ -236,40 +236,27 @@ def _to_date(v) -> date | None:
 def _fetch_rows(code: str, *, attempts: int = 3) -> list[dict] | None:
     """LGDB `日k:<code>:*` → 升序日K行（只保留最近 KLINE_LIMIT 根）。
 
-    桥会间歇性返空 body / 非 JSON（同一请求连发几次随机跳），必须重试；
+    桥会**成簇**返空 body（同一请求连发几次随机跳），空 body 按 2s/5s/10s 退避，
+    见 `services/lgdb_fetch.py`；
     连续失败返回 None，由调用方把该标的的动量标为不可用，不伪造数值。
     """
     now = time.time()
     hit = _CACHE.get(code)
     if hit and now - hit[0] < _CACHE_TTL:
         return hit[1]
-    last: Exception | None = None
-    for i in range(attempts):
-        try:
-            r = httpx.get(LGDB_URL, params={"cmd": "vals", "t": f"日k:{code}:*", "json": "1"},
-                          timeout=15.0)
-            r.raise_for_status()
-            if not r.text.strip():
-                last = ValueError("empty body")
-                continue
-            rows = r.json()
-            if not isinstance(rows, list) or not rows:
-                last = ValueError(f"unexpected payload: {str(rows)[:60]}")
-                continue
-            rows = [x for x in rows if isinstance(x, dict) and x.get("close") is not None]
-            if not rows:
-                last = ValueError("no usable rows")
-                continue
-            rows.sort(key=lambda x: str(x.get("date") or ""))
-            rows = rows[-KLINE_LIMIT:]
-            _CACHE[code] = (now, rows)
-            return rows
-        except Exception as e:  # noqa: BLE001
-            last = e
-        if i + 1 < attempts:
-            time.sleep(0.12 * (i + 1))
-    logger.warning("S10 动量: LGDB 日k %s 读取失败 (%d 次): %s", code, attempts, last)
-    return None
+    with httpx.Client() as client:
+        rows = lgdb_fetch.vals(client, f"日k:{code}:*", timeout=15.0, attempts=attempts)
+    if not rows:
+        logger.warning("S10 动量: LGDB 日k %s 读取失败（%d 次）", code, attempts)
+        return None
+    rows = [x for x in rows if isinstance(x, dict) and x.get("close") is not None]
+    if not rows:
+        logger.warning("S10 动量: LGDB 日k %s 无可用行", code)
+        return None
+    rows.sort(key=lambda x: str(x.get("date") or ""))
+    rows = rows[-KLINE_LIMIT:]
+    _CACHE[code] = (now, rows)
+    return rows
 
 
 def _num(v) -> float:

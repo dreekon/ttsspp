@@ -14,6 +14,7 @@ import polars as pl
 
 from app.market_time import cn_today
 from app.services.fs_utils import atomic_write_parquet
+from app.services.instrument_status import apply_instrument_status
 from app.tickflow import client as tf_client
 from app.tickflow.client import get_client
 
@@ -110,6 +111,8 @@ def sync_instruments(data_dir: Path) -> int:
     if failed_exchanges:
         df = _merge_failed_exchanges(df, data_dir, failed_exchanges)
     df = _preserve_share_fields(df, data_dir)
+    df = _preserve_limit_prices(df, data_dir)
+    df = apply_instrument_status(data_dir, "stock", df)
     df = df.with_columns(pl.lit(cn_today()).alias("as_of"))
 
     out = data_dir / "instruments" / "instruments.parquet"
@@ -232,6 +235,52 @@ def _preserve_share_fields(df: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
             "instruments provider 缺 %s, 已逐行从历史维表补全 (首列非空 %d/%d)",
             "/".join(filled), restored, merged.height,
         )
+    return merged
+
+
+_LIMIT_FIELDS = ("limit_up", "limit_down")
+
+
+def _preserve_limit_prices(df: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
+    """同一交易日内保留已落库的权威涨跌停价。
+
+    免费档 `get_instruments` 的 limit_up/down 是历史值，`current_limits=False`
+    时本轮会写 null；而 eltdx 权威价由独立回补脚本写入。若不做同日保留，
+    次日盘前同步会把权威价整列冲掉。跨日不继承——涨跌停价每个交易日都会变。
+    """
+    available = [c for c in _LIMIT_FIELDS if c in df.columns]
+    if not available:
+        return df
+    path = data_dir / "instruments" / "instruments.parquet"
+    if not path.exists():
+        return df
+    try:
+        existing = pl.read_parquet(path)
+    except Exception as e:  # noqa: BLE001 — 补全失败不能阻断维表同步
+        logger.warning("instruments 历史维表读取失败, 无法保留同日涨跌停价: %s", e)
+        return df
+    if "symbol" not in existing.columns or "as_of" not in existing.columns:
+        return df
+    existing = existing.filter(
+        pl.col("as_of").cast(pl.Utf8) == pl.lit(cn_today().isoformat())
+    )
+    keep = ["symbol", *[c for c in available if c in existing.columns]]
+    if existing.is_empty() or len(keep) <= 1:
+        return df
+    merged = df.join(existing.select(keep), on="symbol", how="left", suffix="_prev")
+    filled: list[str] = []
+    for col in keep[1:]:
+        prev = f"{col}_prev"
+        if prev not in merged.columns:
+            continue
+        if merged[col].null_count() and merged[prev].is_not_null().any():
+            merged = merged.with_columns(
+                pl.coalesce(pl.col(col), pl.col(prev)).alias(col)
+            )
+            filled.append(col)
+    merged = merged.drop([f"{c}_prev" for c in keep[1:] if f"{c}_prev" in merged.columns])
+    if filled:
+        logger.info("instruments 保留同日权威涨跌停价: %s", "/".join(filled))
     return merged
 
 

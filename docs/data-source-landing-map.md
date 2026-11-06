@@ -7,7 +7,7 @@
 
 | 源 | 入口 | 触发时点 | 写哪些表 | 列 | 写入语义 |
 |---|---|---|---|---|---|
-| **fuyao**（扶摇 SDK） | `plugins/fuyao` | 19:00 管道 + **20:00–07:00 每小时重试** | `kline_daily` / `kline_etf_daily` / `kline_index_daily` + 三张 enriched | symbol/date/OHLCV/amount（ETF 无 `source` 列） | **merge-upsert**（只增不删） |
+| **fuyao**（扶摇 SDK） | `plugins/fuyao` | 19:00 管道 + **20:00–07:00 每小时重试** | `kline_daily` / `kline_etf_daily` / `kline_index_daily` + 三张 enriched | symbol/date/OHLCV/amount（fuyao 本身不写 `source` 值；ETF 的 `source` 由 gtimg 聚合/回补路径写入） | **merge-upsert**（只增不删） |
 | **fuyao**（同一 key） | `services/index_sync.py` | 同上 | `instruments` / `instruments_etf` / `adj_factor` / `adj_factor_etf` | 见 `data-structure.md` §二 | merge |
 | **fuyao** | ext 配置（`schedule_minutes=1440`） | 18:40 左右 | `ext_gn_ths`（概念）/ `ext_hy_ths`（行业） | symbol/code/股票代码/简称/所属概念或行业 | **snapshot 覆盖** |
 | **gtimg**（腾讯 `qt.gtimg.cn` / `ifzq.gtimg.cn`） | `services/intraday_persist.py`、`quote_service.py` | 盘中每 5 分钟（09:30–15:33）；收盘 15:31–15:33 落最终版 | `kline_minute` / `kline_etf_minute`（分钟）→ 聚合出 `kline_etf_daily`（带 `source=gtimg_agg`）；`quote_service` 还会 **覆写** `kline_daily` / `kline_etf_daily` 当日分区 | 分钟 6 列；聚合日K 9 列（含 `source`） | 分钟=merge；**日K 有覆写路径** |
@@ -45,7 +45,7 @@
 |---|---|---|
 | `kline_etf_daily` | gtimg（buffer 聚合，带 `source`）↔ fuyao（官方，无 `source`） | 11-04 分区确实是 2109 行/无 `source`（丢 87 只），但**归因已修正**：不是"fuyao 抹掉 gtimg"，现行代码里 append 是 merge、拿不掉品种也拿不掉列。见 §7.2 |
 | `kline_daily` | gtimg（`quote_service.flush_live_daily` **覆写**）↔ fuyao（merge） | 盘中覆写后靠 19:00 merge 修正；若 19:00 源不全，盘中残缺版会被当成收盘 |
-| `kline_index_daily` | fuyao（官方） | **无 `source` 列**，查来源那条判据不适用；且 11-05 只剩 8 行（丢 560），见 §7.4 |
+| `kline_index_daily` | fuyao（官方） | **无 `source` 列**，查来源那条判据不适用；曾观测到 11-05 只剩 8 行，后续恢复至 568 行，见 §7.4 |
 | `kline_minute` / `kline_etf_minute` | gtimg（盘中）↔ LGDB（回补） | 同一分钟可能被两源各写一次，靠 merge keep=last 决胜负（后写者赢） |
 | `kline_daily_enriched` / `kline_etf_enriched` | 盘中增量计算 ↔ 19:00 全量重算 | 盘中版指标基于不完整当日数据 |
 | `ext_gn_ths` / `ext_hy_ths` | fuyao snapshot | 整表覆盖，源挂一天就退回旧快照且无告警 |
@@ -84,7 +84,7 @@
 | 判据 | 判什么 | 能抓 |
 |---|---|---|
 | **品种覆盖** | 每日 symbol 数 ≥ 近 20 日中位数 × 95%，且 `source` 列存在 | 11-04（2109 vs 2176）、10-26/27/28/29 |
-| ✅ **品种差集（已落地）** | 相邻交易日 symbol 差集，丢 > 3 只即 REGRESSION | 实证发现 ETF **每天都在丢** 11–25 只（§7.3）、index 11-05 只剩 8 行（§7.4） |
+| ✅ **品种差集（已落地）** | 相邻交易日 symbol 差集，丢 > 3 只即 REGRESSION | 实证发现 ETF **每天都在丢** 11–25 只（§7.3）；index 曾出现 11-05 只剩 8 行（§7.4） |
 | ✅ **覆写前容量守卫（已落地）** | 整分区替换前比对现存分区行数/品种 | 直接拦住"少一只就真少一只"那一类 |
 | **双源共存** | `kline_etf_daily` 当日分区应同时有官方与 `gtimg_agg` 两种 source（除全官方日） | 兜底被覆盖 |
 | **回补后复查** | 19:00 与 02:00 各查一次（现在只有 16:30，那时官方还没跑） | 官方回补失败/残缺 |
@@ -135,7 +135,7 @@ kline_etf_daily 每日 lost: 19 22 11 24 15 15 96 25 16 22 13 17 16 87 15 …
 ### 7.4 `kline_index_daily` 同样在丢，而且更严重
 
 ```
-11-03 599 行 → 11-04 568 行(丢 31) → 11-05 只剩 8 行(丢 560)
+11-03 599 行 → 11-04 568 行(丢 31) → 11-05 曾只剩 8 行(丢 560)，后续恢复到 568 行
 ```
 
 指数表**没有 `source` 列**，原文档"看 source 列判断来源"这条对它不适用。

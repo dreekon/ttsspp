@@ -177,6 +177,75 @@ def polars_is_risk_warning_name(name: pl.Expr) -> pl.Expr:
     return name.fill_null("").str.to_uppercase().str.contains("ST", literal=True)
 
 
+def exchange_ref_close(close: float, pct_chg: float) -> float | None:
+    """交易所除权参考价（= pct_chg 的分母）。
+
+    **`pre_close` 不是这个值**：`kline_daily_ext.pre_close` 存的是「原始昨收」
+    （上一交易日未除权的收盘价），而 `pct_chg` 是交易所按「除权参考价」算的。
+    两者只在非除权日相等；除权日相差可达 28pp（实测 `688610.SH`
+    2026-10-19：原始昨收 113.00、参考价 80.57、`pct_chg=-1.69`）。
+
+    因此：
+
+    * 要算涨跌幅 → 直接用 `pct_chg` 列，**不要**用 `close/pre_close-1`；
+    * 要算涨跌停价 → 用本函数得到的参考价（`kline_daily_enriched` 内部用
+      `raw_close` 序列 + 复权比例自建 `_prev_raw_close`，等价于本函数）；
+    * 需要校验 → `exchange_ref_close(close, pct_chg)` 应等于
+      `adj.prev_close / adj.ex_factor`（除权日实测中位偏差 0.0002 元）。
+
+    返回 None 表示入参不可信（非有限数或 pct_chg <= -100）。
+    """
+    if close is None or pct_chg is None:
+        return None
+    c = float(close)
+    p = float(pct_chg)
+    if not np.isfinite(c) or not np.isfinite(p) or c <= 0:
+        return None
+    denom = 1.0 + p / 100.0
+    if denom <= 0:
+        return None
+    return c / denom
+
+
+def polars_exchange_ref_close(close: pl.Expr, pct_chg: pl.Expr) -> pl.Expr:
+    """Vectorized :func:`exchange_ref_close`；口径见其文档。"""
+    denom = 1.0 + pct_chg.cast(pl.Float64) / 100.0
+    return (
+        pl.when((close > 0) & denom.is_finite() & (denom > 0))
+        .then(close.cast(pl.Float64) / denom)
+        .otherwise(None)
+    )
+
+
+def add_ref_close(
+    frame: pl.DataFrame,
+    *,
+    close: str = "close",
+    pct_chg: str = "pct_chg",
+    pre_close: str = "pre_close",
+) -> pl.DataFrame:
+    """补 `ref_close` 列（交易所除权参考价），供读侧统一口径。
+
+    优先级：
+
+    1. 已有 `ref_close` → 原样返回；
+    2. 有 `close` + `pct_chg` → 按 pct_chg 分母反推（股票 ext 的权威口径）；
+    3. 只有 `pre_close` → 用它兜底（ETF ext 的 pre_close 本身就是参考价）；
+    4. 都没有 → 补 null 列，明确「不可计算」而不是伪造。
+    """
+    if "ref_close" in frame.columns:
+        return frame
+    if close in frame.columns and pct_chg in frame.columns:
+        return frame.with_columns(
+            polars_exchange_ref_close(pl.col(close), pl.col(pct_chg)).alias("ref_close")
+        )
+    if pre_close in frame.columns:
+        return frame.with_columns(
+            pl.col(pre_close).cast(pl.Float64, strict=False).alias("ref_close")
+        )
+    return frame.with_columns(pl.lit(None, dtype=pl.Float64).alias("ref_close"))
+
+
 def polars_limit_price(previous: pl.Expr, limit_pct: pl.Expr, *, up: bool) -> pl.Expr:
     """Calculate exchange half-up prices with integer-cent arithmetic."""
     sign = 1 if up else -1

@@ -494,12 +494,12 @@ class FuyaoProvider:
         end_ms = int(end_dt.timestamp() * 1000)
         client = self._get_client()
         rows: list[dict] = []
-        failed = 0
+        failed: list[str] = []
         for i, sym in enumerate(wanted, 1):
             try:
                 items = client.historical_kline(sym, start_ms, end_ms, adjust="none")
             except FuyaoError:
-                failed += 1
+                failed.append(sym)
                 continue
             for item in items or []:
                 ts = item.get("date_ms")
@@ -522,7 +522,11 @@ class FuyaoProvider:
             if on_chunk_done:
                 on_chunk_done(i, len(wanted))
         if failed:
-            logger.warning("扶摇指数日K: %d/%d 只失败", failed, len(wanted))
+            # 固定 30 只失败已持续多日，必须能回答「是哪 30 只」，否则分母永远解释不清。
+            preview = ", ".join(failed[:50])
+            logger.warning("扶摇指数日K: %d/%d 只失败: %s%s",
+                           len(failed), len(wanted), preview,
+                           " …" if len(failed) > 50 else "")
         if not rows:
             return pl.DataFrame()
         logger.info("扶摇指数日K拉取完成: %d 行 / %d 只", len(rows), len(wanted))

@@ -7,11 +7,13 @@ enriched 的 turnover_rate 随之全空, 依赖换手率与流通市值的策略
 """
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 
 import polars as pl
 import pytest
 
+from app.market_time import cn_today
 from app.services import instrument_sync as isync
 
 
@@ -31,6 +33,7 @@ def _write_existing(data_dir: Path) -> None:
         "tick_size": [0.01, 0.01],
         "limit_up": [11.0, 12.0],
         "limit_down": [9.0, 10.0],
+        "as_of": [cn_today(), cn_today()],
     }).write_parquet(out / "instruments.parquet")
 
 
@@ -125,12 +128,33 @@ def test_partial_provider_fields_filled_per_row(tmp_path, monkeypatch) -> None:
     assert by_symbol["000001.SZ"]["float_shares"] == pytest.approx(1.9e10)
 
 
-def test_daily_price_limits_are_not_inherited_from_old_metadata(tmp_path, monkeypatch):
+def test_same_day_limit_prices_survive_daily_sync(tmp_path, monkeypatch) -> None:
+    """权威涨跌停价由独立回补脚本写入；同日盘前同步不能把它冲成 null。"""
     _write_existing(tmp_path)
+    monkeypatch.setattr(
+        isync, "_fetch_instruments_via_provider",
+        lambda: _provider_rows("600000.SH", "000001.SZ"),
+    )
+
+    isync.sync_instruments(tmp_path)
+
+    df = pl.read_parquet(tmp_path / "instruments" / "instruments.parquet")
+    by_symbol = {r["symbol"]: r for r in df.to_dicts()}
+    assert by_symbol["600000.SH"]["limit_up"] == pytest.approx(11.0)
+    assert by_symbol["600000.SH"]["limit_down"] == pytest.approx(9.0)
+
+
+def test_daily_price_limits_are_not_inherited_from_old_metadata(tmp_path, monkeypatch):
+    """跨日不继承涨跌停价：价格每个交易日都会变，昨天的权威价不能当今天。"""
+    _write_existing(tmp_path)
+    path = tmp_path / "instruments" / "instruments.parquet"
+    pl.read_parquet(path).with_columns(
+        pl.lit(cn_today() - timedelta(days=1)).alias("as_of")
+    ).write_parquet(path)
     monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: _provider_rows("600000.SH"))
 
     isync.sync_instruments(tmp_path)
-    row = pl.read_parquet(tmp_path / "instruments/instruments.parquet").row(0, named=True)
+    row = pl.read_parquet(path).row(0, named=True)
     assert row["float_shares"] == pytest.approx(2.9e10)
     assert row["limit_up"] is None
     assert row["limit_down"] is None

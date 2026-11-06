@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from datetime import date
 from pathlib import Path
@@ -39,6 +40,12 @@ def _load_gateway():
 
 
 gw = _load_gateway()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_raw_snapshots(tmp_path, monkeypatch):
+    """快照默认写 data/eltdx_raw/；测试一律改到 tmp，避免污染真实目录。"""
+    monkeypatch.setenv(gw.RAW_SNAPSHOT_ENV, str(tmp_path / "eltdx_raw"))
 
 
 # ── 代码格式归一 ──────────────────────────────────────────────────────────
@@ -64,6 +71,20 @@ def test_to_tspsymbol(market, code, expected):
 def test_to_tspsymbol_rejects_empty_code():
     assert gw.to_tspsymbol("sh", None) is None
     assert gw.to_tspsymbol("sh", "") is None
+
+
+@pytest.mark.parametrize(
+    "full_code,expected",
+    [
+        ("sh600519", "600519.SH"),
+        ("sz000001", "000001.SZ"),
+        ("bj920000", "920000.BJ"),
+        ("600519.SH", "600519.SH"),
+        (None, None),
+    ],
+)
+def test_full_code_to_tspsymbol(full_code, expected):
+    assert gw.full_code_to_tspsymbol(full_code) == expected
 
 
 # ── 数值清洗 ──────────────────────────────────────────────────────────────
@@ -150,6 +171,86 @@ def test_row_to_dict_nan_becomes_none():
     assert row["board_level"] is None
 
 
+# ── 权威涨跌停价映射 ──────────────────────────────────────────────────────
+
+
+class _FakeLimitRow:
+    def __init__(self, **kw):
+        self.full_code = kw.get("full_code", "sh600519")
+        self.name = kw.get("name", "贵州茅台")
+        self.pre_close = kw.get("pre_close", 100.0)
+        self.limit_up_price = kw.get("limit_up_price", 110.0)
+        self.limit_down_price = kw.get("limit_down_price", 90.0)
+        self.limit_ratio_pct = kw.get("limit_ratio_pct", 10.0)
+        self.limit_rule = kw.get("limit_rule", "main_board")
+        self.limit_status = kw.get("limit_status", "normal")
+        self.pre_close_source = kw.get("pre_close_source", "kline_unadjusted")
+
+
+def test_price_limit_row_maps_contract_fields():
+    row = gw.EltdxSource._price_limit_row(_FakeLimitRow(), date(2026, 11, 6))
+
+    assert row["symbol"] == "600519.SH"
+    assert row["date"] == "2026-11-06"
+    assert row["pre_close"] == 100.0
+    assert row["limit_up"] == 110.0
+    assert row["limit_down"] == 90.0
+    assert row["limit_ratio_pct"] == 10.0
+    assert row["limit_rule"] == "main_board"
+
+
+def test_price_limits_uses_helper_and_drops_unmappable_rows():
+    class _Helpers:
+        def __init__(self):
+            self.calls = []
+
+        def daily_price_limits(self, codes, *, trade_date):
+            self.calls.append((codes, trade_date))
+            return type(
+                "Table",
+                (),
+                {
+                    "rows": [
+                        _FakeLimitRow(),
+                        _FakeLimitRow(full_code=None),
+                    ]
+                },
+            )()
+
+    src = gw.EltdxSource()
+    fake = type("Client", (), {"helpers": _Helpers()})()
+    src._client = fake
+
+    rows = src.price_limits(date(2026, 11, 6), ["sh600519"])
+
+    assert [row["symbol"] for row in rows] == ["600519.SH"]
+    assert fake.helpers.calls == [(["sh600519"], date(2026, 11, 6))]
+
+
+# ── codes 分批护栏 ────────────────────────────────────────────────────────
+
+
+def test_parse_requested_codes_splits_and_strips():
+    assert gw.parse_requested_codes(" sh600519 , sz000001 ,,") == ["sh600519", "sz000001"]
+
+
+@pytest.mark.parametrize("raw", [None, "", " , "])
+def test_parse_requested_codes_requires_codes(raw):
+    """省略 codes 会退化成全市场单请求，把网关共享锁占住数分钟（实测）。"""
+    with pytest.raises(ValueError, match="codes 必填"):
+        gw.parse_requested_codes(raw)
+
+
+def test_parse_requested_codes_rejects_oversized_batch():
+    with pytest.raises(ValueError, match="请分批"):
+        gw.parse_requested_codes("600000.SH", max_codes=0)
+
+
+def test_parse_requested_codes_accepts_exactly_max():
+    raw = ",".join(f"{i:06d}.SH" for i in range(3))
+    assert len(gw.parse_requested_codes(raw, max_codes=3)) == 3
+
+
 # ── 市场情绪 summary 映射 ─────────────────────────────────────────────────
 
 
@@ -179,20 +280,37 @@ def _source_with_summary(summary):
 
 
 def test_market_mood_maps_summary_keys():
+    """口径实测（2026-11-05，54 日全市场判定）：
+    N005=收盘涨停、N006=收盘跌停；N004 语义未证实不落库；
+    炸板只能由明细行派生（summary 无此字段）。"""
     src = _source_with_summary(_SUMMARY)
     row = src.market_mood(date(2026, 10, 30))
 
     assert row["date"] == "2026-10-30"
     assert row["up"] == 893
     assert row["down"] == 4602
-    assert row["limit_up"] == 76
-    assert row["limit_down"] == 49
-    assert row["broken"] == 86
+    assert row["limit_up"] == 49
+    assert row["limit_down"] == 86
+    assert row["broken"] == 0  # 明细为空时炸板为 0，绝不能回退到 N004
     assert row["hot1"] == "机器人概念"
     assert row["hot1_count"] == 7
     assert row["hot2"] == "商业航天"
     assert row["hot3"] == "新零售"
     assert row["hot3_count"] == 8
+
+
+def test_market_mood_derives_broken_from_detail_rows():
+    """炸板 = 明细里 limit_type=='broken' 的行数；summary 的 N004/N005/N006 都不参与。"""
+    src = gw.EltdxSource()
+    rows = [
+        {"limit_type": "limit_up"}, {"limit_type": "limit_up"},
+        {"limit_type": "broken"}, {"limit_type": "broken"}, {"limit_type": "broken"},
+        {"limit_type": "limit_down"},
+    ]
+    src.limit_board = lambda day: (rows, _SUMMARY)  # type: ignore[assignment]
+    row = src.market_mood(date(2026, 10, 30))
+    assert row["broken"] == 3
+    assert row["limit_up"] == 49 and row["limit_down"] == 86
 
 
 def test_market_mood_rejects_dates_before_coverage():
@@ -212,6 +330,68 @@ def test_market_mood_raises_when_summary_empty_in_range():
     src = _source_with_summary(None)
     with pytest.raises(RuntimeError):
         src.market_mood(date(2026, 10, 30))
+
+
+# ── raw summary 快照（M11） ───────────────────────────────────────────────
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_market_mood_snapshots_raw_summary_and_derived(tmp_path):
+    """落盘同时留原始 summary + fetched_at：N004 不落库但必须留档，
+    否则事后无法复核「上游给的是什么、我们取了哪几个键」。"""
+    src = _source_with_summary(_SUMMARY)
+    row = src.market_mood(date(2026, 10, 30))
+
+    path = tmp_path / "eltdx_raw" / "market_mood" / "2026-10-30.jsonl"
+    records = _read_jsonl(path)
+    assert len(records) == 1
+    rec = records[0]
+    assert rec["kind"] == "market_mood"
+    assert rec["date"] == "2026-10-30"
+    assert rec["fetched_at"].endswith("+08:00")  # 北京时间，不随机器时区漂
+    assert rec["raw_summary"]["N005"] == 49
+    assert rec["raw_summary"]["N004"] == 76  # 不落库的键也原样保留
+    assert rec["derived"] == row
+
+
+def test_same_day_repeat_keeps_both_snapshots(tmp_path):
+    """2026-11-05 实测：同日两次调用 N010/N012/N014 = 34/16/34 与 17/8/17。
+    只保留最后一次就永远判断不了哪次对，所以必须追加而不是覆盖。"""
+    first = {**_SUMMARY, "N010": 34, "N012": 16, "N014": 34}
+    second = {**_SUMMARY, "N010": 17, "N012": 8, "N014": 17}
+    _source_with_summary(first).market_mood(date(2026, 10, 30))
+    _source_with_summary(second).market_mood(date(2026, 10, 30))
+
+    records = _read_jsonl(tmp_path / "eltdx_raw" / "market_mood" / "2026-10-30.jsonl")
+    assert [r["raw_summary"]["N010"] for r in records] == [34, 17]
+    assert [r["derived"]["hot1_count"] for r in records] == [34, 17]
+
+
+def test_limit_board_snapshot_keeps_summary(tmp_path):
+    """`/limit-board` 只返回明细行；汇总值不落快照的话，这条链路的上游抖动完全不可见。"""
+    gw.snapshot_raw("limit_board", date(2026, 10, 30), summary=_SUMMARY, rows_count=161)
+
+    records = _read_jsonl(tmp_path / "eltdx_raw" / "limit_board" / "2026-10-30.jsonl")
+    assert records[0]["rows"] == 161
+    assert records[0]["raw_summary"]["N006"] == 86
+    assert records[0]["derived"] is None
+
+
+def test_snapshot_without_summary_is_noop(tmp_path):
+    assert gw.snapshot_raw("limit_board", date(2026, 10, 30), summary=None) is None
+    assert not (tmp_path / "eltdx_raw").exists()
+
+
+def test_snapshot_write_failure_does_not_break_landing(tmp_path, monkeypatch):
+    """磁盘满/只读时只能少一份快照，不能把取数搞挂。"""
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setenv(gw.RAW_SNAPSHOT_ENV, str(blocker))
+
+    assert _source_with_summary(_SUMMARY).market_mood(date(2026, 10, 30))["limit_up"] == 49
 
 
 # ── 日期解析 ──────────────────────────────────────────────────────────────

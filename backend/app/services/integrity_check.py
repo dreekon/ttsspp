@@ -9,7 +9,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from app.market_time import cn_now, cn_today
-from app.services import daily_health, data_integrity
+from app.services import daily_health, data_integrity, known_gaps
 from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -18,6 +18,7 @@ ASSET_LABELS = {"stock": "股票", "etf": "ETF", "index": "指数"}
 KIND_LABELS = {
     "missing": "日期缺失", "snapshot": "盘中快照未定版", "corrupt": "文件损坏或为空",
     "invalid": "日K数值异常", "unconfirmed": "缺失日期待核实",
+    "symbol_regression": "较前一交易日少品种",
     "recompute": "依赖指标待重算",
 }
 
@@ -40,8 +41,29 @@ def _save(root: Path, report: dict) -> None:
     atomic_write_text(path, json.dumps(report, ensure_ascii=False))
 
 
-def _repairable(issue: data_integrity.IntegrityIssue) -> bool:
-    return issue.kind != "unconfirmed" and "目录以外" not in issue.reason
+def _repairable(
+    issue: data_integrity.IntegrityIssue,
+    *,
+    gaps: list[dict] | None = None,
+    today: date | None = None,
+) -> bool:
+    """能否靠重拉/重算修好。
+
+    accepted 的已知缺口不算可修复：源端不覆盖的缺口重拉也补不回来。
+    未登记的 `symbol_regression` 仍然可修复（新事故不能被静默降级）。
+    超出自动修复窗口的少品种只报告：历史覆盖观测重拉补不回来，也不该
+    进修补队列让管道在 Step 0 反复失败。
+    """
+    if (
+        issue.kind == "symbol_regression"
+        and not data_integrity.within_auto_repair_window(issue.day, today=today)
+    ):
+        return False
+    return (
+        data_integrity.accepted_gap(issue, gaps=gaps) is None
+        and issue.kind != "unconfirmed"
+        and "目录以外" not in issue.reason
+    )
 
 
 def _scan(root: Path, days: int, assets: list[str], end: date, progress=None):
@@ -95,30 +117,56 @@ def _known_issues(root: Path, assets: list[str], end: date) -> list[data_integri
 
 
 def _make_report(root: Path, lookback_days: int, assets: list[str], end: date, issues: list) -> dict:
+    today = cn_today()
     daily_health.record_scan(root, issues, assets=assets,
-                            start=end - timedelta(days=lookback_days - 1), end=end)
+                            start=end - timedelta(days=lookback_days - 1), end=end,
+                            today=today)
     seen = {(i.table, i.day) for i in issues}
     issues = [*issues, *(i for i in _known_issues(root, assets, end) if (i.table, i.day) not in seen)]
+    gaps = known_gaps.load_known_gaps()
     no_data = [a for a in assets if not any(
         p.is_dir() and p.name[5:] <= end.isoformat()
         for p in (root / ASSET_TABLES[a]).glob("date=*")
     )]
-    rows = [{
-        "asset_type": data_integrity.TABLE_FAMILY[i.table],
-        "asset_label": ASSET_LABELS[data_integrity.TABLE_FAMILY[i.table]],
-        "date": i.day.isoformat(), "kind": i.kind, "kind_label": KIND_LABELS[i.kind],
-        "reason": i.reason or KIND_LABELS[i.kind], "repairable": _repairable(i),
-        "symbols": list(i.symbols[:10]), "symbol_count": len(i.symbols),
-    } for i in issues]
+    rows = []
+    for i in issues:
+        gap = data_integrity.accepted_gap(i, gaps=gaps)
+        repairable = _repairable(i, gaps=gaps, today=today)
+        report_only = gap is None and not repairable and i.kind == "symbol_regression"
+        rows.append({
+            "asset_type": data_integrity.TABLE_FAMILY[i.table],
+            "asset_label": ASSET_LABELS[data_integrity.TABLE_FAMILY[i.table]],
+            # 未知 kind 只降级成原文，不能让整份自检报告 KeyError —— 2026-11-06
+            # 新增 symbol_regression 时就是这里把自动修补打挂的。
+            "date": i.day.isoformat(), "kind": i.kind,
+            "kind_label": KIND_LABELS.get(i.kind, i.kind),
+            "reason": i.reason or KIND_LABELS.get(i.kind, i.kind),
+            "repairable": repairable,
+            "report_only": report_only,
+            "accepted": gap is not None,
+            "known_gap": gap.get("id") if gap else None,
+            "symbols": list(i.symbols[:10]), "symbol_count": len(i.symbols),
+        })
     repairable_count = sum(r["repairable"] for r in rows)
+    accepted_count = sum(r["accepted"] for r in rows)
+    report_only_count = sum(r["report_only"] for r in rows)
     uncertain_count = sum(r["kind"] == "unconfirmed" for r in rows)
-    status = ("issues" if len(rows) > uncertain_count else "uncertain" if rows
-              else "empty" if len(no_data) == len(assets) else "clean")
+    pending_count = len(rows) - accepted_count - report_only_count
+    status = (
+        "issues" if pending_count > uncertain_count
+        else "uncertain" if pending_count
+        else "observed" if report_only_count
+        else "accepted" if rows
+        else "empty" if len(no_data) == len(assets)
+        else "clean"
+    )
     report = {
         "version": 1, "id": uuid.uuid4().hex, "checked_at": cn_now().isoformat(),
         "start_date": (end - timedelta(days=lookback_days - 1)).isoformat(),
         "end_date": end.isoformat(), "lookback_days": lookback_days, "asset_types": assets,
         "status": status, "issues": rows, "repairable_count": repairable_count,
+        "accepted_count": accepted_count,
+        "report_only_count": report_only_count,
         "uncertain_count": uncertain_count, "no_data_assets": no_data,
         "data_revisions": {asset: daily_health.revision(root, asset) for asset in ASSET_LABELS},
     }
@@ -144,7 +192,8 @@ def run_repair(repo, capset, report_id: str, on_progress: Callable | None = None
         found = [current] if current else []
         daily_health.record_scan(root, found, assets=[data_integrity.TABLE_FAMILY[known.table]],
                                 start=known.day, end=known.day)
-    issues = [i for i in _known_issues(root, assets, end) if _repairable(i)]
+    gaps = known_gaps.load_known_gaps()
+    issues = [i for i in _known_issues(root, assets, end) if _repairable(i, gaps=gaps)]
     if not issues:
         return run_check(root, lookback_days=days, asset_types=assets, end_date=end)
     backup_id = uuid.uuid4().hex

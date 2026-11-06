@@ -6,8 +6,8 @@ quotes.get_by_universes 作为补充来源。日K统一走 klines.batch。
 """
 from __future__ import annotations
 
-import logging
 import gc
+import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -16,6 +16,11 @@ import polars as pl
 
 from app.indicators.pipeline import compute_enriched
 from app.services import kline_sync, preferences
+from app.services.daily_partition_audit import (
+    partition_symbols,
+    symbol_loss_tolerance,
+)
+from app.services.instrument_status import apply_instrument_status
 from app.services.lgdb_endpoint import LGDB_URL as _LGDB_URL
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
@@ -345,12 +350,19 @@ def sync_index_instruments(
     if index_parts:
         index_inst = pl.concat(index_parts, how="diagonal_relaxed").unique(subset=["symbol"], keep="last").sort("symbol")
         if not index_inst.is_empty():
+            index_inst = apply_instrument_status(
+                repo.store.data_dir,
+                "index",
+                index_inst,
+                provider=preferences.get_daily_data_provider(),
+            )
             repo.save_index_instruments(index_inst)
             total += index_inst.height
     if etf_parts:
         etf_inst = pl.concat(etf_parts, how="diagonal_relaxed").unique(subset=["symbol"], keep="last").sort("symbol")
         if not etf_inst.is_empty():
             etf_inst = _preserve_fund_instruments(repo, etf_inst)
+            etf_inst = apply_instrument_status(repo.store.data_dir, "etf", etf_inst)
             repo.save_etf_instruments(etf_inst)
             total += etf_inst.height
 
@@ -372,6 +384,7 @@ def sync_etf_instruments(repo: KlineRepository) -> int:
     if etf_df.is_empty():
         return 0
     etf_df = _preserve_fund_instruments(repo, etf_df)
+    etf_df = apply_instrument_status(repo.store.data_dir, "etf", etf_df)
     repo.save_etf_instruments(etf_df)
     repo.refresh_index_views()
     return etf_df.height
@@ -615,6 +628,58 @@ def sync_etf_adj_factor(
     )
 
 
+def _begin_etf_coverage_audit(repo: KlineRepository, chunks: list[list[str]]) -> None:
+    """记录「本轮开始前 kline_etf_daily 各分区有哪些品种」。
+
+    `append_etf_daily` 走 merge-upsert (只增不减), 理论上不会丢品种, 但 11-04 的
+    分区确实从 2176 行变成 2109 行且丢了 source 列。只在刷新区间里比对才能分清
+    「是这条路径写坏的」还是「别的路径写坏的」—— 不分清就只能靠猜。
+    """
+    table = "kline_etf_daily"
+    base = repo.store.data_dir / table
+    covering = {
+        s for chunk in chunks for s in chunk
+    }
+    snapshot: dict[str, int] = {}
+    if base.exists():
+        for p in base.glob("date=*/part.parquet"):
+            syms, _ = partition_symbols(p)
+            if covering and not (set(syms) & covering):
+                continue
+            snapshot[p.parent.name.split("=", 1)[1]] = len(syms)
+    repo._etf_audit_snapshot = snapshot  # type: ignore[attr-defined]
+    logger.info(
+        "etf coverage audit begin: %d 个受影响分区已基线 (本轮覆盖 %d 只)",
+        len(snapshot), len(covering),
+    )
+
+
+def _end_etf_coverage_audit(repo: KlineRepository) -> None:
+    """收尾比对: 本轮写完后哪些分区品种变少了, 逐条告警。"""
+    snapshot: dict[str, int] = getattr(repo, "_etf_audit_snapshot", None) or {}
+    repo._etf_audit_snapshot = None  # type: ignore[attr-defined]
+    if not snapshot:
+        return
+    base = repo.store.data_dir / "kline_etf_daily"
+    for day, before in sorted(snapshot.items()):
+        p = base / f"date={day}" / "part.parquet"
+        after = len(partition_symbols(p)[0])
+        deficit = before - after
+        tolerance = symbol_loss_tolerance(before)
+        if deficit > tolerance:
+            logger.error(
+                "etf coverage audit: %s 分区品种减少 %d 只 (%d → %d) —— "
+                "append_etf_daily 是 merge 语义, 不应丢失; 检查是否有整分区覆写路径介入 "
+                "(容差 %d)",
+                day, deficit, before, after, tolerance,
+            )
+        elif deficit > 0:
+            logger.warning(
+                "etf coverage audit: %s 分区品种减少 %d 只 (%d → %d)",
+                day, deficit, before, after,
+            )
+
+
 def sync_and_persist_etf_daily(
     repo: KlineRepository,
     capset: CapabilitySet,
@@ -644,6 +709,10 @@ def sync_and_persist_etf_daily(
     start_time = start_date or (end_time - timedelta(days=365))
 
     factors = _load_etf_factors(repo)
+
+    # 本轮开始前给受影响分区拍基线: 写完后品种变少就告警。append_etf_daily 是
+    # merge 语义、只增不减, 告警出现即说明有别的路径整分区覆写了 (2026-11-04 事故)。
+    _begin_etf_coverage_audit(repo, [symbols])
 
     def _persist_etf_frame(raw: pl.DataFrame) -> int:
         frame_symbols = raw["symbol"].unique().to_list()
@@ -699,5 +768,6 @@ def sync_and_persist_etf_daily(
             on_chunk_done(i + 1, len(chunks))
         del raw
         gc.collect()
+    _end_etf_coverage_audit(repo)
     repo.refresh_index_views()
     return total_rows

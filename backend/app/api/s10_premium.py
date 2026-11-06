@@ -18,8 +18,7 @@ import httpx
 import polars as pl
 from fastapi import APIRouter, Request
 
-from app.services import s10_events, s10_momentum
-from app.services.lgdb_endpoint import LGDB_URL
+from app.services import lgdb_fetch, s10_events, s10_momentum
 
 logger = logging.getLogger(__name__)
 
@@ -137,31 +136,14 @@ def _gtimg_code_for(code: str) -> str | None:
 
 
 def _lgdb_keys(client: httpx.Client, table: str, *, attempts: int = 3) -> list | None:
-    """LGDB keys 查询, 带重试。
+    """LGDB keys 查询（统一重试口径见 `services/lgdb_fetch.py`）。
 
     LGDB 直连 (桥接服务) 会**间歇性返回空 body** (同一请求连发几次, 结果
     在 68KB 正常 JSON 与 0 字节之间随机跳)。单次失败曾导致 S10 溢价页部分标的
     拿不到昨收 → 「今日涨跌」列整列 null (10 只里 4 只), 且每轮轮询缺的还不是
     同一批, 表现为涨跌幅忽有忽无。
     """
-    last: Exception | None = None
-    for i in range(attempts):
-        try:
-            r = client.get(LGDB_URL, params={"cmd": "keys", "t": table, "json": "1"}, timeout=10.0)
-            r.raise_for_status()
-            if not r.text.strip():
-                last = ValueError("empty body")
-                continue
-            v = r.json()
-            if isinstance(v, list) and v:
-                return v
-            last = ValueError(f"unexpected payload: {str(v)[:60]}")
-        except Exception as e:  # noqa: BLE001
-            last = e
-        if i + 1 < attempts:
-            time.sleep(0.12 * (i + 1))
-    logger.warning("LGDB keys %s failed after %d attempts: %s", table, attempts, last)
-    return None
+    return lgdb_fetch.keys(client, table, attempts=attempts)
 
 
 def _load_navs_local() -> dict[str, dict]:
@@ -249,25 +231,8 @@ def _load_navs() -> dict[str, dict]:
 
 
 def _lgdb_get(client: httpx.Client, table: str, *, attempts: int = 3) -> dict | None:
-    """LGDB get 单键, 带重试 (桥会间歇性返空 body, 见 _lgdb_keys 注释)。"""
-    last: Exception | None = None
-    for i in range(attempts):
-        try:
-            r = client.get(LGDB_URL, params={"cmd": "get", "t": table, "json": "1"}, timeout=10.0)
-            r.raise_for_status()
-            if not r.text.strip():
-                last = ValueError("empty body")
-                continue
-            v = r.json()
-            if isinstance(v, dict) and v:
-                return v
-            last = ValueError(f"unexpected payload: {str(v)[:60]}")
-        except Exception as e:  # noqa: BLE001
-            last = e
-        if i + 1 < attempts:
-            time.sleep(0.12 * (i + 1))
-    logger.warning("LGDB get %s failed after %d attempts: %s", table, attempts, last)
-    return None
+    """LGDB get 单键（空 body 按 2s/5s/10s 退避，见 `lgdb_fetch`）。"""
+    return lgdb_fetch.get(client, table, attempts=attempts)
 
 
 def _lgdb_latest_row(client: httpx.Client, code: str) -> dict | None:

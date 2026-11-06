@@ -81,8 +81,12 @@ export function DataIntegrityPanel({ hasCap, isRunning, job, defaultAssets, onSt
       {report && <div className="overflow-hidden rounded-card border border-border">
         <div className="flex flex-wrap items-center justify-between gap-2 bg-elevated/40 px-4 py-3">
           <div className="flex items-center gap-2 text-sm font-medium">
-            {report.status === 'clean' ? <CheckCircle2 className="h-4 w-4 text-bear" /> : <AlertTriangle className="h-4 w-4 text-warning" />}
-            {report.status === 'clean' ? '已有日K未发现问题' : report.status === 'empty' ? '暂无可检查的历史日K' : `发现 ${report.issues.length} 个待处理分区`}
+            {report.status === 'clean' ? <CheckCircle2 className="h-4 w-4 text-bear" /> : <AlertTriangle className={`h-4 w-4 ${report.status === 'accepted' || report.status === 'observed' ? 'text-muted' : 'text-warning'}`} />}
+            {report.status === 'clean' ? '已有日K未发现问题'
+              : report.status === 'empty' ? '暂无可检查的历史日K'
+              : report.status === 'accepted' ? `${report.accepted_count ?? report.issues.filter(i => i.accepted).length} 个已登记的已知缺口（不阻断计算）`
+              : report.status === 'observed' ? `${report.report_only_count ?? report.issues.filter(i => i.report_only).length} 个历史观测仅报告（超出自动修复窗口，不阻断计算）`
+              : `发现 ${report.issues.filter(i => !i.accepted && !i.report_only).length} 个待处理分区`}
           </div>
           <span className="text-[11px] text-muted">{report.start_date} 至 {report.end_date}</span>
         </div>
@@ -100,9 +104,10 @@ export function DataIntegrityPanel({ hasCap, isRunning, job, defaultAssets, onSt
             </tr></thead>
             <tbody>{report.issues.slice(0, limit).map((item, i) => <tr key={`${item.asset_type}-${item.date}-${i}`} className="border-t border-border/60 align-top">
               <td className="whitespace-nowrap px-4 py-3"><div className="font-mono">{item.date}</div><div className="mt-1 text-muted">{item.asset_label}</div></td>
-              <td className="px-4 py-3"><div className={item.repairable ? 'text-danger' : 'text-warning'}>{item.kind_label}</div>
+              <td className="px-4 py-3"><div className={item.accepted || item.report_only ? 'text-muted' : item.repairable ? 'text-danger' : 'text-warning'}>{item.kind_label}{item.accepted ? ' · 已登记缺口' : item.report_only ? ' · 仅报告' : ''}</div>
                 <div className="mt-1 break-words text-muted">{item.reason}</div>
                 {!!item.symbol_count && <div className="mt-1 break-all font-mono text-[10px] text-secondary">{item.symbols.join('、')}{item.symbol_count > item.symbols.length ? ` 等 ${item.symbol_count} 只` : ''}</div>}
+                {item.accepted && item.known_gap && <div className="mt-1 font-mono text-[11px] text-muted">known-gap: {item.known_gap}</div>}
                 {item.repairable && <div className="mt-1 text-[11px] text-secondary">
                   {item.kind === 'recompute' ? '日K已校验，仅继续重算依赖数据' : item.symbol_count
                     ? `仅回补这 ${item.symbol_count} 只股票的异常日期`
@@ -115,7 +120,7 @@ export function DataIntegrityPanel({ hasCap, isRunning, job, defaultAssets, onSt
         </div>}
         <div className="space-y-2 border-t border-border px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="text-[11px] text-muted">自检于 {new Date(report.checked_at).toLocaleString('zh-CN')}{report.repairable_count > 0 ? ` · 可自动修补 ${report.repairable_count} 个` : ''}</span>
+            <span className="text-[11px] text-muted">自检于 {new Date(report.checked_at).toLocaleString('zh-CN')}{report.repairable_count > 0 ? ` · 可自动修补 ${report.repairable_count} 个` : ''}{report.accepted_count ? ` · ${report.accepted_count} 个已知缺口不阻断` : ''}{report.report_only_count ? ` · ${report.report_only_count} 个历史观测仅报告` : ''}</span>
             {report.repairable_count > 0 && <button disabled={!canRepair} onClick={() => setConfirm(true)}
               className="inline-flex items-center gap-1.5 rounded-btn border border-accent/30 px-3 py-1.5 text-xs text-accent hover:bg-accent/10 disabled:opacity-40 focus:outline-none focus:ring-2 focus:ring-accent/40">
               <Wrench className="h-3 w-3" />修补已确认问题

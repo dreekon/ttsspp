@@ -148,13 +148,17 @@ def test_write_into_filters_non_allowed(tmp_path) -> None:
 
 
 def test_write_into_purges_existing_pollution(tmp_path) -> None:
-    """既有分区里已存在的非白名单行也要清掉 —— 否则污染永久留存。
+    """既有分区里已存在**表域外**的行要清掉 —— 否则污染永久留存。
 
-    合并语义是 keep="first"（旧数据优先），只做「不写新污染」修不掉旧污染。
+    删除域由 `keep_symbols`（维表）决定，不是本次的 `allowed`（待补清单）：
+    - 600519.SH / 920000.SH → 不在维表 → 污染 → 清
+    - 508001.SH（REIT）     → 在维表   → 合法 → 留（2026-11-04 丢的就是它）
     """
     target = tmp_path / "kline_etf_daily" / "date=2026-10-23"
     target.mkdir(parents=True)
-    polluted = pl.DataFrame(_rows(["510300.SH", "600519.SH", "920000.SH"])).select(
+    polluted = pl.DataFrame(
+        _rows(["510300.SH", "600519.SH", "920000.SH", "508001.SH"])
+    ).select(
         list(SCHEMA.keys())
     ).cast(SCHEMA)
     polluted.write_parquet(target / "part.parquet")
@@ -164,10 +168,13 @@ def test_write_into_purges_existing_pollution(tmp_path) -> None:
         {"2026-10-23": _rows(["510300.SH"])},
         dry_run=False,
         allowed=["510300.SH"],
+        keep_symbols=["510300.SH", "508001.SH"],
     )
 
     df = pl.read_parquet(target / "part.parquet")
-    assert df["symbol"].to_list() == ["510300.SH"], "既有污染行未被清除"
+    assert df["symbol"].to_list() == ["508001.SH", "510300.SH"], (
+        "股票污染应被清除, 维表内的 REIT 必须保留"
+    )
 
 
 def test_write_into_without_allowed_keeps_rows(tmp_path) -> None:

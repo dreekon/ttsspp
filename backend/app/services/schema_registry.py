@@ -1,0 +1,488 @@
+"""Parquet 数据表的最小契约注册表。
+
+这里只登记 TSP 自己写入并长期消费的表，不追求覆盖所有历史文件。目标是让新写入
+统一列名、类型和顺序，让读侧有稳定的具名选择依据，并让审计脚本能回答“哪些分区
+已经漂移”。
+
+历史分区不因本模块而被重写：老文件允许缺列/多列，读侧继续走
+`scan_parquet_compat`；新写入由 `normalize_frame` 归一，审计脚本负责报告差异。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import polars as pl
+
+
+@dataclass(frozen=True)
+class TableSchema:
+    """一张表的规范列与写入属性。"""
+
+    columns: tuple[tuple[str, pl.DataType], ...]
+    partitioning: str
+    primary_key: tuple[str, ...]
+    write_semantics: str
+    coverage_family: str | None = None
+    allowed_extra: tuple[str, ...] = ()
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(name for name, _dtype in self.columns)
+
+    @property
+    def dtypes(self) -> dict[str, pl.DataType]:
+        return dict(self.columns)
+
+
+def _schema(
+    columns: list[tuple[str, pl.DataType]],
+    *,
+    partitioning: str,
+    primary_key: tuple[str, ...],
+    write_semantics: str,
+    coverage_family: str | None = None,
+    allowed_extra: tuple[str, ...] = (),
+) -> TableSchema:
+    return TableSchema(
+        columns=tuple(columns),
+        partitioning=partitioning,
+        primary_key=primary_key,
+        write_semantics=write_semantics,
+        coverage_family=coverage_family,
+        allowed_extra=allowed_extra,
+    )
+
+
+_F64 = pl.Float64
+_I64 = pl.Int64
+_U32 = pl.UInt32
+_STR = pl.Utf8
+_DATE = pl.Date
+_BOOL = pl.Boolean
+
+
+TABLES: dict[str, TableSchema] = {
+    "kline_daily": _schema(
+        [
+            ("symbol", _STR),
+            ("date", _DATE),
+            ("open", _F64),
+            ("high", _F64),
+            ("low", _F64),
+            ("close", _F64),
+            ("volume", _F64),
+            ("amount", _F64),
+            ("quote_ts", _I64),
+        ],
+        partitioning="date",
+        primary_key=("symbol", "date"),
+        write_semantics="merge",
+        coverage_family="stock",
+        allowed_extra=("repair_source",),
+    ),
+    "kline_daily_enriched": _schema(
+        [
+            ("symbol", _STR),
+            ("date", _DATE),
+            ("open", _F64),
+            ("high", _F64),
+            ("low", _F64),
+            ("close", _F64),
+            ("volume", _F64),
+            ("amount", _F64),
+            ("raw_close", _F64),
+            ("raw_high", _F64),
+            ("raw_low", _F64),
+            ("turnover_rate", _F64),
+            ("consecutive_limit_ups", _U32),
+            ("consecutive_limit_downs", _U32),
+            ("quote_ts", _I64),
+        ],
+        partitioning="date",
+        primary_key=("symbol", "date"),
+        write_semantics="merge",
+        coverage_family="stock",
+    ),
+    "kline_daily_ext": _schema(
+        [
+            ("symbol", _STR),
+            ("date", _DATE),
+            ("pre_close", _F64),
+            ("ref_close", _F64),
+            ("turnover", _F64),
+            ("pct_chg", _F64),
+            ("amplitude", _F64),
+            ("is_st", _BOOL),
+            ("vol_ratio", _F64),
+            ("total_share", _I64),
+            ("float_share", _I64),
+            ("total_mv", _I64),
+            ("float_mv", _I64),
+            ("pe_ttm", _F64),
+            ("pb", _F64),
+            ("volume_hand", _F64),
+            ("source", _STR),
+        ],
+        partitioning="date",
+        primary_key=("symbol", "date"),
+        write_semantics="merge",
+        coverage_family="stock",
+    ),
+    "kline_etf_daily": _schema(
+        [
+            ("symbol", _STR),
+            ("date", _DATE),
+            ("open", _F64),
+            ("high", _F64),
+            ("low", _F64),
+            ("close", _F64),
+            ("volume", _F64),
+            ("amount", _F64),
+            ("source", _STR),
+        ],
+        partitioning="date",
+        primary_key=("symbol", "date"),
+        write_semantics="merge",
+        coverage_family="etf",
+        allowed_extra=("repair_source",),
+    ),
+    "kline_etf_enriched": _schema(
+        [
+            ("symbol", _STR),
+            ("date", _DATE),
+            ("open", _F64),
+            ("high", _F64),
+            ("low", _F64),
+            ("close", _F64),
+            ("volume", _F64),
+            ("amount", _F64),
+            ("raw_close", _F64),
+            ("raw_high", _F64),
+            ("raw_low", _F64),
+            ("quote_ts", _I64),
+        ],
+        partitioning="date",
+        primary_key=("symbol", "date"),
+        write_semantics="merge",
+        coverage_family="etf",
+    ),
+    "kline_etf_daily_ext": _schema(
+        [
+            ("symbol", _STR),
+            ("date", _DATE),
+            ("pre_close", _F64),
+            ("ref_close", _F64),
+            ("turnover", _F64),
+            ("pct_chg", _F64),
+            ("amplitude", _F64),
+            ("is_st", _BOOL),
+            ("vol_ratio", _F64),
+            ("total_share", _I64),
+            ("float_share", _I64),
+            ("total_mv", _I64),
+            ("float_mv", _I64),
+            ("pe_ttm", _F64),
+            ("pb", _F64),
+            ("volume_hand", _F64),
+            ("source", _STR),
+        ],
+        partitioning="date",
+        primary_key=("symbol", "date"),
+        write_semantics="merge",
+        coverage_family="etf",
+    ),
+    "kline_index_daily": _schema(
+        [
+            ("symbol", _STR),
+            ("date", _DATE),
+            ("open", _F64),
+            ("high", _F64),
+            ("low", _F64),
+            ("close", _F64),
+            ("volume", _F64),
+            ("amount", _F64),
+            ("quote_ts", _I64),
+        ],
+        partitioning="date",
+        primary_key=("symbol", "date"),
+        write_semantics="merge",
+        coverage_family="index",
+        allowed_extra=("repair_source",),
+    ),
+    "kline_index_enriched": _schema(
+        [
+            ("symbol", _STR),
+            ("date", _DATE),
+            ("open", _F64),
+            ("high", _F64),
+            ("low", _F64),
+            ("close", _F64),
+            ("volume", _F64),
+            ("amount", _F64),
+            ("raw_close", _F64),
+            ("raw_high", _F64),
+            ("raw_low", _F64),
+            ("quote_ts", _I64),
+        ],
+        partitioning="date",
+        primary_key=("symbol", "date"),
+        write_semantics="merge",
+        coverage_family="index",
+    ),
+    "kline_minute": _schema(
+        [
+            ("symbol", _STR),
+            ("datetime", pl.Datetime("us")),
+            ("open", _F64),
+            ("high", _F64),
+            ("low", _F64),
+            ("close", _F64),
+            ("volume", _F64),
+            ("amount", _F64),
+            ("source", _STR),
+        ],
+        partitioning="date",
+        primary_key=("symbol", "datetime"),
+        write_semantics="merge",
+    ),
+    "kline_etf_minute": _schema(
+        [
+            ("symbol", _STR),
+            ("datetime", pl.Datetime("us")),
+            ("open", _F64),
+            ("high", _F64),
+            ("low", _F64),
+            ("close", _F64),
+            ("volume", _F64),
+            ("amount", _F64),
+            ("source", _STR),
+        ],
+        partitioning="date",
+        primary_key=("symbol", "datetime"),
+        write_semantics="merge",
+    ),
+    "adj_factor": _schema(
+        [
+            ("symbol", _STR),
+            ("trade_date", _DATE),
+            ("ex_factor", _F64),
+            ("dividend", _F64),
+            ("bonus", _F64),
+            ("allot", _F64),
+            ("allot_price", _F64),
+            ("prev_close", _F64),
+        ],
+        partitioning="single",
+        primary_key=("symbol", "trade_date"),
+        write_semantics="merge",
+        coverage_family="stock",
+    ),
+    "adj_factor_etf": _schema(
+        [
+            ("symbol", _STR),
+            ("trade_date", _DATE),
+            ("ex_factor", _F64),
+            ("source", _STR),
+        ],
+        partitioning="single",
+        primary_key=("symbol", "trade_date"),
+        write_semantics="merge",
+        coverage_family="etf",
+    ),
+    "instruments": _schema(
+        [
+            ("symbol", _STR),
+            ("name", _STR),
+            ("code", _STR),
+            ("exchange", _STR),
+            ("region", _STR),
+            ("type", _STR),
+            ("listing_date", _STR),
+            ("total_shares", _F64),
+            ("float_shares", _F64),
+            ("tick_size", _F64),
+            ("limit_up", _F64),
+            ("limit_down", _F64),
+            ("as_of", _DATE),
+        ],
+        partitioning="single",
+        primary_key=("symbol",),
+        write_semantics="overwrite",
+        allowed_extra=("status", "is_tradable", "source_coverage"),
+    ),
+    "instruments_etf": _schema(
+        [
+            ("symbol", _STR),
+            ("name", _STR),
+            ("code", _STR),
+            ("asset_type", _STR),
+        ],
+        partitioning="single",
+        primary_key=("symbol",),
+        write_semantics="overwrite",
+        allowed_extra=("status", "is_tradable", "source_coverage"),
+    ),
+    "instruments_index": _schema(
+        [
+            ("symbol", _STR),
+            ("name", _STR),
+            ("code", _STR),
+            ("asset_type", _STR),
+        ],
+        partitioning="single",
+        primary_key=("symbol",),
+        write_semantics="overwrite",
+        allowed_extra=("status", "is_tradable", "source_coverage"),
+    ),
+    "fund_nav": _schema(
+        [
+            ("code", _STR),
+            ("date", _DATE),
+            ("nav", _F64),
+            ("acc_nav", _F64),
+            ("source", _STR),
+            ("created_at", _STR),
+        ],
+        partitioning="single",
+        primary_key=("code", "date"),
+        write_semantics="merge",
+    ),
+    "trading_calendar": _schema(
+        [
+            ("date", _DATE),
+            ("is_open", _BOOL),
+            ("source", _STR),
+            ("updated_at", pl.Datetime("us")),
+        ],
+        partitioning="single",
+        primary_key=("date",),
+        write_semantics="merge",
+    ),
+    "regime_history": _schema(
+        [
+            ("date", _DATE),
+            ("state", _STR),
+            ("score", _I64),
+            ("limit_up", _I64),
+            ("limit_down", _I64),
+            ("broken_limit", _I64),
+            ("max_consecutive", _I64),
+            ("seal_rate", _F64),
+            ("up_count", _I64),
+            ("down_count", _I64),
+            ("up_ratio", _F64),
+            ("index_pct", _F64),
+            ("above_ma20_pct", _F64),
+            ("total_amount", _F64),
+            ("avg_turnover", _F64),
+            ("avg_pct", _F64),
+            ("median_pct", _F64),
+            ("strong_up_pct", _F64),
+            ("strong_down_pct", _F64),
+            ("profit_score", _I64),
+            ("speculation_score", _I64),
+            ("resilience_score", _I64),
+            ("trend_score", _I64),
+            ("first_board", _I64),
+            ("ge2_count", _I64),
+            ("ge3_count", _I64),
+            ("ge5_count", _I64),
+            ("ladder_completeness", _F64),
+            ("promo_pool", _I64),
+            ("promo_rate", _F64),
+            ("phase", _STR),
+        ],
+        partitioning="single",
+        primary_key=("date",),
+        write_semantics="merge",
+    ),
+    "mainline_history": _schema(
+        [
+            ("date", _DATE),
+            ("kind", _STR),
+            ("member", _STR),
+            ("limit_up_count", _U32),
+            ("ge2_count", _U32),
+            ("max_boards", _U32),
+            ("boards_sum", _U32),
+            ("rungs_filled", _U32),
+            ("leader_symbol", _STR),
+            ("score", _F64),
+            ("rank", _U32),
+        ],
+        partitioning="single",
+        primary_key=("date", "kind", "member"),
+        write_semantics="merge",
+    ),
+}
+
+
+def get_schema(table: str) -> TableSchema:
+    """返回表契约；未登记表抛 KeyError，调用方应显式决定是否忽略。"""
+    return TABLES[table]
+
+
+def normalize_frame(
+    table: str,
+    frame: pl.DataFrame,
+    *,
+    drop_extra: bool = False,
+) -> pl.DataFrame:
+    """把新写入帧补齐到契约列并放到规范顺序。
+
+    默认保留额外列（例如 repair_source），避免把修复审计信息静默丢掉；严格写路径
+    可传 `drop_extra=True`。缺列补 null，已有列按契约类型做非严格 cast。
+    """
+    schema = get_schema(table)
+    # 空帧不能用 lit(None) 补列：那会凭空造出一行。审计/测试会把空输入当
+    # “没有数据”处理，因此这里必须保留 0 行，只生成契约 schema。
+    if frame.is_empty():
+        out = pl.DataFrame(
+            {name: pl.Series(name, [], dtype=dtype) for name, dtype in schema.columns}
+        )
+        if not drop_extra:
+            extras = [name for name in frame.columns if name not in schema.names]
+            if extras:
+                out = pl.concat(
+                    [out, frame.select(extras).clear()],
+                    how="horizontal",
+                )
+        return out.select(
+            [*schema.names, *[name for name in out.columns if name not in schema.names]]
+        )
+
+    out = frame
+    for name, dtype in schema.columns:
+        if name not in out.columns:
+            out = out.with_columns(pl.lit(None, dtype=dtype).alias(name))
+        else:
+            out = out.with_columns(pl.col(name).cast(dtype, strict=False).alias(name))
+
+    ordered = list(schema.names)
+    if not drop_extra:
+        ordered.extend(name for name in out.columns if name not in schema.names)
+    return out.select(ordered)
+
+
+def schema_missing(table: str, frame: pl.DataFrame) -> tuple[str, ...]:
+    """返回契约中有、帧中缺的列。"""
+    return tuple(name for name in get_schema(table).names if name not in frame.columns)
+
+
+def schema_extra(table: str, frame: pl.DataFrame) -> tuple[str, ...]:
+    """返回帧中不在契约列里的额外列。"""
+    expected = set(get_schema(table).names)
+    return tuple(name for name in frame.columns if name not in expected)
+
+
+def column_order_ok(table: str, frame: pl.DataFrame) -> bool:
+    """契约列是否按规范顺序出现在帧的前缀。额外列只允许出现在末尾。"""
+    names = list(frame.columns)
+    expected = list(get_schema(table).names)
+    return names[: len(expected)] == expected
+
+
+def schema_signature(frame: pl.DataFrame) -> tuple[str, ...]:
+    """用于审计的轻量签名：列名 + 类型。"""
+    return tuple(f"{name}:{dtype}" for name, dtype in frame.schema.items())

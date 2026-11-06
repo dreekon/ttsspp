@@ -1,0 +1,155 @@
+# 已知数据缺口登记（人工维护，供 data_health 快照展示）
+#
+# 这里只登记“已经确认、暂不自动修复”的缺口；新发生的事故不要写进来，
+# 否则健康检查会把新问题误当成已接受状态。每项必须写清 table / kind /
+# 观测日期与处置方式。
+#
+# 匹配语义（data_integrity / daily_health 共用）：
+#   - table 精确相等；kind 可选（字符串或列表）；
+#   - since / until 为含端点的日期区间；
+#   - symbols 为精确代码列表，symbol_prefixes 为代码前缀列表；
+#   - 多品种 issue 必须全部命中才算 accepted（避免掩盖新增品种）；
+#   - 只有 status: accepted 参与降级；open / closed 仍按普通问题处理。
+version: 1
+gaps:
+  - id: index-fuyao-unsupported
+    table: kline_index_daily
+    kind: coverage
+    since: "2026-11-04"
+    status: accepted
+    reason: >-
+      fuyao 指数接口固定缺少约 30 只中证/债券/外汇指数，另有 899050.BJ
+      被插件过滤；2026-11-04 fuyao 接管后 599 → 568。
+    mitigation: >-
+      2026-11-06 已落维表 status/is_tradable/source_coverage：30 只
+      no_recent_data + 1 只 provider_unsupported，分母改为 568；
+      后续若改由 LGDB 补源，重新派生即可自动恢复。
+
+  - id: index-symbol-regression-2026-11-04
+    table: kline_index_daily
+    kind: symbol_regression
+    since: "2026-11-04"
+    status: accepted
+    symbols:
+      - 000013.SH
+      - 000171.SH
+      - 000510.SH
+      - 000805.SH
+      - 000808.SH
+      - 000812.SH
+      - 000813.SH
+      - 000828.SH
+      - 000832.SH
+      - 000841.SH
+      - 000860.SH
+      - 000902.SH
+      - 000904.SH
+      - 000908.SH
+      - 000918.SH
+      - 000922.SH
+      - 000944.SH
+      - 000949.SH
+      - 000966.SH
+      - 000971.SH
+      - 000984.SH
+      - 000985.SH
+      - 000990.SH
+      - 000998.SH
+      - 899050.BJ
+      - 932000.SH
+      - 988006.SZ
+      - 988007.SZ
+      - 988106.SZ
+      - 988107.SZ
+      - 988201.SZ
+    reason: >-
+      fuyao 指数接口固定不覆盖这 31 只中证/债券/外汇/北证指数；
+      2026-11-04 接管后指数日K品种数 599 → 568，重拉补不回来。
+    mitigation: >-
+      维表已落 status/source_coverage，健康分母改为 568；这些代码仍会出现在
+      symbol_regression 检测里，但按本登记接受，不阻断股票/ETF/指数计算。
+
+  - id: etf-lof-sparse-2026-10-30
+    table: kline_etf_daily
+    kind: symbol_regression
+    since: "2026-10-30"
+    status: accepted
+    symbol_prefixes:
+      - "160"
+      - "161"
+      - "162"
+      - "163"
+      - "164"
+      - "165"
+      - "166"
+      - "167"
+      - "168"
+      - "169"
+      - "501"
+    reason: >-
+      LGDB 日K对部分低流动性 LOF 时有时无（11-03 命中 2/8、11-04 0/6、
+      11-05 0/6），同一代码前几天有、后几天又消失，重拉无法补齐。
+    mitigation: >-
+      只接受上述 LOF 码段的少品种；159/180/508 等 ETF/REIT/封基仍按普通
+      symbol_regression 报警（2026-11-04 丢 87 只的事故不能被这条掩盖）。
+      等 LGDB 覆盖恢复后删除本项，禁止用昨收伪造。
+
+  - id: etf-adj-factor-before-2026-07
+    table: adj_factor_etf
+    kind: coverage
+    since: "2026-07-01"
+    status: accepted
+    reason: >-
+      LGDB 的 ETF ext 在 2026-07-01 之前不提供 pre_close/pct_chg，
+      无法反推复权事件；2026-07-01 之前只能保留原始价。
+    mitigation: 等待事件源，或接入分红/拆分公告后重算。
+
+  - id: etf-placeholder-instruments
+    table: instruments_etf
+    kind: denominator
+    since: "2026-11-05"
+    status: accepted
+    reason: 维表含少量“认购款”占位行，不是可交易 ETF。
+    mitigation: 2026-11-06 已落 status=placeholder + is_tradable=false。
+
+  - id: stock-ext-lof-boundary
+    table: kline_daily_ext
+    kind: consistency
+    since: "2026-11-05"
+    status: closed
+    reason: >-
+      LGDB ext 端点按股票+基金混合口径返回，股票 ext 中会混入 LOF；
+      新股又可能暂时不在 LGDB ext。股票三表 symbol 集合因此不完全相等。
+    mitigation: >-
+      2026-11-06 已改为维表优先分类，并从 11-05 股票 ext 清出 98 只 LOF +
+      2 只维表外品种；后续写入不再把 LOF 混入股票 ext。剩余新股/基金缺口
+      见 stock-ext-new-listings-2026-11-05 与 etf-ext-fund-classes-2026-11-05。
+
+  - id: fund-nav-s8-pool
+    table: fund_nav
+    kind: coverage
+    since: "2026-11-05"
+    status: accepted
+    reason: 净值采集池仍是 S8 的 15 只，LGDB 也只覆盖同一小池。
+    mitigation: 扩 eastmoney 采集池后再计算全市场 ETF 溢价率。
+
+  - id: stock-ext-new-listings-2026-11-05
+    table: kline_daily_ext
+    kind: consistency
+    since: "2026-11-05"
+    status: open
+    reason: >-
+      50 只 2026-05 之后上市的新股/北交所股票已在 kline_daily，但 LGDB 日K
+      扩展表没有对应记录，11-04/11-03/10-30 同样为空；不能伪造 ext 字段。
+    mitigation: 等 LGDB 覆盖新股；或由 fuyao 日K扩展字段补源后回填。
+
+  - id: etf-ext-fund-classes-2026-11-05
+    table: kline_etf_daily_ext
+    kind: coverage
+    since: "2026-11-05"
+    status: open
+    reason: >-
+      508 沪 REIT、180 封闭基金、158 新 ETF 等 106 只在 ETF 日K中存在，但
+      LGDB 日K扩展表近期持续返回空（11-04/11-03/10-30 同样为空），属源端
+      不覆盖的基金类别。
+    mitigation: 等 LGDB 扩类目；或接入其他基金扩展字段源后回填，禁止用昨收伪造。

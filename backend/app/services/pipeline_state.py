@@ -279,9 +279,64 @@ def core_ready(data_dir: Path, day: date) -> bool:
     return bool(state.get("core_ready"))
 
 
+def etf_coverage(data_dir: Path, day: date) -> dict[str, Any]:
+    """当日 ETF 日K分区的品种覆盖情况。
+
+    **为什么不并入 core_ready**: 2026-11-05 之前的凌晨重试判据只有股票 enriched
+    行数, ETF 分区从 2176 只掉到 2109 只(丢 87 只 REIT/LOF)照样被判「就绪」。
+    但也不能直接把它并进 core_ready —— 那样重试会整夜重跑整条管道。正确做法是
+    **单独报**, 由 08:00 的数据就绪告警把它说出来 (见 `missing_summary`)。
+
+    返回 {"available", "rows", "prev_rows", "lost", "ratio", "ok"}:
+    - `available` False 表示当日分区不存在 (ETF 该日完全没写)
+    - `lost` 是相对**前一交易日分区**丢掉的品种数
+    - `ok` = 分区存在且丢失数在容差内
+    """
+    from app.services.daily_partition_audit import (
+        diff_day,
+        list_partition_days,
+        symbol_loss_tolerance,
+    )
+
+    days = [d for d in list_partition_days(data_dir, "kline_etf_daily") if d < day.isoformat()]
+    path = Path(data_dir) / "kline_etf_daily" / f"date={day.isoformat()}" / "part.parquet"
+    if not path.exists():
+        return {"available": False, "rows": 0, "prev_rows": 0,
+                "lost": 0, "ratio": 0.0, "ok": False}
+    d = diff_day(data_dir, "kline_etf_daily", day.isoformat(), days[-1] if days else None)
+    return {
+        "available": True,
+        "rows": d.rows,
+        "prev_rows": d.prev_rows,
+        "lost": len(d.lost),
+        "ratio": round(d.lost_ratio, 4),
+        "ok": len(d.lost) <= symbol_loss_tolerance(d.prev_rows),
+    }
+
+
 def missing_summary(data_dir: Path, day: date) -> list[str]:
-    """今日仍未就绪的数据项, 供 08:00 报警使用。空列表 = 全部就绪。"""
+    """今日仍未就绪的数据项, 供 08:00 报警使用。空列表 = 全部就绪。
+
+    除了管道自己记的 `missing`, 这里**再加一条 ETF 品种覆盖检查** ——
+    管道的 core_ready 只看股票 enriched 行数, ETF 分区丢品种它发现不了
+    (2026-11-04 丢了 87 只 REIT/LOF 却一直显示就绪)。
+    """
+    out: list[str] = []
     state = load_state(data_dir, day)
     if state is None:
-        return [f"{day.isoformat()} 管道完全没有运行记录"]
-    return list(state.get("missing") or [])
+        out.append(f"{day.isoformat()} 管道完全没有运行记录")
+    else:
+        out.extend(state.get("missing") or [])
+
+    try:
+        cov = etf_coverage(data_dir, day)
+    except Exception as e:  # noqa: BLE001 — 检查本身不能拖垮报警
+        logger.warning("ETF 覆盖检查失败 %s: %s", day, e)
+        return out
+    if not cov["available"]:
+        out.append(f"ETF 日K ({day.isoformat()} 分区不存在)")
+    elif not cov["ok"]:
+        out.append(
+            f"ETF 日K (较前一交易日少 {cov['lost']} 只, {cov['prev_rows']} → {cov['rows']} 行)"
+        )
+    return out

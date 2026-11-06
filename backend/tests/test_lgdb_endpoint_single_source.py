@@ -19,7 +19,7 @@ NAS_ENDPOINT = "http://10.10.10.10:7899"
 
 # 2026-11-01 收口的 12 个消费者: (模块路径, 模块内持有的常量名)
 CONSUMERS = [
-    ("app.services.s10_momentum", "LGDB_URL"),
+    ("app.services.lgdb_fetch", "LGDB_URL"),
     ("app.services.index_sync", "_LGDB_URL"),
     ("app.services.backfill_minute_from_lgdb", "LGDB_URL"),
     ("app.services.lgdb_adj_factor_backfill", "LGDB_URL"),
@@ -29,8 +29,14 @@ CONSUMERS = [
     ("app.services.lgdb_daily_ohlcv_backfill", "LGDB_URL"),
     ("app.services.lgdb_minute_backfill", "LGDB_URL"),
     ("app.services.lgdb_quality_audit", "LGDB_URL"),
-    ("app.api.s10_premium", "LGDB_URL"),
-    ("app.api.trades", "LGDB_URL"),
+]
+
+# 这三个模块 2026-11-06 起改为调用 `services/lgdb_fetch.py`（M13 统一退避），
+# 自身不再持有端点常量 —— 反向钉住它们不许再出现写死的地址。
+DELEGATING_MODULES = [
+    "app.services.s10_momentum",
+    "app.api.s10_premium",
+    "app.api.trades",
 ]
 
 
@@ -100,3 +106,14 @@ def test_consumers_share_the_same_endpoint(module_path, attr):
     url = getattr(mod, attr)
     assert url == lgdb_endpoint.LGDB_URL, f"{module_path}.{attr} 未走单一真源"
     assert "10.10.10.15" not in url, f"{module_path} 仍指向已停服的备份机"
+
+
+@pytest.mark.parametrize("module_path", DELEGATING_MODULES)
+def test_delegating_modules_have_no_hardcoded_endpoint(module_path):
+    """改走 lgdb_fetch 后自身不得再写死地址（否则又是一份会漂的真源）。"""
+    import inspect
+
+    mod = importlib.import_module(module_path)
+    source = inspect.getsource(mod)
+    assert "10.10.10." not in source, f"{module_path} 里出现了写死的 LGDB 地址"
+    assert "7899" not in source, f"{module_path} 里出现了写死的 7899 端口"

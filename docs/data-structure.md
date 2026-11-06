@@ -2,7 +2,7 @@
 
 > **用途**：`AGENTS.md` 只留指引，本文承载「改数据相关代码时才需要」的细节。
 > **维护责任**：改动数据源、字段口径、本地布局后**必须同步本文**，否则 agent 会按过期文档写错代码。
-> **最后核对**：2026-11-02（对应 TSP v0.3.25）。
+> **最后核对**：2026-11-06（对应 TSP v0.3.30）。
 > 易变值（数量/版本/端口）真源是 `docs/agent-facts.yaml`，本文不重复登记，只讲结构与口径。
 
 ---
@@ -218,6 +218,7 @@ curl -s "http://10.10.10.10:3021/realtime?symbols=510300.SH,501225.SH"
   换算方式**不统一**：`plugins/fuyao`、`plugins/tdxquant` 用 `floor(股/100)`，`services/lgdb_*_backfill.py`（minute/daily_ohlcv/daily_ext/lof_etf）用 `round(股/100)`。整百股等价，非整百股差 1 手 —— 改回补代码时别混用。
 - **`amount` 单位 = 元**，与 TSP 一致，不换算。
 - **`pre_close` 只在早年错**：2014 年区间恒为前日 `close` 的 0.42~0.44 倍（未复权口径），近 6 日 0 处异常。近年涨跌计算安全；早年复权链推算必须换 `adj_factor`。
+- **股票的 `pre_close` 不是 `pct_chg` 的分母**：它是原始昨收，除权日与交易所参考价相差可达 28pp。2026-11-06 起 `kline_daily_ext` / `kline_etf_daily_ext` 新增 `ref_close`（股票 = `close/(1+pct_chg/100)`，ETF = `pre_close`），算涨跌幅/涨跌停/振幅优先用它或直接用 `pct_chg`。
 - **北交所分钟K 是硬缺口**（2026-10-23 复测）：gtimg `mkline` 对 `bj920000` 返 `m1: []`；桥 `POST /minute` 对 `920000.BJ` 返 `{"data": []}`，沪深同参数返 242 根。
   ⚠️ **别被「BJ 行数 > 0」误导** —— 2026-10-23 起当日分区确实有数万行 BJ，但 `source` 全是 `intraday_buffer`（快照合成，无官方 OHLC）；10-19~10-22 分区 BJ 行数为 0。
   判据必须看 `source` 构成（出现 `gtimg`/`lgdb` 才算官方数据），**不要写死行数**——盘中每 300s 落盘一次，同一天内实测从 37061 涨到 40591。
@@ -438,7 +439,7 @@ data/ext_data/ext_market_mood/timeseries/date=*/part.parquet
 
 上游若新增第 4 种，网关输出 `unknown_<n>` **不丢行**。
 
-### ⚠️ 明细与汇总口径不同：收盘状态 vs 全天曾封板
+### ⚠️ 明细与汇总口径不同：收盘状态 + 覆盖范围不同
 
 **这是使用这两张表前必须知道的口径，否则会把数读错。**
 
@@ -447,21 +448,19 @@ data/ext_data/ext_market_mood/timeseries/date=*/part.parquet
 | 口径 | 涨停 | 跌停 | 炸板 |
 | :--- | ---: | ---: | ---: |
 | `ext_limit_board` 明细行 | **47** | 82 | 32 |
-| `ext_market_mood` 的 summary（N004/N005/N006） | **76** | 49 | 86 |
+| `ext_market_mood` 的 summary（N005/N006 + 明细派生） | **49** | 86 | 32 |
 
-经分钟K 逐只核实，**差异不是数据错误，是统计时点不同**：
+2026-11-05 的 54 个交易日实测确认：
 
-| 判定项 | 实测结果 |
-| :--- | :--- |
-| 明细「涨停」47 只 | 用分钟K 看，**33 只封死后全天未开板，14 只盘中开过板** |
-| 明细「炸板」32 只 | **全部 32 只收盘价低于当日最高价**，是真炸板，无一只是「最终封死」 |
-| 明细「涨停」+「炸板」 | 47 + 32 = **79** 只曾封过板 |
-| 汇总 `N004`（涨停） | **76** —— 与 79 仅差 3（3.8%） |
+- `N005` = 收盘涨停家数（与本地全市场理论价判定 MAE 0.69）；
+- `N006` = 收盘跌停家数（MAE 1.07）；
+- `N004` 语义未证实（对“盘中触板” MAE 48.94），**不落库、不要使用**；
+- `broken` 不是 summary 字段，必须由明细 `count(limit_type==3)` 派生。
 
 **结论**：
-- 明细的 `limit_type` 记录的是**收盘时点的状态**：收盘涨停记 `limit_up`，盘中涨停过但收盘没封住记 `broken`。
-- 汇总的 `N004` 统计的是**全天曾经封过板的家数**（≈ 明细 `limit_up` + `broken` 之和）。
-- 两者**不能直接相减**；做「今天几只涨停」的统计要用汇总，做「这只票涨停原因/封单额/连板高度」要用明细。
+- 明细和 summary 都是**收盘状态**；差异来自 coverage/收录范围（2026-10-30 涨停差 2 只、跌停差 4 只），不是“明细是收盘、汇总是全天曾封板”。
+- 两者**不能直接相减**；做「今天几只涨停」的统计用 summary 的 `limit_up/limit_down`，做「这只票涨停原因/封单额/连板高度」用明细。
+- `ext_market_mood` 的 `limit_up` 已改为 N005、`limit_down` 已改为 N006、`broken` 已改为明细派生；不要再按旧 N004/N005/N006 顺序解释。
 
 > ⚠️ 早期版本的本节曾写「明细只覆盖主板 10% 涨停，漏了创业板/科创板/北交所 13 只」——**该结论已作废**。
 > 59 个交易日（2026-08-04~2026-11-02，3887 个涨停次）的覆盖度审计给出实测覆盖率：
@@ -485,8 +484,8 @@ data/ext_data/ext_market_mood/timeseries/date=*/part.parquet
 **同样不要再做的**：把 `ext_limit_board` 与日K 推算的涨停名单做"对账告警"级联（会天天告警），
 或按板块拆成多张表（`sz30`/`sh68`/`bj` 各一张）。
 
-> 若将来真要做更全的涨停统计，正确做法是**只用汇总表 `ext_market_mood`**（全市场口径），
-> 而不是去补明细 —— 汇总本来就覆盖全市场，只是没有逐股明细。
+> 若将来真要做更全的涨停统计，正确做法是**只用汇总表 `ext_market_mood` 的 `limit_up/limit_down`**（全市场口径），
+> 而不是去补明细；N004 不可当涨停数使用。
 
 
 > 实测踩坑记录：第一次核对时误把 `bars.get(count=2)` 返回的「最新两根」当成目标日，
@@ -604,13 +603,14 @@ curl -s -X POST -b "tf_session=$SID" \
 
 `kline_minute` 的 8/9 列问题已修（见下），但**日K 层同样存在列签名分裂，且带列序变化**。读代码时不能假设「分区文件名同构 = 列同构」。
 
-| 表 | 签名数 | 分布 |
-| :--- | :-: | :--- |
-| `kline_daily` | 2 | 6492 个 8 列（`symbol,date,open,high,low,close,volume,amount`，2000-01-04~2026-10-21）<br>8 个 9 列（`symbol,close,open,high,low,volume,amount,quote_ts,date`，2026-10-22 起至今） |
-| `kline_etf_daily` | 3 | 5444 个 8 列（`date` 在第 2 位）<br>3 个 8 列（`date` 移到第 8 位）<br>3 个 9 列（多 `source`） |
-| `kline_daily_ext` | 2 | 6492 个 13 列 / 5 个 16 列（多 `turnover`/`volume_hand`/`source`） |
-| `kline_etf_daily_ext` | 2 | 3097 个 13 列 / 5 个 16 列（同上） |
-| `kline_daily_enriched` / `kline_etf_enriched` | 1 | 无漂移 |
+| 表 | 2026-11-06 审计分布 |
+| :--- | :--- |
+| `kline_daily` | 6492 个历史分区缺 `quote_ts`；另有 3 个分区类型/列序漂移、8 个分区列序漂移。最近 5 个分区未全部通过契约 |
+| `kline_etf_daily` | 5444 个历史分区缺 `source`；旧分区有列序漂移；最近 5 个文件中仅 2 个符合契约 |
+| `kline_daily_ext` / `kline_etf_daily_ext` | 历史 13/16 列分区仍存在；当前 registry 契约是 17 列（2026-11-06 新增 `ref_close`），最新分区已对齐 |
+| `kline_daily_enriched` / `kline_etf_enriched` | 无漂移 |
+| `kline_index_daily` | 1990 个历史分区缺 `quote_ts`；另有 19 个分区列序漂移 |
+| `kline_index_enriched` | 1990 个历史分区缺 `quote_ts`；当前窄表契约为 12 列，最近分区符合 |
 
 三点必须知道：
 
@@ -618,7 +618,7 @@ curl -s -X POST -b "tf_session=$SID" \
 2. **`volume` dtype 是另一组分裂**，与列序那组**不同源**：`kline_daily` 的 `Int64` 只有 4 个分区（2026-10-22 / 10-26 / 10-27 / 11-02），其余 6496 个是 `Float64`（含同样列序异常的 10-23、10-28~10-30）。两组别混为一谈，归因不同。
 3. **读侧统一走 `app/parquet.py` 的 `scan_daily_parquet` / `scan_enriched_parquet`**：它 `missing_columns="insert"` + `extra_columns="ignore"` + 显式 `schema` + `integer_cast="allow-float"`，把上述漂移全部吸收。**绕过它直接 `pl.scan_parquet` 就会踩坑。**
 
-> 已知待办：`kline_daily_ext` 的 5 个 16 列分区（10-26~10-30）计划由 `lgdb_trim_ext_columns.py` 裁回 13 列，尚未执行。
+> **列数真源以 `schema_registry.py` + `scripts/ops/schema_audit.py` 为准。** 当前 `kline_daily_ext` / `kline_etf_daily_ext` 的 17 列（含 `ref_close`）是正确契约，不要再裁回 13 列；历史 13/16 列分区属于待治理的 schema 漂移，是否回填见交接文档。
 
 **分钟K三条写入链**（这是 `width 9 vs width 8` 报错的根源）：
 
@@ -635,6 +635,27 @@ polars 的 `concat`/`vstack` **按位置对齐**（`diagonal` 也只按名不按
 `POST /api/data/integrity/scan` 的请求体是 `IntegrityScanIn`：`lookback_days`（1~366，默认 30）+ `asset_types`（stock/etf/index 子集）。**不接受 shallow/deep 开关**——`integrity_check.run_check()` 内部恒 `deep=True`（逐文件校验日K字段与数值）。
 
 「只看元数据的轻量扫描」是另一条路：直接调 `data_integrity.scan_recent_integrity(deep=False)`，服务内部 `boot_integrity_check` 与 `daily_pipeline` 用的是这条。**API 上不暴露**。判读报告时注意 `GET /api/data/integrity` 返回的是最近一次落盘报告（`data/user_data/integrity_report.json`），不是实时结果。
+
+### 6.3 Schema 契约与健康快照（2026-11-06 新增）
+
+- **新写入真源**：`backend/app/services/schema_registry.py`。日K/ETF/指数/enriched/
+  分钟/复权/维表等核心表登记了列名、类型、顺序、主键和写入语义；仓库的
+  `_write_daily_partition`、实时 merge、实时 enriched 覆写和精确修补在落盘前
+  `normalize_frame()`。缺列补 null、按契约 cast、按规范顺序排列。
+- **历史不重写**：registry 只约束新写入；老分区允许缺列/多列/列序漂移，读侧
+  继续走 `scan_parquet_compat` / `scan_daily_parquet` 等具名兼容读取。
+- **只读审计**：`scripts/ops/schema_audit.py --all --last 5` 打印每张表的 schema
+  变体数、缺列、多列、列序和类型差异。默认不因历史漂移返回失败；
+  `--fail-on-drift` 只检查最近 N 个文件。
+- **健康快照**：`backend/app/services/data_health.py` 计算覆盖、新鲜度、schema
+  和跨表 symbol 差集；`GET /api/data/status` 返回 `coverage_ratio`、
+  `schema_ok`、`consistency_ok`、`status` 和完整的 `health` 对象。
+- **已知缺口**：`docs/known-gaps.yaml`。这里只登记已确认、暂不自动修复的缺口；
+  新发生的问题不应写进去，否则会把新事故误当成已接受状态。
+  `data_integrity` 按 `table` + 可选 `kind` + `since/until` +
+  `symbols`/`symbol_prefixes` 匹配，多品种 issue 必须全部命中；只有
+  `status: accepted` 会降级为 accepted（不进修补队列、不计 `repairable_count`、
+  不阻断 `assert_usable`），`open`/`closed` 仍按普通问题处理。
 
 ---
 

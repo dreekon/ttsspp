@@ -53,7 +53,9 @@ def app_env(tmp_path, monkeypatch):
 
 
 def finished(store, jid):
-    deadline = time.monotonic() + 3
+    # 修补 job 会跑 polars 重算, 冷缓存下 3 秒会偶发超时(2026-11-06 实测);
+    # 这里只验证语义, 不是性能门槛。
+    deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         job = store.get(jid)
         if job["status"] in ("succeeded", "failed"):

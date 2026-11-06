@@ -1,0 +1,389 @@
+# 上游升级冲突面清单（人工维护，scripts/ops/upgrade_surface.py 校验）
+#
+# 目的：把「官方文件被我们改了什么」和「纯新增、不会冲突的文件」分开。
+# 升级上游时先看 core_patches，再按 patch_points 逐点复核；new_modules 只需
+# 原样保留/复制，不需要合并官方实现。
+#
+# 规则：
+#   - core_patches 是**修改过的官方文件**，升级时必须逐个复核；
+#   - new_modules 是**新增文件**，理论上无冲突，但被核心 import 的必须保留；
+#   - 纯新增测试/文档不需要登记，避免清单变成流水账。
+version: 1
+
+baseline:
+  commit: 3cf0f817b49090cb2e55b43eb0d5051232f98abc
+  describe: v0.3.30-100-g3cf0f817
+  version: v0.3.30
+  recorded_at: "2026-11-06"
+
+# 升级时按这个顺序处理：先保住新增模块，再合并核心补丁，最后跑测试。
+core_patches:
+  - path: backend/app/services/daily_health.py
+    level: L3
+    purpose: 日K完整性状态：known-gaps accepted、过期 symbol_regression 只报告不阻断、存量清理。
+    patch_points:
+      - _symbol_regression_is_stale
+      - record_scan
+      - assert_usable
+      - prune_stale_state
+    tests:
+      - backend/tests/test_daily_health_state.py
+      - backend/tests/test_known_gaps.py
+    upgrade_action: 保留窗口过滤；若上游重写状态文件结构，先跑 test_daily_health_state.py。
+
+  - path: backend/app/services/data_integrity.py
+    level: L3
+    purpose: 少品种检测（比例容差）、known-gaps 判定、boot 自检 5 天窗口、pending_issues。
+    patch_points:
+      - scan_recent_integrity
+      - _scan_calendar
+      - accepted_gap / is_accepted / pending_issues
+      - boot_integrity_check
+      - within_auto_repair_window
+    tests:
+      - backend/tests/test_data_integrity.py
+      - backend/tests/test_known_gaps.py
+      - backend/tests/test_integrity_symbol_repair.py
+    upgrade_action: 若上游新增 issue kind，确认 known_gaps 与窗口过滤仍覆盖它。
+
+  - path: backend/app/services/integrity_check.py
+    level: L3
+    purpose: 自检报告 accepted / report_only / repairable 语义，窗口外少品种仅报告。
+    patch_points:
+      - _repairable
+      - _make_report
+      - run_repair
+    tests:
+      - backend/tests/test_known_gaps.py
+      - backend/tests/test_data_integrity_api.py
+    upgrade_action: 报告字段是前端契约，改动需同步 frontend/src/lib/api.ts。
+
+  - path: backend/app/jobs/daily_pipeline.py
+    level: L3
+    purpose: 日更 Step 0 known-gaps 修补、盘后补跑 day_override、调度重试与一次性 job。
+    patch_points:
+      - _pipeline_with_state / _pipeline_retry
+      - _scheduled_pipeline_task
+      - start_scheduler
+    tests:
+      - backend/tests/test_daily_pipeline_retry_target.py
+      - backend/tests/test_data_integrity.py
+    upgrade_action: 上游若重排 Step 0，必须保留 repair_known_data + assert_usable 的顺序。
+
+  - path: backend/app/tickflow/repository.py
+    level: L3
+    purpose: 写路径 schema 归一化、整分区覆写品种守卫、merge 保留 source/quote_ts。
+    patch_points:
+      - _write_daily_partition
+      - _optimistic_upsert_partition
+      - flush_live_daily_asset
+      - normalize_frame 调用点
+    tests:
+      - backend/tests/test_repository_schema_contract.py
+      - backend/tests/test_etf_daily_no_stock_pollution.py
+    upgrade_action: 写路径守卫不能被上游的「整分区替换」新入口绕过；新增写入口必须复查。
+
+  - path: backend/app/services/kline_sync.py
+    level: L3
+    purpose: 分钟/日K同步：保留上游没有的插件化实时快照、分钟分区列对齐与 gtimg 实时前置源。
+    patch_points:
+      - _realtime_snapshot_records
+      - _MINUTE_CANONICAL_COLUMNS / _align_minute_columns / _read_minute_partition_wide
+      - _write_minute_partition
+      - sync_minute_batch
+      - _fetch_minute_single (gtimg pre-source)
+    tests:
+      - backend/tests/test_minute_routing.py
+      - backend/tests/test_minute_range_api.py
+      - backend/tests/test_symbol_data_concurrency.py
+    upgrade_action: v0.3.31 已实现 ETF 分表；不要恢复本地重复的 _minute_table / ETF 迁移清理。
+
+  - path: backend/app/price_limits.py
+    level: L3
+    purpose: 涨跌停价回填与哨兵（无涨跌停 10000、missing_pre_close 保留 null）。
+    patch_points:
+      - 涨跌停价计算/回填函数
+    tests:
+      - backend/tests/test_price_limits_ref_close.py
+      - backend/tests/test_backfill_price_limits.py
+    upgrade_action: 交易所口径变化时先改测试样本，再改实现。
+
+  - path: backend/app/services/pipeline_state.py
+    level: L3
+    purpose: ETF 覆盖审计（1% 容差）、缺失摘要、分母口径；日更就绪判定不再只看股票 enriched。
+    patch_points:
+      - core_ready
+      - etf_coverage
+      - missing_summary
+    tests:
+      - backend/tests/test_pipeline_state.py
+      - backend/tests/test_data_status_denominator.py
+    upgrade_action: 若上游重写 core_ready，保留 ETF/指数覆盖告警（只报不阻断）。
+
+  - path: backend/app/services/index_sync.py
+    level: L3
+    purpose: 指数/ETF 维表 status/source_coverage、ETF 复权因子事件窗口、ETF 覆盖审计 1% 容差。
+    patch_points:
+      - sync_index_instruments
+      - sync_etf_instruments
+      - sync_etf_adj_factor
+      - sync_and_persist_etf_daily
+      - _begin_etf_coverage_audit / _end_etf_coverage_audit
+    tests:
+      - backend/tests/test_instrument_status.py
+      - backend/tests/test_etf_adj_factor.py
+    upgrade_action: 维表新增列时确认 apply_instrument_status 不覆盖上游字段。
+
+  - path: backend/app/services/instrument_sync.py
+    level: L3
+    purpose: 股票维表写入前派生 status/is_tradable，并保留股本等上游字段。
+    patch_points:
+      - sync_instruments
+      - _preserve_share_fields
+    tests:
+      - backend/tests/test_instrument_sync_share_fields.py
+      - backend/tests/test_instrument_status.py
+    upgrade_action: 上游若新增维表列，保留 share 字段白名单需要同步扩展。
+
+  - path: backend/app/services/lgdb_backfill_lof_etf.py
+    level: L3
+    purpose: LOF/ETF 日K回补：维表优先分类、write_into 去污染、批量写入。
+    patch_points:
+      - fetch_day
+      - symbols_from_ext
+      - write_into
+      - run
+    tests:
+      - backend/tests/test_lgdb_backfill_write_into.py
+      - backend/tests/test_etf_daily_no_stock_pollution.py
+    upgrade_action: 分类规则必须保持「维表优先于历史 kline_daily 并集」。
+
+  - path: backend/app/services/lgdb_daily_ext_backfill.py
+    level: L3
+    purpose: 日K扩展表回补：维表优先分类、ref_close、写入守卫。
+    patch_points:
+      - load_symbol_sets
+      - classify
+      - fetch_symbol_day
+      - write_partition
+    tests:
+      - backend/tests/test_lgdb_daily_ext_ref_close.py
+      - backend/tests/test_lgdb_ext_classification.py
+    upgrade_action: ref_close 是复权/涨跌停口径依赖字段，不能丢。
+
+  - path: backend/app/api/data.py
+    level: L3
+    purpose: 数据状态聚合（覆盖率/分母/stats_pending）、完整性扫描与修补 job 接线。
+    patch_points:
+      - _safe_aggregate_daily
+      - _safe_aggregate_enriched
+      - _safe_aggregate_etf_daily
+      - _safe_aggregate_financials
+      - status
+      - _start_integrity_job
+    tests:
+      - backend/tests/test_data_status_denominator.py
+      - backend/tests/test_data_status_busy.py
+      - backend/tests/test_data_integrity_api.py
+    upgrade_action: 新增聚合查询时保持「先返回旧快照、后台重算」的语义。
+
+  - path: backend/app/api/financials.py
+    level: L3
+    purpose: 财务 /status 三态 landed/reason/schedule。
+    patch_points:
+      - financial_status
+    tests:
+      - backend/tests/test_financials_status.py
+    upgrade_action: 上游若改财务状态字段，前端财务页同步。
+
+  - path: backend/app/api/s10_premium.py
+    level: L3
+    purpose: LGDB 空 body 退避重试，统一走 services/lgdb_fetch.py。
+    patch_points:
+      - _lgdb_keys
+      - _lgdb_get
+    tests:
+      - backend/tests/test_lgdb_fetch.py
+    upgrade_action: 不要恢复各 API 自己写的 httpx 重试。
+
+  - path: backend/app/api/trades.py
+    level: L3
+    purpose: LGDB 空 body 退避重试，统一走 services/lgdb_fetch.py。
+    patch_points:
+      - _lgdb_keys
+      - _lgdb_get
+    tests:
+      - backend/tests/test_lgdb_fetch.py
+    upgrade_action: 同 s10_premium。
+
+  - path: backend/app/services/s10_momentum.py
+    level: L3
+    purpose: LGDB 空 body 退避重试，统一走 services/lgdb_fetch.py。
+    patch_points:
+      - _fetch_rows
+    tests:
+      - backend/tests/test_lgdb_fetch.py
+    upgrade_action: 同 s10_premium。
+
+  - path: backend/app/api/settings.py
+    level: L3
+    purpose: 实时行情门禁先过滤 known-gaps accepted，避免已登记源缺口反复 409。
+    patch_points:
+      - update_realtime_quotes
+    tests:
+      - backend/tests/test_known_gaps.py
+      - backend/tests/test_realtime_quotes_settings.py
+    upgrade_action: 门禁扫描范围仍是 7 天；不要把 5 天窗口改成全历史。
+
+  - path: backend/app/plugins/fuyao/provider.py
+    level: L3
+    purpose: 指数日K失败标的清单落日志（回答“缺哪 30 只”）。
+    patch_points:
+      - 指数日K批量拉取
+    tests:
+      - backend/tests/test_fuyao_provider.py
+    upgrade_action: 只改日志，不改返回结构；上游重写时可直接丢弃此补丁。
+
+  - path: backend/app/services/intraday_persist.py
+    level: L3
+    purpose: gtimg 分钟失败标的清单落日志，便于定向重试。
+    patch_points:
+      - persist_buffer_snapshot
+    tests: []
+    upgrade_action: 只改日志，不改写入语义；上游重写时可直接丢弃此补丁。
+
+  - path: frontend/src/components/data/DataIntegrityPanel.tsx
+    level: L3
+    purpose: 自检面板展示 accepted / report_only / observed 状态。
+    patch_points:
+      - DataIntegrityPanel
+    tests:
+      - frontend/src/components/data/DataIntegrityPanel.test.tsx
+    upgrade_action: 上游若重写面板，把 report_only 文案迁移到新组件。
+
+  - path: frontend/src/lib/api.ts
+    level: L3
+    purpose: IntegrityReport / issue 类型增加 accepted/report_only/observed。
+    patch_points:
+      - IntegrityReport
+    tests:
+      - frontend/src/components/data/DataIntegrityPanel.test.tsx
+    upgrade_action: 后端报告字段变化必须同步此类型。
+
+  - path: scripts/ops/eltdx_gateway.py
+    level: L3
+    purpose: eltdx 网关 raw summary 落盘、8775 端口、codes 数量上限。
+    patch_points:
+      - /limit-board
+      - /market-mood
+      - parse_requested_codes
+    tests:
+      - backend/tests/test_eltdx_gateway_contract.py
+    upgrade_action: 网关是独立进程；升级后端不影响它，但要确认端口仍是 8775。
+
+  - path: scripts/trading/scripts/system_health_check.py
+    level: L3
+    purpose: 健康检查 H1~H4（schema/跨表 symbol/覆盖）。
+    patch_points:
+      - H1
+      - H2
+      - H3
+      - H4
+    tests: []
+    upgrade_action: 改判据前先跑 --self-test（34 条坏输入）。
+
+  - path: docs/scripts/gen_data_dict.py
+    level: L3
+    purpose: 数据字典自动发现 26 张表并 --check 覆盖完整性。
+    patch_points:
+      - discover
+      - render
+      - main
+    tests: []
+    upgrade_action: 新增表后跑 --check；不要手工维护表清单。
+
+# 新增文件：不参与上游合并；被核心 import 的必须保留，否则核心启动即失败。
+new_modules:
+  - path: backend/app/services/known_gaps.py
+    kind: runtime
+    purpose: known-gaps.yaml 的读取与匹配（table/kind/date/symbol/prefix）。
+    wired_into:
+      - backend/app/services/data_integrity.py
+      - backend/app/services/daily_health.py
+      - backend/app/services/integrity_check.py
+      - backend/app/services/data_health.py
+  - path: backend/app/services/daily_partition_audit.py
+    kind: runtime
+    purpose: 日K分区品种差集、比例容差（自检/写前守卫/覆盖告警同口径）、整分区写前守卫。
+    wired_into:
+      - backend/app/services/data_integrity.py
+      - backend/app/services/pipeline_state.py
+      - backend/app/tickflow/repository.py
+      - scripts/ops/repair_daily_partitions.py
+  - path: backend/app/services/data_health.py
+    kind: runtime
+    purpose: 数据健康快照、分母与覆盖口径。
+    wired_into:
+      - backend/app/api/data.py
+      - scripts/trading/scripts/system_health_check.py
+  - path: backend/app/services/instrument_status.py
+    kind: runtime
+    purpose: 维表 status/is_tradable/source_coverage 派生。
+    wired_into:
+      - backend/app/services/instrument_sync.py
+      - backend/app/services/index_sync.py
+      - scripts/ops/derive_instrument_status.py
+  - path: backend/app/services/lgdb_fetch.py
+    kind: runtime
+    purpose: LGDB 空 body 退避重试的单一实现。
+    wired_into:
+      - backend/app/api/s10_premium.py
+      - backend/app/api/trades.py
+      - backend/app/services/s10_momentum.py
+  - path: backend/app/services/schema_registry.py
+    kind: runtime
+    purpose: 表 schema 契约与 normalize_frame。
+    wired_into:
+      - backend/app/tickflow/repository.py
+      - backend/app/services/schema_audit.py
+  - path: backend/app/services/schema_audit.py
+    kind: runtime
+    purpose: 磁盘表 schema 审计与漂移报告。
+    wired_into:
+      - backend/app/services/data_health.py
+      - scripts/trading/scripts/system_health_check.py
+      - scripts/ops/schema_audit.py
+  - path: backend/app/services/etf_adj_factor_derive.py
+    kind: runtime
+    purpose: ETF 复权因子事件推导（独立 CLI，不参与服务启动）。
+    wired_into: []
+  - path: scripts/ops/prune_integrity_state.py
+    kind: ops
+    purpose: 清理 accepted / 过期 symbol_regression 状态（默认 dry-run，--apply 前备份）。
+  - path: scripts/ops/audit_ext_boundary.py
+    kind: ops
+    purpose: 跨表 symbol 边界审计。
+  - path: scripts/ops/repair_ext_boundary.py
+    kind: ops
+    purpose: ext 表边界清理/回补。
+  - path: scripts/ops/backfill_ext_ref_close.py
+    kind: ops
+    purpose: 回补 ext 表 ref_close。
+  - path: scripts/ops/backfill_price_limits.py
+    kind: ops
+    purpose: 全量回填维表涨跌停价。
+  - path: scripts/ops/derive_instrument_status.py
+    kind: ops
+    purpose: 重算维表 status。
+  - path: scripts/ops/repair_daily_partitions.py
+    kind: ops
+    purpose: 按品种差集列出/修复历史日K分区。
+  - path: scripts/ops/repair_etf_daily_missing.py
+    kind: ops
+    purpose: ETF 日K缺失品种回补。
+  - path: scripts/ops/schema_audit.py
+    kind: ops
+    purpose: schema 审计 CLI。
+  - path: scripts/ops/upgrade_surface.py
+    kind: ops
+    purpose: 本清单的校验器：对比 git 改动与 core_patches，发现未登记分叉。
