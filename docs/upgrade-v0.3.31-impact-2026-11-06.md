@@ -68,10 +68,14 @@ v0.3.31 实现；本地重复实现与本机已无历史 `symbol=` 分区的 ETF
 - 冲突：`backend/app/services/kline_sync.py`、`backend/tests/test_minute_routing.py`
   两处文本冲突已解决；其余 111 个上游文件自动合并。
 
-## 6. 未完成
+## 6. 提交状态
 
-- 本次升级尚未提交；`docs/upgrade-manifest.yaml` 的 baseline 仍是
-  `v0.3.30-100-g3cf0f817`。提交升级后应把 baseline 更新为新 HEAD，再跑
-  `scripts/ops/upgrade_surface.py` 清零。
-- 工作区升级后仍有 192 个文件变动（含本地 88 个既有改动）；不要
-  `git reset` / `checkout -- .` / `clean`。
+- 已提交 `e0d59133`（升级与冲突收敛）和 `649ae519`（baseline 记录），
+  工作区干净。
+- `docs/upgrade-manifest.yaml` 的 baseline 已更新为 `e0d59133` / `v0.3.31`。
+- `scripts/ops/upgrade_surface.py` 当前 `failures=0`；26 条 WARN 中 25 条是
+  baseline 已吸收条目，1 条是 `HEAD(649ae519) != baseline(e0d59133)`，
+  属 manifest 自身提交位于代码基线之后的预期提示。
+- **遗留升级流程债**：官方 tag `v0.3.31` 尚未进入 `main` 祖先链，
+  `git describe` 仍显示 `v0.3.30-102-g649ae519`；处理方案见
+  [`handoff-2026-11-06-v0.3.31.md`](handoff-2026-11-06-v0.3.31.md) §3 B0。

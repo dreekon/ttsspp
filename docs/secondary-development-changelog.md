@@ -2659,5 +2659,8 @@ git revert bb8f9f95
   [`upgrade-v0.3.31-impact-2026-11-06.md`](upgrade-v0.3.31-impact-2026-11-06.md)。
 - **验证**：后端全量 `4758 passed, 8 skipped, 1 xfailed`；前端
   `tsc --noEmit` 通过、`vitest run` 643 条通过、`vite build` 通过。
-- **待提交**：升级尚未 commit；提交后把 `upgrade-manifest.yaml` baseline
-  更新为新 HEAD，再跑 `upgrade_surface.py` 清零。
+- **提交**：`e0d59133`（升级与冲突收敛）+ `649ae519`（baseline）；
+  `upgrade-manifest.yaml` baseline 已更新为 `e0d59133` / `v0.3.31`，
+  `upgrade_surface.py` `failures=0`。
+- **遗留**：官方 tag 尚未进入 `main` 祖先链；后续待办与新发现 bug 见
+  [`handoff-2026-11-06-v0.3.31.md`](handoff-2026-11-06-v0.3.31.md)。

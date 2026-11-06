@@ -1,5 +1,9 @@
 # TSP 待办优先级重排（2026-11-06）
 
+> **2026-11-06 22:30 v0.3.31 已提交**：最新交接、新增 bug B1/B2 与本次新发现
+> bug 见 [`handoff-2026-11-06-v0.3.31.md`](handoff-2026-11-06-v0.3.31.md)。
+> 本文 §4 的 T1~T16 仍然有效；其中“未提交 / 4729 passed”的旧状态以新交接为准。
+>
 > 2026-11-06 夜的最新交接（含当晚 4 个 bug 与 known-gaps 待办）：
 > [`handoff-2026-11-06-night.md`](handoff-2026-11-06-night.md)。
 
@@ -255,9 +259,11 @@
 | T15 | P3 | `X1-X4` | eltdx 回补深度、财务三表、资金流替换 | 按旧清单逐项排期 |
 | T16 | P3 | `C7/C8` | 异常波动计数、`scope=sector` 板块 JOIN | 按旧清单逐项排期 |
 
-当前基线（2026-11-06 23:50）：
+当前基线（2026-11-06 22:30）：
 
-- 后端全量 `4729 passed, 8 skipped, 1 xfailed`；
+- 升级提交 `e0d59133`，baseline 提交 `649ae519`，工作区干净；
+- 后端全量 `4758 passed, 8 skipped, 1 xfailed`；
 - 30 天自检 `status=observed / uncertain_count=0 / report_only_count=5 /
   accepted_count=1 / blocking_assets=[]`；
-- `upgrade_surface.py`：`modified_core=24 / declared_core=24 / failures=0`。
+- `upgrade_surface.py`：`modified_core=0 / declared_core=25 / failures=0`；
+  另有 26 条 WARN（25 条 baseline 已吸收 + 1 条 HEAD 与 baseline 提交不同）。

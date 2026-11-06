@@ -32,7 +32,7 @@
 | 助手、模拟盘执行、外部源码包 | `backend/app/custom/{assistant,paper_execution,source_packages}/` | L2 | 自动发现，整目录保留 |
 | 个股分析、复盘、模拟盘、信号、监控、涨停梯队、概念/行业分析、财务、异常、批次 | `frontend/src/custom/*/` | L2 | 自动发现，整目录保留 |
 | 数据源 Provider（fuyao / gtimg / LGDB 适配等） | `backend/app/plugins/<name>/` | L2/L3 | 按 provider 契约核对，不并入核心 |
-| 数据完整性 / known-gaps / 分区审计 / schema 审计 | `backend/app/services/` 的新增模块 + 24 个核心补丁 | L3 | 按 `upgrade-manifest.yaml` 的 `patch_points` 逐点合并 |
+| 数据完整性 / known-gaps / 分区审计 / schema 审计 | `backend/app/services/` 的新增模块 + 25 个核心补丁 | L3 | 按 `upgrade-manifest.yaml` 的 `patch_points` 逐点合并 |
 | 运维脚本（回补、清理、审计、升级校验） | `scripts/ops/` | 独立 | 原样保留；不依赖核心内部函数签名时无需合并 |
 | 运行态数据、状态、用户策略、扩展安装包 | `data/` | 数据 | 升级前备份，升级后校验；不参与代码合并 |
 
@@ -46,18 +46,21 @@
 
 ## 2. 当前冲突面
 
-基线：`v0.3.30-100-g3cf0f817`（commit `3cf0f817`）。
+基线：`v0.3.31` 代码提交 `e0d59133`。官方 tag `ea4d38e0` 尚未进入
+`main` 祖先链，`git describe` 仍显示 `v0.3.30-102-g649ae519`；这是待处理
+的升级流程债，详见
+[`handoff-2026-11-06-v0.3.31.md`](handoff-2026-11-06-v0.3.31.md) §3 B0。
 
 > **2026-11-06 v0.3.31 升级**：已按「官方实现为基线、本地只补上游没有的能力」
-> 应用到工作区（未提交）。ETF 分钟分表、`symbol=`→`date=` 迁移、null-datetime
+> 提交到 `main`（`e0d59133`）。ETF 分钟分表、`symbol=`→`date=` 迁移、null-datetime
 > 清理已改由官方实现，本地重复代码已删除；`kline_sync.py` 只保留插件化实时
 > 快照、分钟分区列对齐、gtimg 实时前置源 3 处增量。待办覆盖评估见
 > [`upgrade-v0.3.31-impact-2026-11-06.md`](upgrade-v0.3.31-impact-2026-11-06.md)。
-> 提交升级后再把本文件的 baseline 与 `upgrade-manifest.yaml` 一起更新为新 HEAD。
+> `upgrade-manifest.yaml` 的 baseline 已同步为 `e0d59133`。
 
 截至 2026-11-06，本地工作区：
 
-- **24 个官方文件被修改**（逐项见 `upgrade-manifest.yaml` 的 `core_patches`）；
+- **25 个官方文件被修改**（逐项见 `upgrade-manifest.yaml` 的 `core_patches`）；
 - **8 个新增后端模块**（`known_gaps` / `daily_partition_audit` / `data_health` /
   `instrument_status` / `lgdb_fetch` / `schema_registry` / `schema_audit` /
   `etf_adj_factor_derive`）；
