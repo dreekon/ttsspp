@@ -11,9 +11,9 @@
 version: 1
 
 baseline:
-  commit: 3cf0f817b49090cb2e55b43eb0d5051232f98abc
-  describe: v0.3.30-100-g3cf0f817
-  version: v0.3.30
+  commit: e0d591337c2d85b220a84ff9dced1e88e7e5c086
+  describe: v0.3.31
+  version: v0.3.31
   recorded_at: "2026-11-06"
 
 # 升级时按这个顺序处理：先保住新增模块，再合并核心补丁，最后跑测试。
