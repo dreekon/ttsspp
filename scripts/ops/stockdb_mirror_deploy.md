@@ -68,6 +68,10 @@ schtasks /create /tn "stockdb-http-mirror" /tr "C:\Users\administrator\run_http_
 #     的 onstart 任务在 +72h 被终止（11-03 18:39:39 → 11-06 18:39:39），
 #     8000 静默停摆到次日 10:25，且没有任何告警。
 #     ⚠️ 两个镜像任务都必须显式设 PT0S（不限时），否则 72h 后必被杀。
+#     脚本本身把 python 放后台，每 10s 探一次 /health；进程消失或连续 3 次
+#     健康检查失败就重启。看门狗任务因此在有镜像时长期处于 Running（后续
+#     5 分钟触发被 Task Scheduler 跳过），这是设计内的单实例保护；
+#     LastTaskResult=0x800710E0 即「任务仍在运行」，不是失败。
 schtasks /create /tn "stockdb-http-watchdog" /tr "C:\Users\administrator\run_http_mirror.bat" `
   /sc minute /mo 5 /ru SYSTEM /rl HIGHEST /f
 
@@ -96,7 +100,7 @@ schtasks /change /tn "stockdb-service" /disable
 | `daily_sync.bat` | `D:\stockdb\_daily_sync.bat` | 跑一轮完整流程 |
 | `daily_sync_loop.py` | `D:\stockdb\_daily_sync_loop.py` | 守护重试，直到今天有 ready |
 | `make_ready.py` | `C:\Users\administrator\make_ready.py` | **按 manifest 指纹**决定写不写 ready |
-| `run_http_mirror.bat` | `C:\Users\administrator\run_http_mirror.bat` | 镜像启动器：幂等（`/health` 已 ok 就退出）+ 清理僵死进程 + 退出后 10s 重启 |
+| `run_http_mirror.bat` | `C:\Users\administrator\run_http_mirror.bat` | 镜像监督器：幂等（`/health` 已 ok 就退出）+ 清理僵死进程 + 后台拉起 + 每 10s 探活、连续 3 次失败重启 |
 
 **`make_ready.py` 的指纹校验不能省。** 原版无条件写 ready，而编排器
 rc=0 也包含「重试 6 次后放弃、零字节增长」这种情况 —— 照写就会让 NAS
