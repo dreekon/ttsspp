@@ -11,10 +11,10 @@
 #   - 纯新增测试/文档不需要登记，避免清单变成流水账。
 version: 1
 baseline:
-  commit: e7c23c38769e2c8321dc297623a7333f17bee457
-  describe: v0.3.31-109-ge7c23c38
+  commit: f60c2e5a3c3bf9eb910cc975fd58faa68c595cb6
+  describe: v0.3.33-110-gf60c2e5a
   version: v0.3.33
-  recorded_at: '2026-11-07'
+  recorded_at: "2026-11-07"
 core_patches:
 - path: backend/app/api/abnormal.py
   level: L3
