@@ -49,6 +49,8 @@ from pathlib import Path
 
 import polars as pl
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 TABLE = "kline_daily"
 EXT = "kline_daily_ext"
 RND = 3  # 官方: /100000 再取 3 位有效（即百分数保留 3 位小数）
@@ -228,6 +230,9 @@ def main() -> int:
                             "pre_close_raw", "pct_chg_raw", "amplitude_raw")
                 if c in old.columns]
         merged = old.drop(drop).join(g, on=["symbol", "date"], how="left")
+        from app.tickflow.repository import assert_canonical_write_path
+
+        assert_canonical_write_path(target, "lgdb_ext_backfill")
         merged.write_parquet(target)
         written += merged.height
         if i % 200 == 0 or i == total:

@@ -449,6 +449,9 @@ def write_partition(df: pl.DataFrame, out_dir: Path, d: str) -> int:
         df = pl.concat([old, df], how="vertical_relaxed")
     df = df.unique(subset=["symbol", "date"], keep="last")
     df = df.sort("symbol")
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(target, "lgdb_ext_backfill")
     df.write_parquet(target)
     return df.height
 

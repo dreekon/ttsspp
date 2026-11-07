@@ -119,7 +119,9 @@ def main() -> None:
             print(f"{ymd}: 无数据")
             continue
         df = pl_rows(all_rows)
-        written = _write_minute_partition(df, DATA_DIR / "kline_minute")
+        written = _write_minute_partition(
+            df, DATA_DIR / "kline_minute", writer="minute_pipeline"
+        )
         print(f"{ymd}: rows={df.height} symbols={df['symbol'].n_unique()} written={written} ({time.time()-t0:.1f}s)")
 
 

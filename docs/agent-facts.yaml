@@ -75,6 +75,11 @@ facts:
     value: "10.10.10.10"
     probe: tcp_port
     port: 22
+  stockdb.snapshot:
+    value: "/vol1/1000/appdata/stockdb/snapshot/current.json"
+    probe: none
+    verified_at: "2026-11-07"
+    note: "NAS 每表水位快照 (D11-D14)。由 stockdb-watch.service 常驻监听 .15 的 manifest_sha256；变化才跑 nas_daily_sync.sh，未变 no-op。同步后 table_watermark.py 查 7899 自算每表 rows/max_date/sha256 并原子发布 current.json；失败写 stale.json 且保留旧 current。compare_read_model.py 做双跑对账，结果在 snapshot/compare/latest.json。TSP 侧 /api/data/read-model 展示；默认 TSP_READ_MODEL_MODE=off，回滚即改回 off。"
   lgdb.bridge:
     value: "http://10.10.10.10:3021/health"
     probe: http

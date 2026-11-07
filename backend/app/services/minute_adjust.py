@@ -259,11 +259,22 @@ def migrate_minute_to_raw(
                     )
                     tmp = part.with_suffix(".parquet.tmp")
                     fixed.write_parquet(tmp)
+                    # 与 _write_minute_partition 共用同一把分钟分区锁；锁顺序
+                    # 保持「仓库写锁 → 分钟锁」，避免与流式落盘互相等待。
+                    from app.services.kline_sync import _assert_writer, _minute_write_lock
+
+                    table = minute_root.name
+                    _assert_writer(table, "minute_pipeline")
+
+                    def _replace() -> None:
+                        with _minute_write_lock(table, minute_root):
+                            tmp.replace(part)
+
                     if write_lock is not None:
                         with write_lock:
-                            tmp.replace(part)
+                            _replace()
                     else:
-                        tmp.replace(part)
+                        _replace()
                     stats["converted_symbols"] += conv.height
             except Exception as e:
                 stats["failed"] += 1

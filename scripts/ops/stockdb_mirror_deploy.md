@@ -17,7 +17,8 @@
          ▼
 NAS (10.10.10.10, Linux)    读服务端
     ├─ stockdb.service :7899       TSP 唯一读源
-    ├─ stockdb-sync.timer          16:10 触发，轮询 ready 后同步
+    ├─ stockdb-watch.service       常驻：ready 指纹变了才同步，未变 no-op
+    ├─ snapshot/current.json       每表水位 + 原子发布指针
     └─ lgdb-tsp-bridge :3021       → 127.0.0.1:7899
 ```
 
@@ -26,15 +27,42 @@ NAS (10.10.10.10, Linux)    读服务端
 
 ## 关键设计
 
-### 1. ready 信号驱动，不猜时间
+### 1. ready 信号驱动，不猜时间（D12）
 `.15` 每日流程跑完（下载 + 生成 manifest）后才写 `sync_ready.json`。
-NAS 侧轮询它，而不是按固定时间同步——实测下载耗时 20 分钟到 2 小时波动，无法预估。
+NAS 侧的 `stockdb_watch.py` 常驻轮询它，而不是按固定时间同步——实测下载耗时
+20 分钟到 2 小时波动，无法预估。
 
 ```json
 {"ts": 1793501683, "iso": "2026-11-01 10:54:43"}
 ```
 
-NAS 比对的是**日期**，昨天的标记不会触发今天的同步。
+NAS 比对的是 `manifest_sha256`：
+- 与 `snapshot/last_seen.json` 相同 → **no-op**；
+- 与 `snapshot/current.json` 的 `source_manifest_sha256` 相同 → 只更新 last_seen；
+- 出现新指纹 → 触发一次 `nas_daily_sync.sh`。
+
+不再有“今天必须 ready，否则 6 小时超时”的语义。
+
+### 1b. 每表水位 + 原子发布（D11/D13）
+`manifest.txt` 是文件级清单，没有表语义。同步完成后 `table_watermark.py` 查
+`stockdb.service:7899` 自算每表：
+
+```json
+{"table":"日k","rows":20019761,"max_date":"2026-11-06",
+ "sha256":"…","sha256_scope":"watermark","published_at":"…"}
+```
+
+整份水位算 `snapshot_id`，先写 `snapshot/staging/<id>.json`，校验通过后
+`os.replace` 成 `snapshot/current.json`。失败只写 `snapshot/stale.json`，
+旧 current 保留；`--rollback <snapshot_id>` 可从 `snapshot/history/` 切回。
+
+分钟表全量 `len` 很慢（实测 >180s），默认 1800s；超时写
+`rows=null + rows_status=timeout`，不伪造行数。
+
+### 1c. 双跑对账（D14）
+`compare_read_model.py` 比较已发布水位与实时 stockdb，写
+`snapshot/compare/latest.json`。TSP 侧 `/api/data/read-model` 展示结果；
+只有 `TSP_READ_MODEL_MODE=on` 且配置了兼容端点时才切行情 URL，回滚改回 `off`。
 
 ### 2. 停服才是必须的
 LevelDB 运行时对 9 个文件持有 Windows 独占锁：
@@ -101,6 +129,17 @@ schtasks /change /tn "stockdb-service" /disable
 | `daily_sync_loop.py` | `D:\stockdb\_daily_sync_loop.py` | 守护重试，直到今天有 ready |
 | `make_ready.py` | `C:\Users\administrator\make_ready.py` | **按 manifest 指纹**决定写不写 ready |
 | `run_http_mirror.bat` | `C:\Users\administrator\run_http_mirror.bat` | 镜像监督器：幂等（`/health` 已 ok 就退出）+ 清理僵死进程 + 后台拉起 + 每 10s 探活、连续 3 次失败重启 |
+| `genman.py` | `C:\Users\administrator\genman2.py` | manifest 生成；必须 `tmp + os.replace` 原子写，避免 NAS 读到半截清单 |
+
+NAS 侧新增：
+
+| 文件 | 部署到 | 作用 |
+| :--- | :--- | :--- |
+| `table_watermark.py` | `/vol1/1000/appdata/stockdb/` | 每表水位采集 + staging/校验/原子发布 `current.json` |
+| `compare_read_model.py` | 同上 | 快照水位 vs 实时 stockdb 双跑对账 |
+| `stockdb_watch.py` | 同上 | 常驻 watcher：ready 指纹变化才同步 |
+| `nas_daily_sync.sh` | 同上 | 单次同步 + CURRENT 修复 + 水位发布 |
+| `stockdb-watch.service` | `/etc/systemd/system/` | watcher 的 systemd 单元 |
 
 **`make_ready.py` 的指纹校验不能省。** 原版无条件写 ready，而编排器
 rc=0 也包含「重试 6 次后放弃、零字节增长」这种情况 —— 照写就会让 NAS
@@ -123,10 +162,20 @@ elif stockdb_stopped:
 
 ```bash
 systemctl enable --now stockdb.service       # 7899 读服务
-systemctl enable --now stockdb-sync.timer    # 16:10 触发同步
+systemctl disable --now stockdb-sync.timer   # 旧的固定时刻触发（已由 watcher 取代）
+systemctl enable --now stockdb-watch.service # 常驻 watcher
 ```
 
 `stockdb.service` 要点：`Restart=always`、`OOMScoreAdjust=-500`（曾因 OOM 被杀）。
+
+手工验证：
+
+```bash
+cd /vol1/1000/appdata/stockdb
+python3 table_watermark.py --base snapshot --publish --source-manifest-sha <sha>
+python3 compare_read_model.py --base snapshot
+python3 table_watermark.py --base snapshot --rollback <snapshot_id>
+```
 
 ## 维护
 
@@ -135,6 +184,10 @@ systemctl enable --now stockdb-sync.timer    # 16:10 触发同步
 **排查**：
 ```bash
 tail -30 /vol1/1000/appdata/stockdb/nas_daily_sync.log   # NAS 同步日志
+tail -30 /vol1/1000/appdata/stockdb/stockdb_watch.log    # watcher 触发/no-op 日志
+cat /vol1/1000/appdata/stockdb/snapshot/current.json     # 已发布每表水位
+cat /vol1/1000/appdata/stockdb/snapshot/compare/latest.json  # 最近双跑对账
+cat /vol1/1000/appdata/stockdb/snapshot/stale.json       # 存在即发布失败/未恢复
 tail -20 /vol1/1000/appdata/stockdb/stockdb_sync.log     # .15 下载日志
 ssh win10ltsc "type D:\stockdb\_http_watchdog.log"       # 镜像启停记录（.15）
 curl -s http://10.10.10.15:8000/health                   # 镜像判活，应返回 status=ok
@@ -142,7 +195,7 @@ curl -s http://10.10.10.15:8000/health                   # 镜像判活，应返
 
 **手动触发一次完整同步**：
 ```bash
-ssh fnos "systemctl start stockdb-sync.service"
+ssh fnos "systemctl stop stockdb-watch.service && bash /vol1/1000/appdata/stockdb/nas_daily_sync.sh; systemctl start stockdb-watch.service"
 ```
 
 **回滚到 `.15` 直接读**（NAS 出问题时）：

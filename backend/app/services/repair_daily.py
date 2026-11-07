@@ -117,10 +117,17 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
             emit("sync_daily", 45 + int(10 * i / max(len(targets), 1)), f"写入已校验的 {target.day} 修补日K")
             table = daily_dirname(target.asset_type)
             frame = pl.read_parquet(staging / table / f"date={target.day}/part.parquet")
+            writer = {
+                "kline_daily": "daily_pipeline",
+                "kline_index_daily": "index_pipeline",
+                "kline_etf_daily": "etf_daily_pipeline",
+            }[table]
+
             repo.replace_daily_rows(target.asset_type, target.day, frame,
                                     symbols=list(target.symbols) if target.symbols is not None else None,
                                     backup_dir=backup_dir / table / f"date={target.day}",
-                                    remove_symbols=removals[target])
+                                    remove_symbols=removals[target],
+                                    writer=writer)
             if removals[target]:
                 emit("sync_daily", 55, f"已备份并清理 {target.day} 的非交易遗留记录 ({len(removals[target])} 只)")
             remaining = data_integrity.inspect_daily_partition(root, table, target.day)

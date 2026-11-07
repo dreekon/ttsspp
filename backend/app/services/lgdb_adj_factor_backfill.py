@@ -198,6 +198,9 @@ def main() -> int:
     if not backup.exists():
         cur.write_parquet(backup)
         print(f"备份 -> {backup}")
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(target, "adj_factor_sync")
     merged.write_parquet(target)
     print(f"已写入 {target}")
     return 0

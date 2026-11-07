@@ -80,7 +80,7 @@ def test_merge_backfills_details_into_legacy_schema(tmp_path):
                     dividend=23.959, bonus=0.0, allot=0.0, allot_price=0.0,
                     prev_close=1431.0),
     ])
-    added, changed = _merge_adj_factor_store(out, new)
+    added, changed = _merge_adj_factor_store(out, new, writer="adj_factor_sync")
     assert added == 1  # 仅新事件计入
     # 变化判定只看 ex_factor: 600519 同因子仅回填明细 → 不算变化;
     # 000001 新事件 → 变化
@@ -114,7 +114,7 @@ def test_merge_detail_only_backfill_reports_no_changed_symbols(tmp_path):
         _detail_row(symbol="600519.SH", td=date(2026, 6, 26), f=1.023663, dividend=28.019),
         _detail_row(symbol="000001.SZ", td=date(2025, 12, 19), f=1.017028, dividend=23.959),
     ])
-    added, changed = _merge_adj_factor_store(out, backfill)
+    added, changed = _merge_adj_factor_store(out, backfill, writer="adj_factor_sync")
     assert added == 0
     assert changed == []  # 关键: 明细回填不改变复权价, 不触发重算
 
@@ -127,7 +127,7 @@ def test_merge_changed_factor_value_reports_symbol(tmp_path):
     corrected = pl.DataFrame([
         _detail_row(symbol="600519.SH", f=1.0237, dividend=28.019)  # 值差 > 1e-9
     ])
-    added, changed = _merge_adj_factor_store(out, corrected)
+    added, changed = _merge_adj_factor_store(out, corrected, writer="adj_factor_sync")
     assert added == 0
     assert changed == ["600519.SH"]
 
@@ -138,7 +138,7 @@ def test_merge_tiny_factor_diff_within_tolerance_not_changed(tmp_path):
     legacy = pl.DataFrame([_detail_row(symbol="600519.SH", f=1.023663)])
     _atomic_write_parquet(legacy, out)
     noisy = pl.DataFrame([_detail_row(symbol="600519.SH", f=1.0236630000001)])
-    added, changed = _merge_adj_factor_store(out, noisy)
+    added, changed = _merge_adj_factor_store(out, noisy, writer="adj_factor_sync")
     assert added == 0
     assert changed == []
 
@@ -150,7 +150,7 @@ def test_merge_first_write_all_symbols_changed(tmp_path):
         _detail_row(symbol="600519.SH", f=1.023663),
         _detail_row(symbol="000001.SZ", td=date(2025, 12, 19), f=1.017028),
     ])
-    added, changed = _merge_adj_factor_store(out, first)
+    added, changed = _merge_adj_factor_store(out, first, writer="adj_factor_sync")
     assert added == 2
     assert changed == ["000001.SZ", "600519.SH"]
 

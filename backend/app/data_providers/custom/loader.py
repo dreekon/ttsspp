@@ -64,6 +64,10 @@ def load_all(path: Path | None = None) -> None:
     for file in sorted([*base.glob("*.yaml"), *base.glob("*.yml")]):
         try:
             config = load_config(file)
+            # D14/D15: 行情数据集在显式 on 模式下切到读模型；旁路表保持原 URL。
+            from app.services.read_model import apply_to_config
+
+            config = apply_to_config(config)
             provider = GenericHTTPProvider(config)
             errors = provider.validate()
             if errors:

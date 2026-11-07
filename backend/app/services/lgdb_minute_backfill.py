@@ -179,9 +179,8 @@ def write_by_day(rows: list[dict], data_dir: Path, keep_last: bool = True) -> di
     )
     written: dict[str, int] = {}
     for (day,), g in df.group_by(["date_key"], maintain_order=True):
-        out_dir = data_dir / TABLE / f"date={day[0:4]}-{day[4:6]}-{day[6:8]}"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        target = out_dir / "part.parquet"
+        partition = data_dir / TABLE / f"date={day[0:4]}-{day[4:6]}-{day[6:8]}"
+        target = partition / "part.parquet"
         cur = g.select([c for c in SCHEMA if c in g.columns]).cast(
             {k: v for k, v in SCHEMA.items() if k in g.columns}
         )
@@ -194,11 +193,12 @@ def write_by_day(rows: list[dict], data_dir: Path, keep_last: bool = True) -> di
                     cur = pl.concat([cur, old], how="vertical_relaxed")
             except Exception:  # noqa: BLE001
                 pass
-        cur = cur.unique(subset=["symbol", "datetime"], keep="last").sort(
-            ["symbol", "datetime"]
+        from app.services.kline_sync import _write_minute_partition
+
+        # 统一走分钟分区写入口：单写者守卫 + 进程内/flock 互斥 + 原子替换。
+        written[day] = _write_minute_partition(
+            cur, data_dir / TABLE, writer="minute_pipeline"
         )
-        cur.write_parquet(target)
-        written[day] = cur.height
     return written
 
 

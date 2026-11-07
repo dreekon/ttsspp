@@ -295,7 +295,7 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
     stock_rows, stock_failed = _fetch(stock_symbols, "股票")
     if stock_rows:
         df = _persist_schema_frame(stock_rows)
-        written = _write_minute_partition(df, stock_dir)
+        written = _write_minute_partition(df, stock_dir, writer="minute_pipeline")
         total_written += written
         source_stat[_SOURCE_GTIMG] = int(df.height)
         logger.info("股票 gtimg 落盘: rows=%d symbols=%d written=%d",
@@ -312,7 +312,9 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
                 df = buf_df.with_columns(
                     pl.col("datetime").str.to_datetime("%Y-%m-%d %H:%M:%S", time_unit="us")
                 )
-                written = _write_minute_partition(df, stock_dir)
+                written = _write_minute_partition(
+                    df, stock_dir, writer="minute_pipeline"
+                )
                 total_written += written
                 source_stat[_SOURCE_BUFFER] = int(df.height)
                 logger.info("股票 buffer 兜底落盘: rows=%d symbols=%d written=%d",
@@ -323,7 +325,7 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
     etf_rows, etf_failed = _fetch(etf_symbols, "ETF")
     if etf_rows:
         df = _persist_schema_frame(etf_rows)
-        written = _write_minute_partition(df, etf_dir)
+        written = _write_minute_partition(df, etf_dir, writer="minute_pipeline")
         total_written += written
         source_stat[f"etf:{_SOURCE_GTIMG}"] = int(df.height)
         logger.info("ETF gtimg 落盘: rows=%d symbols=%d written=%d failed=%d",

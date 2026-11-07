@@ -566,7 +566,11 @@ def refresh_phase_labels(data_dir: Path, *, start: date | None = None) -> int:
         return 0
     if start is not None:
         labeled = pl.concat([df.filter(pl.col("date") < start), labeled.filter(pl.col("date") >= start)], how="diagonal_relaxed").sort("date")
-    atomic_write_parquet(labeled, regime_path(data_dir))
+    path = regime_path(data_dir)
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(path, "regime_pipeline")
+    atomic_write_parquet(labeled, path)
     return labeled.height
 
 
@@ -575,7 +579,11 @@ def replace_regime_range(data_dir: Path, start: date, end: date, new_rows: pl.Da
     old = load_regime_history(data_dir)
     kept = old.filter(~pl.col("date").is_between(start, end)) if not old.is_empty() else old
     combined = pl.concat([kept, new_rows], how="diagonal_relaxed").sort("date")
-    atomic_write_parquet(combined, regime_path(data_dir))
+    path = regime_path(data_dir)
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(path, "regime_pipeline")
+    atomic_write_parquet(combined, path)
 
 
 def upsert_regime_history(data_dir: Path, new_rows: pl.DataFrame) -> None:
@@ -610,6 +618,9 @@ def upsert_regime_history(data_dir: Path, new_rows: pl.DataFrame) -> None:
         combined = pl.concat([kept, new_rows], how="vertical_relaxed")
     combined = combined.sort("date").unique(subset=["date"], keep="last")
     # 原子写: 半截文件会让 load_regime_history 返回空表, 下一次 upsert 只写回本批新行
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(p, "regime_pipeline")
     atomic_write_parquet(combined, p)
 
 

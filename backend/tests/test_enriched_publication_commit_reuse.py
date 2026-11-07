@@ -54,9 +54,9 @@ def test_multi_partition_write_tolerates_unchanged_partition(tmp_path) -> None:
     """一次写两个分区, 第二个完全无变化 —— 修复前整批写入会被打断。"""
     repo = KlineRepository(DataStore(tmp_path))
 
-    repo.append_enriched(_two_days(10.0, 11.0))
+    repo.append_enriched(_two_days(10.0, 11.0), writer="daily_pipeline")
     # 第一个分区价格变化, 第二个与磁盘完全一致
-    repo.append_enriched(_two_days(12.0, 11.0))
+    repo.append_enriched(_two_days(12.0, 11.0), writer="daily_pipeline")
 
     part_13 = tmp_path / "kline_daily_enriched" / "date=2026-08-13" / "part.parquet"
     part_14 = tmp_path / "kline_daily_enriched" / "date=2026-08-14" / "part.parquet"

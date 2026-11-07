@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import codecs
 import copy
+import hashlib
 import json
 import logging
+import os
 import re
 import threading
 from contextlib import suppress
@@ -26,6 +28,10 @@ logger = logging.getLogger(__name__)
 # loop, without blocking it or multiplying peak memory for simultaneous imports.
 _EXT_IO_LIMITER = anyio.CapacityLimiter(1)
 _EXT_IO_TASKS: set[asyncio.Task] = set()
+
+# 快照模式保留的版本数。版本文件与当前文件同目录，读取仍走 part.parquet，
+# 旧版本只用于追溯/回滚，不参与正常读取。
+EXT_SNAPSHOT_VERSIONS = 10
 
 
 def _ext_io_done(task: asyncio.Task) -> None:
@@ -818,6 +824,89 @@ def _config_dir(config_id: str, data_dir: Path) -> Path:
     return data_dir / "ext_data" / config_id
 
 
+def _ext_manifest_path(cfg_dir: Path) -> Path:
+    return cfg_dir / "manifest.json"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def read_ext_manifest(config_id: str, data_dir: Path) -> dict:
+    """读取扩展表版本清单；坏文件返回空清单，不让读侧 500。"""
+    path = _ext_manifest_path(_config_dir(config_id, data_dir))
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _write_ext_manifest(cfg_dir: Path, payload: dict) -> None:
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        _ext_manifest_path(cfg_dir),
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+    )
+
+
+def _archive_snapshot_version(cfg_dir: Path, as_of: str, rows: int | None, digest: str | None) -> dict:
+    """把当前 part.parquet 归档到 versions/<as_of>/；已归档则复用。"""
+    if not as_of:
+        as_of = "unknown"
+    target_dir = cfg_dir / "versions" / as_of
+    target = target_dir / "part.parquet"
+    if not target.exists() and (cfg_dir / "part.parquet").exists():
+        target_dir.mkdir(parents=True, exist_ok=True)
+        source = cfg_dir / "part.parquet"
+        try:
+            os.link(source, target)
+        except OSError:
+            import shutil
+
+            shutil.copy2(source, target)
+    return {
+        "as_of": as_of,
+        "rows": rows,
+        "sha256": digest,
+        "archived_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def mark_ext_stale(config_id: str, data_dir: Path, error: str) -> None:
+    """源失败时给旧版本打 stale 标记；不覆盖 part.parquet。"""
+    cfg_dir = _config_dir(config_id, data_dir)
+    payload = read_ext_manifest(config_id, data_dir)
+    payload["stale"] = True
+    payload["stale_since"] = payload.get("stale_since") or datetime.now().isoformat(timespec="seconds")
+    payload["last_error"] = str(error)[:500]
+    payload.setdefault("current", {})
+    try:
+        _write_ext_manifest(cfg_dir, payload)
+    except Exception as exc:  # noqa: BLE001 — 标记失败不能掩盖原始错误
+        logger.warning("扩展表 %s stale 标记写入失败: %s", config_id, exc)
+
+
+def ext_snapshot_status(config_id: str, data_dir: Path) -> dict:
+    """扩展表版本/新鲜度状态，供读接口展示。"""
+    manifest = read_ext_manifest(config_id, data_dir)
+    current = manifest.get("current") or {}
+    return {
+        "as_of": current.get("as_of"),
+        "rows": current.get("rows"),
+        "sha256": current.get("sha256"),
+        "published_at": current.get("published_at"),
+        "stale": bool(manifest.get("stale")),
+        "stale_since": manifest.get("stale_since"),
+        "last_error": manifest.get("last_error"),
+        "versions": manifest.get("versions") or [],
+    }
+
+
 def write_ext_parquet(
     df: pl.DataFrame,
     config: ExtConfig,
@@ -838,6 +927,8 @@ def write_ext_parquet(
     # 缺省分区日期按北京日期, 与定时拉取 (ext_pull.fetch_and_ingest) 同口径
     snap = snapshot_date or cn_today()
     cfg_dir = _config_dir(config.id, data_dir)
+    manifest = read_ext_manifest(config.id, data_dir)
+    versions = list(manifest.get("versions") or [])
 
     # 标准化 symbol 列: 用维表查找 → 准确匹配交易所
     if "symbol" in df.columns:
@@ -848,6 +939,18 @@ def write_ext_parquet(
         # 快照: 与 config.json 同级，直接覆盖
         cfg_dir.mkdir(parents=True, exist_ok=True)
         out_path = cfg_dir / "part.parquet"
+
+        # D19: 覆盖前先把上一版归档；同一 as_of 重跑只覆盖当前版，不重复归档。
+        previous = manifest.get("current") or {}
+        previous_as_of = str(previous.get("as_of") or "")
+        if out_path.exists() and previous_as_of and previous_as_of != snap.isoformat():
+            # 清单里的 versions 也包含 current 条目，不能用它判断物理归档是否存在；
+            # _archive_snapshot_version 自己会检查目标文件，已归档则 no-op。
+            versions.append(
+                _archive_snapshot_version(
+                    cfg_dir, previous_as_of, previous.get("rows"), previous.get("sha256")
+                )
+            )
 
         # 如果已有文件，合并去重后覆盖
         if out_path.exists():
@@ -895,8 +998,50 @@ def write_ext_parquet(
         if tf and tf in df.columns:
             df = df.sort(["symbol", tf] if "symbol" in df.columns else [tf], maintain_order=True)
     # 原子写: 中断时半截文件会让下一次写入走「合并去重失败, 将覆盖写入」, 静默丢掉已有行
-    atomic_write_parquet(df, out_path)
+    try:
+        atomic_write_parquet(df, out_path)
+    except Exception as exc:
+        mark_ext_stale(config.id, data_dir, f"write failed: {exc}")
+        raise
     logger.info("扩展表写入: %s → %s (%d 行)", config.id, out_path, len(df))
+
+    # D19: 写入成功后更新版本清单。stale 只在源失败时置位，成功写入即清除。
+    digest = _sha256_file(out_path)
+    entry = {
+        "as_of": snap.isoformat(),
+        "rows": len(df),
+        "sha256": digest,
+        "published_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    if config.mode == "snapshot":
+        versions = [v for v in versions if v.get("as_of") != entry["as_of"]]
+        versions.append(
+            {
+                "as_of": entry["as_of"],
+                "rows": entry["rows"],
+                "sha256": entry["sha256"],
+                "archived_at": entry["published_at"],
+            }
+        )
+        dedup: dict[str, dict] = {}
+        for item in versions:
+            if item.get("as_of"):
+                dedup[item["as_of"]] = item
+        versions = list(dedup.values())
+        versions = versions[-EXT_SNAPSHOT_VERSIONS:]
+    else:
+        versions = list(manifest.get("versions") or [])[-EXT_SNAPSHOT_VERSIONS:]
+    _write_ext_manifest(
+        cfg_dir,
+        {
+            "mode": config.mode,
+            "current": entry,
+            "versions": versions,
+            "stale": False,
+            "stale_since": None,
+            "last_error": None,
+        },
+    )
     # 扩展列已接入 enriched 帧/因子注册表: 写入后必须失效相关缓存
     _invalidate_ext_derived(data_dir, keep_strategy_cache=keep_strategy_cache)
     return len(df)

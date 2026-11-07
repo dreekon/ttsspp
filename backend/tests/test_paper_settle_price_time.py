@@ -43,8 +43,8 @@ def _frame(symbol: str, rows: list[tuple[date, float, float]]) -> pl.DataFrame:
 
 def _write_bars(tmp_path: Path) -> None:
     repo = KlineRepository(DataStore(tmp_path))
-    repo.append_daily(_frame(SYM, BARS))
-    repo.append_etf_daily(_frame(ETF, BARS))
+    repo.append_daily(_frame(SYM, BARS), writer="daily_pipeline")
+    repo.append_etf_daily(_frame(ETF, BARS), writer="etf_daily_pipeline")
 
 
 def _freeze(monkeypatch, day: date, hhmm: time) -> None:

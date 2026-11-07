@@ -111,6 +111,9 @@ def repair(
         stock_backup = stock_ext_path.with_name(f"{stock_ext_path.name}.bak-{stamp}")
         shutil.copy2(stock_ext_path, stock_backup)
         report["backups"].append(str(stock_backup))
+        from app.tickflow.repository import assert_canonical_write_path
+
+        assert_canonical_write_path(stock_ext_path, "lgdb_ext_backfill")
         atomic_write_parquet(kept.sort("symbol"), stock_ext_path)
 
         if fetched:
@@ -134,6 +137,7 @@ def repair(
                 shutil.copy2(etf_ext_path, etf_backup)
                 report["backups"].append(str(etf_backup))
             etf_ext_path.parent.mkdir(parents=True, exist_ok=True)
+            assert_canonical_write_path(etf_ext_path, "lgdb_ext_backfill")
             atomic_write_parquet(merged, etf_ext_path)
             report["etf_ext_rows_after"] = merged.height
     else:

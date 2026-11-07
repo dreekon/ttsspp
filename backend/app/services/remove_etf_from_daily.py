@@ -37,9 +37,12 @@ from __future__ import annotations
 
 import argparse
 import glob
+import sys
 from pathlib import Path
 
 import polars as pl
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 def resolve_data_dir() -> Path:
@@ -94,6 +97,9 @@ def main() -> int:
         else:
             kept_total += t2.height
             if removed and not a.dry_run:
+                from app.tickflow.repository import assert_canonical_write_path
+
+                assert_canonical_write_path(p, "daily_pipeline")
                 t2.write_parquet(p)
         if i % 1500 == 0:
             print(f"  [{i}/{len(parts)}] 已剔除 {removed_total:,}", flush=True)

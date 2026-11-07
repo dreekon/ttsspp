@@ -36,6 +36,7 @@ from datetime import date, datetime
 LOG_DIR = os.path.expanduser(TSP_HOME + "/scripts/trading/logs")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(TSP_HOME, "backend"))
 from lgdb_client import LgdbClient
 from lgdb_writer import get_present, spec_for, write_rows
 
@@ -140,6 +141,9 @@ def _write_local_nav(rows: list[dict]) -> None:
         merged = new
     merged = merged.sort(["code", "date"]).unique(subset=["code", "date"], keep="last")
 
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(p, "nav_collector")
     tmp = p.with_suffix(".parquet.tmp")
     merged.write_parquet(tmp)
     tmp.replace(p)  # 原子替换, 避免读侧读到半个文件

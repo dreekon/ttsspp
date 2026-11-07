@@ -191,7 +191,8 @@ def fill_buys(env, monkeypatch, day=27):
                     "volume": [10000.0] * len(symbols),
                     "amount": [100000.0] * len(symbols),
                 }
-            )
+            ),
+            writer="daily_pipeline",
         )
     monkeypatch.setattr(paper, "cn_today", lambda: DAY.replace(day=day))
     monkeypatch.setattr(paper, "cn_now", lambda: NOW.replace(day=day))

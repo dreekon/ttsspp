@@ -54,6 +54,7 @@ from pathlib import Path
 import polars as pl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "backend"))
 
 from lgdb_client import LGDB_URL, LgdbClient  # noqa: E402
 
@@ -114,6 +115,9 @@ def fetch_symbol_events(cli: LgdbClient, symbol: str, start_year: int, end_year:
 
 
 def atomic_write(df: pl.DataFrame, out: Path) -> None:
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(out, "etf_adj_factor_derive")
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(out.suffix + ".tmp")
     df.write_parquet(tmp)

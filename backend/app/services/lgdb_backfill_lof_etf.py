@@ -421,6 +421,9 @@ def write_into(
             merged = new.unique(subset=KEY, keep="first").sort("symbol")
         if not dry_run:
             target.parent.mkdir(parents=True, exist_ok=True)
+            from app.tickflow.repository import assert_canonical_write_path
+
+            assert_canonical_write_path(target, "etf_daily_pipeline")
             merged.write_parquet(target)
         stats["written"] += merged.height
         if i % 300 == 0:

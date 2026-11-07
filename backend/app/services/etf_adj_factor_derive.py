@@ -347,6 +347,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     target.parent.mkdir(parents=True, exist_ok=True)
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(target, "etf_adj_factor_derive")
     merged.write_parquet(target)
     print(f"已写入 {target}（{merged.height} 行）")
     return 0

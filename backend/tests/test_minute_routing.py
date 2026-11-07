@@ -350,7 +350,7 @@ def _endpoint_mocks(monkeypatch, local_df: pl.DataFrame, sync_ret: pl.DataFrame 
     monkeypatch.setattr(kline_api.kline_sync, "sync_minute_batch", fake_sync)
     writes: list[pl.DataFrame] = []
     monkeypatch.setattr(kline_api.kline_sync, "_write_minute_partition",
-                        lambda df, d: writes.append(df))
+                        lambda df, d, **kwargs: writes.append(df))
 
     mock_repo = MagicMock()
     mock_repo.get_etf_symbol_set.return_value = set()
@@ -596,7 +596,7 @@ def test_sync_and_persist_minute_holds_repository_write_lock(monkeypatch, tmp_pa
 
     write_lock = Lock()
 
-    def assert_locked(df, minute_dir):
+    def assert_locked(df, minute_dir, **kwargs):
         assert not write_lock.acquire(blocking=False)
         return df.height
 
@@ -1400,7 +1400,7 @@ def _run_minute_sync_with_window(monkeypatch, tmp_path, *, intraday: bool):
 
     calls: list[tuple[int, str]] = []
 
-    def write_spy(df, minute_dir):
+    def write_spy(df, minute_dir, **kwargs):
         calls.append((df.height, Path(minute_dir).name))
         return df.height
 
@@ -1434,7 +1434,9 @@ def test_write_minute_partition_drops_null_datetime(tmp_path):
 
     df = _mock_minute_df().with_columns(pl.lit(None, dtype=pl.Datetime).alias("datetime"))
 
-    written = _write_minute_partition(df, tmp_path / "kline_minute")
+    written = _write_minute_partition(
+        df, tmp_path / "kline_minute", writer="minute_pipeline"
+    )
 
     assert written == 0
     assert not (tmp_path / "kline_minute" / "date=None").exists()

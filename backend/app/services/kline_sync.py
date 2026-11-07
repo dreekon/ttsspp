@@ -28,7 +28,7 @@ from app.services.shared_work import SharedWork, WorkBusyError
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
 from app.tickflow.rate_limits import chunked, resolve_limit, sleep_between_batches
-from app.tickflow.repository import KlineRepository, replace_with_retry
+from app.tickflow.repository import KlineRepository, _assert_writer, replace_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,36 @@ logger = logging.getLogger(__name__)
 _CUSTOM_MINUTE_CHUNK = 50
 _single_minute_work = SharedWork("minute.single", max_pending=128, max_entries=512,
                                max_bytes=16 * 1024 * 1024, size_of=lambda frame: frame.estimated_size())
+
+# 分钟分区是「读旧→合并→原子写」的读改写；进程内锁防线程并发，flock 防
+# 独立脚本（回补 CLI）与服务同时写同一分区。
+_minute_locks: dict[str, threading.Lock] = {}
+_minute_locks_guard = threading.Lock()
+
+
+@contextlib.contextmanager
+def _minute_write_lock(table: str, minute_dir: Path):
+    with _minute_locks_guard:
+        lock = _minute_locks.setdefault(table, threading.Lock())
+    with lock:
+        handle = None
+        try:
+            import fcntl
+
+            lock_dir = Path(minute_dir).parent / ".locks"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            handle = open(lock_dir / f"{table}.lock", "a+")
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            handle = None
+        try:
+            yield
+        finally:
+            if handle is not None:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_UN)
+                handle.close()
 
 
 def _log_cap_unavailable(cap_id: str, action: str) -> None:
@@ -439,7 +469,7 @@ def sync_and_persist_daily_batch(
                 return _finalize(0)
             if "symbol" in df.columns:
                 seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
-            repo.append_daily(df)
+            repo.append_daily(df, writer="daily_pipeline")
             d = repo.store.data_dir.as_posix()
             repo.refresh_view("kline_daily", f"{d}/kline_daily/**/*.parquet")
             return _finalize(df.height)
@@ -467,7 +497,7 @@ def sync_and_persist_daily_batch(
     if df.is_empty():
         return _finalize(0)
 
-    repo.append_daily(df)
+    repo.append_daily(df, writer="daily_pipeline")
 
     d = repo.store.data_dir.as_posix()
     repo.refresh_view("kline_daily", f"{d}/kline_daily/**/*.parquet")
@@ -501,6 +531,9 @@ def _persist_daily_chunks(chunks, repo: KlineRepository) -> int:
             target_dir.mkdir(parents=True, exist_ok=True)
             existing = sorted(target_dir.glob("*.parquet"))
             if not existing:
+                from app.tickflow.repository import assert_canonical_write_path
+
+                assert_canonical_write_path(target_dir, "daily_pipeline")
                 for index, staged in enumerate(files):
                     replace_with_retry(staged, target_dir / f"part-stream-{index}.parquet")
                 continue
@@ -509,7 +542,7 @@ def _persist_daily_chunks(chunks, repo: KlineRepository) -> int:
             merged = pl.concat([base, incoming], how="diagonal_relaxed").unique(
                 subset=["symbol", "date"], keep="last"
             )
-            repo.append_daily(merged)
+            repo.append_daily(merged, writer="daily_pipeline")
             for part in target_dir.glob("part-stream-*.parquet"):
                 part.unlink(missing_ok=True)
     finally:
@@ -625,7 +658,7 @@ def sync_daily_by_quotes(repo: KlineRepository) -> int:
     # 过滤停牌 (open/high 为 0; close 可能被填充为前收盘价, 不能用全零判断)
     daily_df = filter_halt_days(daily_df)
 
-    repo.append_daily(daily_df)
+    repo.append_daily(daily_df, writer="daily_pipeline")
     logger.info("sync_daily_by_quotes: %d symbols merged for %s", daily_df.height, today)
     return daily_df.height
 
@@ -704,7 +737,9 @@ def _align_adj_factor_frame(df: pl.DataFrame) -> pl.DataFrame:
     return df.select(["symbol", "trade_date", "ex_factor", *ADJ_DETAIL_COLS])
 
 
-def _merge_adj_factor_store(out: Path, new_data: pl.DataFrame) -> tuple[int, list[str]]:
+def _merge_adj_factor_store(
+    out: Path, new_data: pl.DataFrame, *, writer: str
+) -> tuple[int, list[str]]:
     """合并写入 adj_factor 的 all.parquet, 返回 (新增行数, 因子发生变化的 symbol 列表)。
 
     how="diagonal" 兼容存量三列 schema (旧行明细自动为 null);
@@ -717,6 +752,9 @@ def _merge_adj_factor_store(out: Path, new_data: pl.DataFrame) -> tuple[int, lis
     """
     out.parent.mkdir(parents=True, exist_ok=True)
     new_data = _align_adj_factor_frame(new_data)
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(out, writer)
     if not out.exists():
         _atomic_write_parquet(new_data.sort(["symbol", "trade_date"]), out)
         return new_data.height, sorted(new_data["symbol"].unique().to_list())
@@ -780,7 +818,13 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
             else:
                 factor_dir = "adj_factor_etf" if asset_type == "etf" else "adj_factor"
                 added, affected = _merge_adj_factor_store(
-                    repo.store.data_dir / factor_dir / "all.parquet", new_data
+                    repo.store.data_dir / factor_dir / "all.parquet",
+                    new_data,
+                    writer=(
+                        "etf_adj_factor_derive"
+                        if asset_type == "etf"
+                        else "adj_factor_sync"
+                    ),
                 )
                 return added, affected
         # 自定义源未配置 adj_factor → 回退 TickFlow
@@ -840,7 +884,13 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
     new_data = pl.concat(all_dfs, how="diagonal_relaxed") if len(all_dfs) > 1 else all_dfs[0]
 
     factor_dir = "adj_factor_etf" if asset_type == "etf" else "adj_factor"
-    added, affected = _merge_adj_factor_store(repo.store.data_dir / factor_dir / "all.parquet", new_data)
+    added, affected = _merge_adj_factor_store(
+        repo.store.data_dir / factor_dir / "all.parquet",
+        new_data,
+        writer=(
+            "etf_adj_factor_derive" if asset_type == "etf" else "adj_factor_sync"
+        ),
+    )
     logger.info("adj_factor merged: +%d new rows, %d changed symbols, %d fetched / %d symbols",
                 added, len(affected), new_data.height, len(symbols))
     return added, affected
@@ -1119,13 +1169,25 @@ def _read_minute_partition_wide(path) -> pl.DataFrame | None:
     return existing
 
 
-def _write_minute_partition(df: pl.DataFrame, minute_dir) -> int:
+def _write_minute_partition(
+    df: pl.DataFrame,
+    minute_dir,
+    *,
+    writer: str | None = None,
+) -> int:
     """按 _trade_date 分区落盘分钟 K (读旧→concat→unique→原子写)。返回写入行数。
 
     抽自原 sync_and_persist_minute 末尾的循环, 供流式落盘 (每段一次) 与一次性迁移共用。
     读旧分区走 _read_minute_partition_wide: 残缺分区 (缺 source 等列) 直接重建,
     并对 concat 用 diagonal 语义对齐列名, 不依赖各写入方的列顺序/顺序一致。
+
+    `writer` 是 canonical 单写者身份：`kline_minute` / `kline_etf_minute` 的
+    owner 都是 `minute_pipeline`，调用方必须显式声明，不能再由本函数代填。
+    进程内锁 + flock 覆盖「读旧→合并→替换」整段，独立回补脚本与服务并发写
+    同一分区时不会互相覆盖。
     """
+    table = Path(minute_dir).name
+    _assert_writer(table, writer)
     if df.is_empty():
         return 0
     if "datetime" not in df.columns:
@@ -1134,36 +1196,37 @@ def _write_minute_partition(df: pl.DataFrame, minute_dir) -> int:
     df = df.filter(pl.col("datetime").is_not_null())
     if df.is_empty():
         return 0
-    df = _align_minute_columns(df)
-    df = df.with_columns(pl.col("datetime").dt.date().alias("_trade_date"))
-    written = 0
-    for day_df in df.partition_by("_trade_date"):
-        trade_date = day_df["_trade_date"][0]
-        out = minute_dir / f"date={trade_date}" / "part.parquet"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        existing = _read_minute_partition_wide(out) if out.exists() else None
-        if existing is not None:
-            if "datetime" in existing.columns:
-                existing = existing.filter(pl.col("datetime").is_not_null())
-            new_rows = day_df.drop("_trade_date")
-            # 只对本次触及的 symbol 合并去重, 未触及行原样保留: 单股补齐时避免
-            # 为合并几行数据把全市场分区整体 unique 的写放大 (issue #305)。
-            touched = new_rows["symbol"].unique().to_list()
-            same = existing.filter(pl.col("symbol").is_in(touched))
-            other = existing.filter(~pl.col("symbol").is_in(touched))
-            # 按列名对齐 (diagonal_relaxed): 存量与新增的列顺序/可选列 (如
-            # amount/source) 未必一致, 位置 concat 会直接抛列宽不匹配; relaxed
-            # 还额外做类型提升 (volume 一边 Int64 一边 Float64 也不会炸)。
-            merged = pl.concat([same, new_rows], how="diagonal_relaxed").unique(
-                subset=["symbol", "datetime"], keep="last",
-            )
-            day_df = pl.concat([other, merged], how="diagonal_relaxed")
-        else:
-            day_df = day_df.drop("_trade_date")
-        day_df = day_df.sort("symbol", "datetime")
-        _atomic_write_parquet(day_df, out)
-        written += day_df.height
-    return written
+    with _minute_write_lock(table, Path(minute_dir)):
+        df = _align_minute_columns(df)
+        df = df.with_columns(pl.col("datetime").dt.date().alias("_trade_date"))
+        written = 0
+        for day_df in df.partition_by("_trade_date"):
+            trade_date = day_df["_trade_date"][0]
+            out = minute_dir / f"date={trade_date}" / "part.parquet"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            existing = _read_minute_partition_wide(out) if out.exists() else None
+            if existing is not None:
+                if "datetime" in existing.columns:
+                    existing = existing.filter(pl.col("datetime").is_not_null())
+                new_rows = day_df.drop("_trade_date")
+                # 只对本次触及的 symbol 合并去重, 未触及行原样保留: 单股补齐时避免
+                # 为合并几行数据把全市场分区整体 unique 的写放大 (issue #305)。
+                touched = new_rows["symbol"].unique().to_list()
+                same = existing.filter(pl.col("symbol").is_in(touched))
+                other = existing.filter(~pl.col("symbol").is_in(touched))
+                # 按列名对齐 (diagonal_relaxed): 存量与新增的列顺序/可选列 (如
+                # amount/source) 未必一致, 位置 concat 会直接抛列宽不匹配; relaxed
+                # 还额外做类型提升 (volume 一边 Int64 一边 Float64 也不会炸)。
+                merged = pl.concat([same, new_rows], how="diagonal_relaxed").unique(
+                    subset=["symbol", "datetime"], keep="last",
+                )
+                day_df = pl.concat([other, merged], how="diagonal_relaxed")
+            else:
+                day_df = day_df.drop("_trade_date")
+            day_df = day_df.sort("symbol", "datetime")
+            _atomic_write_parquet(day_df, out)
+            written += day_df.height
+        return written
 
 
 def _selected_minute_provider_name() -> str:
@@ -1952,6 +2015,9 @@ def _migrate_symbol_to_date_partition(repo: KlineRepository) -> None:
         out = minute_dir / f"date={trade_date}" / "part.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
         day_df = day_df.drop("_trade_date").sort("symbol", "datetime")
+        from app.tickflow.repository import assert_canonical_write_path
+
+        assert_canonical_write_path(out, "minute_pipeline")
         _atomic_write_parquet(day_df, out)
 
     # 删旧目录
@@ -2097,9 +2163,13 @@ def sync_and_persist_minute(
         # 替换仍被另一写入占用的临时文件,因此读-改-写必须复用仓库写锁。
         with repo._write_lock:
             if not hist_df.is_empty():
-                written_box[0] += _write_minute_partition(hist_df, minute_dir)
+                written_box[0] += _write_minute_partition(
+                    hist_df, minute_dir, writer="minute_pipeline"
+                )
             if not today_df.is_empty():
-                written_box[0] += _write_minute_partition(today_df, live_minute_dir)
+                written_box[0] += _write_minute_partition(
+                    today_df, live_minute_dir, writer="minute_pipeline"
+                )
 
     segment_days = preferences.get_minute_sync_segment_days()
     try:

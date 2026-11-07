@@ -34,9 +34,12 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import sys
 from pathlib import Path
 
 import polars as pl
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 STOCK = "kline_daily"
 # 2026-10-23: kline_fund_daily_ext 已废弃, LOF 并入 kline_etf_daily_ext
@@ -69,6 +72,10 @@ def main() -> int:
         kept_rows = 0
         emptied = 0
         touched = 0
+        if not a.dry_run:
+            from app.tickflow.repository import assert_canonical_write_path
+
+            assert_canonical_write_path(root, "lgdb_ext_backfill")
         for i, p in enumerate(parts, 1):
             d = p.parent.name[5:]
             bp = data_dir / STOCK / f"date={d}" / "part.parquet"

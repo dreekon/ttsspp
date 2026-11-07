@@ -93,8 +93,13 @@ def _ensure_history(
         canonical_raw, canonical_enriched = raw, enriched
         live_raw = live_enriched = pl.DataFrame()
     if not canonical_raw.is_empty():
-        repo.append_daily_asset(asset_type, canonical_raw)
-        repo.append_enriched_asset(asset_type, canonical_enriched)
+        writer = {
+            "stock": "daily_pipeline",
+            "etf": "etf_daily_pipeline",
+            "index": "index_pipeline",
+        }[asset_type]
+        repo.append_daily_asset(asset_type, canonical_raw, writer=writer)
+        repo.append_enriched_asset(asset_type, canonical_enriched, writer=writer)
     if not live_raw.is_empty():
         repo.append_live_daily_asset(asset_type, live_raw)
         repo.append_live_enriched_asset(asset_type, live_enriched)

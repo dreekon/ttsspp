@@ -33,7 +33,7 @@ def test_fresh_write_creates_sorted_partition(tmp_path):
         "000001.SZ": [("2026-01-05 09:31:00", 10.0), ("2026-01-05 09:32:00", 10.1)],
         "600000.SH": [("2026-01-05 09:31:00", 8.0)],
     })
-    written = _write_minute_partition(df, minute_dir)
+    written = _write_minute_partition(df, minute_dir, writer="minute_pipeline")
 
     assert written == 3
     out = minute_dir / "date=2026-01-05" / "part.parquet"
@@ -50,14 +50,14 @@ def test_merge_preserves_untouched_symbols_and_keeps_last_for_touched(tmp_path):
         "600000.SH": [("2026-01-05 09:31:00", 8.0), ("2026-01-05 09:32:00", 8.1)],
         "300750.SZ": [("2026-01-05 09:31:00", 20.0)],
     })
-    _write_minute_partition(first, minute_dir)
+    _write_minute_partition(first, minute_dir, writer="minute_pipeline")
     out = minute_dir / "date=2026-01-05" / "part.parquet"
 
     # 单股补齐: 仅 000001.SZ, 含同 (symbol, datetime) 修正行与一根新增 K
     second = _bars({
         "000001.SZ": [("2026-01-05 09:32:00", 10.9), ("2026-01-05 09:33:00", 10.2)],
     })
-    written = _write_minute_partition(second, minute_dir)
+    written = _write_minute_partition(second, minute_dir, writer="minute_pipeline")
 
     stored = _read(out)
     # 未触及 symbol 原样保留
@@ -78,7 +78,7 @@ def test_multi_date_input_writes_one_partition_per_day(tmp_path):
     df = _bars({
         "000001.SZ": [("2026-01-05 09:31:00", 10.0), ("2026-01-06 09:31:00", 10.5)],
     })
-    written = _write_minute_partition(df, minute_dir)
+    written = _write_minute_partition(df, minute_dir, writer="minute_pipeline")
 
     assert written == 2
     assert (minute_dir / "date=2026-01-05" / "part.parquet").exists()
@@ -88,15 +88,19 @@ def test_multi_date_input_writes_one_partition_per_day(tmp_path):
 
 def test_merge_aligns_provider_columns_and_legacy_numeric_types(tmp_path):
     minute_dir = tmp_path / "kline_minute"
-    _write_minute_partition(_bars({
-        "000001.SZ": [("2026-01-05 09:31:00", 10.0)],
-        "600000.SH": [("2026-01-05 09:31:00", 8.0)],
-    }), minute_dir)
+    _write_minute_partition(
+        _bars({
+            "000001.SZ": [("2026-01-05 09:31:00", 10.0)],
+            "600000.SH": [("2026-01-05 09:31:00", 8.0)],
+        }),
+        minute_dir,
+        writer="minute_pipeline",
+    )
     incoming = _bars({
         "000001.SZ": [("2026-01-05 09:31:00", 11.0), ("2026-01-05 09:32:00", 12.0)],
     }).with_columns(pl.col("close").cast(pl.Int64)).select("symbol", "close", "datetime")
 
-    assert _write_minute_partition(incoming, minute_dir) == 3
+    assert _write_minute_partition(incoming, minute_dir, writer="minute_pipeline") == 3
     stored = _read(minute_dir / "date=2026-01-05" / "part.parquet")
     assert stored.filter(pl.col("symbol") == "000001.SZ")["close"].to_list() == [11.0, 12.0]
     assert stored.filter(pl.col("symbol") == "600000.SH")["close"].to_list() == [8.0]
@@ -105,7 +109,9 @@ def test_merge_aligns_provider_columns_and_legacy_numeric_types(tmp_path):
 def test_existing_null_datetime_rows_are_dropped_on_merge(tmp_path):
     minute_dir = tmp_path / "kline_minute"
     _write_minute_partition(
-        _bars({"000001.SZ": [("2026-01-05 09:31:00", 10.0)]}), minute_dir
+        _bars({"000001.SZ": [("2026-01-05 09:31:00", 10.0)]}),
+        minute_dir,
+        writer="minute_pipeline",
     )
     out = minute_dir / "date=2026-01-05" / "part.parquet"
     # 模拟历史脏数据: 追加一行 datetime 为 null 的记录
@@ -116,7 +122,9 @@ def test_existing_null_datetime_rows_are_dropped_on_merge(tmp_path):
     dirty.write_parquet(out)
 
     _write_minute_partition(
-        _bars({"000001.SZ": [("2026-01-05 09:32:00", 10.1)]}), minute_dir
+        _bars({"000001.SZ": [("2026-01-05 09:32:00", 10.1)]}),
+        minute_dir,
+        writer="minute_pipeline",
     )
 
     stored = _read(out)

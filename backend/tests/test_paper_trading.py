@@ -36,7 +36,7 @@ def _write_daily(tmp_path, rows: list[tuple[date, float, float]]) -> None:
             "amount": [r[2] * 10000.0 for r in rows],
         }
     )
-    repo.append_daily(df)
+    repo.append_daily(df, writer="daily_pipeline")
 
 
 def _write_factor(tmp_path, day: date, factor: float, asset_type: str = "stock") -> None:

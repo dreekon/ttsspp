@@ -235,7 +235,7 @@ def main() -> int:
                   f"({time.time()-t0:.1f}s)", flush=True)
             total_rows += df.height
             continue
-        written = _write_minute_partition(df, out_dir)
+        written = _write_minute_partition(df, out_dir, writer="minute_pipeline")
         total_written += written
         total_rows += df.height
         print(f"[{i}/{len(days)}] {ymd}: rows={df.height} symbols={n_sym} "

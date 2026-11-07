@@ -177,6 +177,9 @@ def write_partition(rows: list[dict], out_dir: Path, d: str) -> int:
     df = df.unique(subset=["symbol", "date"], keep="last").sort("symbol")
     part = out_dir / f"date={d}"
     part.mkdir(parents=True, exist_ok=True)
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(part / "part.parquet", "daily_pipeline")
     df.write_parquet(part / "part.parquet")
     return df.height
 

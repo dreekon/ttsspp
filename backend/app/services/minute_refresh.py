@@ -358,6 +358,7 @@ class MinuteRefreshService:
             with self._repo._write_lock:
                 written = kline_sync._write_minute_partition(
                     df, self._repo.store.data_dir / "kline_minute_live",
+                    writer="minute_pipeline",
                 )
             write_ms = (time.perf_counter() - write_started) * 1000
 

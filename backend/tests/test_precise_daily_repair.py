@@ -42,8 +42,11 @@ def env(tmp_path, monkeypatch):
     repo = KlineRepository(DataStore(tmp_path))
     for n in range(4):
         day = BAD_DAY + timedelta(days=n)
-        repo.append_daily(frame(day))
-        repo.append_enriched(frame(day).with_columns(pl.col("close").alias("raw_close")))
+        repo.append_daily(frame(day), writer="daily_pipeline")
+        repo.append_enriched(
+            frame(day).with_columns(pl.col("close").alias("raw_close")),
+            writer="daily_pipeline",
+        )
     bad = tmp_path / "kline_daily" / f"date={BAD_DAY}" / "part.parquet"
     pl.read_parquet(bad).with_columns(
         pl.when(pl.col("symbol") == A).then(pl.lit(999.0)).otherwise(pl.col("close")).alias("close"),
@@ -249,14 +252,20 @@ def test_repository_rejects_unconfirmed_or_whole_day_cleanup(env):
     before = path.read_bytes()
     backup = env.root / "integrity_backups" / "test"
     with pytest.raises(ValueError, match="无法确认"):
-        env.repo.replace_daily_rows("stock", BAD_DAY, empty, symbols=[A], backup_dir=backup, remove_symbols=[A])
+        env.repo.replace_daily_rows(
+            "stock", BAD_DAY, empty, symbols=[A], backup_dir=backup,
+            remove_symbols=[A], writer="daily_pipeline",
+        )
     assert path.read_bytes() == before and not backup.exists()
     pl.read_parquet(path).with_columns(
         pl.lit(0.0).alias("volume"), pl.lit(0.0).alias("amount"),
     ).write_parquet(path)
     before = path.read_bytes()
     with pytest.raises(ValueError, match="整日日K为空"):
-        env.repo.replace_daily_rows("stock", BAD_DAY, empty, symbols=[A, B], backup_dir=backup, remove_symbols=[A, B])
+        env.repo.replace_daily_rows(
+            "stock", BAD_DAY, empty, symbols=[A, B], backup_dir=backup,
+            remove_symbols=[A, B], writer="daily_pipeline",
+        )
     assert path.read_bytes() == before and not backup.exists()
 
 
@@ -276,7 +285,10 @@ def test_repository_cleanup_rechecks_concurrent_daily_changes(env, monkeypatch):
     backup = env.root / "integrity_backups" / "test"
     empty = pl.DataFrame(schema={"symbol": pl.String, "date": pl.Date})
     with pytest.raises(ValueError, match="修补期间发生变化"):
-        env.repo.replace_daily_rows("stock", BAD_DAY, empty, symbols=[A], backup_dir=backup, remove_symbols=[A])
+        env.repo.replace_daily_rows(
+            "stock", BAD_DAY, empty, symbols=[A], backup_dir=backup,
+            remove_symbols=[A], writer="daily_pipeline",
+        )
     assert pl.read_parquet(path).equals(concurrent)
     assert not backup.exists()
 
@@ -289,7 +301,10 @@ def test_index_zero_activity_cannot_be_pruned_as_stock_residue(env):
     backup = env.root / "integrity_backups" / "test"
     empty = pl.DataFrame(schema={"symbol": pl.String, "date": pl.Date})
     with pytest.raises(ValueError, match="无法确认"):
-        env.repo.replace_daily_rows("index", BAD_DAY, empty, symbols=[A], backup_dir=backup, remove_symbols=[A])
+        env.repo.replace_daily_rows(
+            "index", BAD_DAY, empty, symbols=[A], backup_dir=backup,
+            remove_symbols=[A], writer="index_pipeline",
+        )
     assert pl.read_parquet(path).equals(original) and not backup.exists()
 
 
@@ -432,7 +447,11 @@ def test_etf_and_index_repairs_never_write_stock_data(env, monkeypatch, asset, s
 
     stock_before = {p: p.read_bytes() for p in (env.root / "kline_daily").rglob("*.parquet")}
     for n in range(3):
-        env.repo.append_daily_asset(asset, frame(BAD_DAY + timedelta(days=n), (symbol,), (10.0,)))
+        env.repo.append_daily_asset(
+            asset,
+            frame(BAD_DAY + timedelta(days=n), (symbol,), (10.0,)),
+            writer={"stock": "daily_pipeline", "etf": "etf_daily_pipeline", "index": "index_pipeline"}[asset],
+        )
     path = env.root / daily_dirname(asset) / f"date={BAD_DAY}/part.parquet"
     pl.read_parquet(path).with_columns(pl.lit(-1.0).alias("close")).write_parquet(path)
     calls = []
@@ -458,7 +477,10 @@ def test_recompute_uses_full_raw_history_and_preserves_prior_dates_and_other_sto
     while cursor < BAD_DAY:
         if cursor.weekday() < 5:
             days.append(cursor)
-            env.repo.append_daily(frame(cursor, prices=(10 + len(days) % 11 / 10, 20.0)))
+            env.repo.append_daily(
+                frame(cursor, prices=(10 + len(days) % 11 / 10, 20.0)),
+                writer="daily_pipeline",
+            )
         cursor += timedelta(days=1)
     instruments = pl.DataFrame({"symbol": [A, B], "name": ["A", "B"], "float_shares": [1e6, 2e6]})
     instruments.write_parquet(env.root / "instruments/all.parquet")
@@ -472,7 +494,7 @@ def test_recompute_uses_full_raw_history_and_preserves_prior_dates_and_other_sto
     correct = raw.with_columns(pl.when((pl.col("symbol") == A) & (pl.col("date") == BAD_DAY))
                                .then(pl.lit(10.0)).otherwise(pl.col("close")).alias("close"))
     expected = pipeline._select_storage_cols(pipeline.compute_enriched(correct, factors=factors, instruments=instruments, historical_shares=shares))
-    env.repo.append_enriched(expected)
+    env.repo.append_enriched(expected, writer="daily_pipeline")
     prior = env.root / f"kline_daily_enriched/date={days[-1]}/part.parquet"
     prior_bytes = prior.read_bytes()
     other_before = expected.filter(pl.col("symbol") == B).sort("date")

@@ -39,9 +39,9 @@ def test_repository_enriched_noop_does_not_bump_generation(tmp_path) -> None:
     repo = KlineRepository(DataStore(tmp_path))
     frame = _frame()
 
-    repo.append_enriched(frame)
+    repo.append_enriched(frame, writer="daily_pipeline")
     first = repo.get_matrix_data_generation("stock")
-    repo.append_enriched(frame)
+    repo.append_enriched(frame, writer="daily_pipeline")
 
     assert repo.get_matrix_data_generation("stock") == first
 
@@ -66,18 +66,24 @@ def test_repository_changed_partition_before_unchanged_issue417(tmp_path) -> Non
     repo = KlineRepository(DataStore(tmp_path))
     d1, d2 = date(2026, 8, 13), date(2026, 8, 14)
     base = {"symbol": ["000001.SZ"] * 2, "date": [d1, d2]}
-    repo.append_enriched(pl.DataFrame({
-        **base,
-        "open": [10.0, 10.0], "high": [10.0, 10.0], "low": [10.0, 10.0],
-        "close": [10.0, 10.0], "volume": [1_000.0, 1_000.0],
-    }))
+    repo.append_enriched(
+        pl.DataFrame({
+            **base,
+            "open": [10.0, 10.0], "high": [10.0, 10.0], "low": [10.0, 10.0],
+            "close": [10.0, 10.0], "volume": [1_000.0, 1_000.0],
+        }),
+        writer="daily_pipeline",
+    )
     first = repo.get_matrix_data_generation("stock")
     # 第二批: d1 有变化, d2 与库中内容一致 (无变化分区排在其后)
-    repo.append_enriched(pl.DataFrame({
-        **base,
-        "open": [10.5, 10.0], "high": [10.5, 10.0], "low": [10.5, 10.0],
-        "close": [10.5, 10.0], "volume": [1_000.0, 1_000.0],
-    }))
+    repo.append_enriched(
+        pl.DataFrame({
+            **base,
+            "open": [10.5, 10.0], "high": [10.5, 10.0], "low": [10.5, 10.0],
+            "close": [10.5, 10.0], "volume": [1_000.0, 1_000.0],
+        }),
+        writer="daily_pipeline",
+    )
     assert repo.get_matrix_data_generation("stock") != first
     assert repo.get_matrix_data_generation("stock") != first  # 幂等不抛
 
@@ -255,7 +261,7 @@ def test_live_flush_write_recovers_stale_marker_from_dead_process(
     )
 
     repo = KlineRepository(DataStore(tmp_path))
-    repo.append_enriched(_frame(10.0))
+    repo.append_enriched(_frame(10.0), writer="daily_pipeline")
 
     marker = json.loads(
         (tmp_path / ".matrix_generation_stock.json").read_text(encoding="utf-8")

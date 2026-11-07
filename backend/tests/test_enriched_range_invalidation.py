@@ -34,7 +34,7 @@ def repo(tmp_path):
 
 def warm_history(repo):
     history = pl.concat([frame(), frame(DAY + timedelta(days=1), 11.0)])
-    repo.append_enriched(history)
+    repo.append_enriched(history, writer="daily_pipeline")
     # Install a completed warm snapshot, without unrelated indicator computation.
     repo._enriched_history_cache = history
     repo._enriched_history_start = DAY
@@ -63,7 +63,7 @@ def test_live_tick_reuses_older_history_and_watchlist_baseline(repo):
 
 def test_repository_refresh_records_a_scoped_snapshot(repo):
     history = pl.concat([frame(DAY + timedelta(days=i), 10.0 + i / 10) for i in range(5)])
-    repo.append_enriched(history)
+    repo.append_enriched(history, writer="daily_pipeline")
     assert repo.refresh_view("kline_enriched", repo._enriched_glob)
     repo._refresh_enriched()
     before = repo.get_enriched_range(DAY, DAY)
@@ -76,7 +76,7 @@ def test_repository_refresh_records_a_scoped_snapshot(repo):
 
 def test_history_revision_and_unknown_changes_invalidate(repo):
     warm_history(repo)
-    repo.append_enriched(frame(DAY, 9.0))
+    repo.append_enriched(frame(DAY, 9.0), writer="daily_pipeline")
     assert repo.get_enriched_range(DAY, DAY) is None
     warm_history(repo)
     bump_enriched_generation(repo.store.data_dir)
@@ -87,9 +87,9 @@ def test_history_revision_and_unknown_changes_invalidate(repo):
 def test_panel_reuses_history_across_ticks_but_reloads_revisions(repo, asset_type):
     def write_canonical(value: pl.DataFrame) -> None:
         if asset_type == "stock":
-            repo.append_enriched(value)
+            repo.append_enriched(value, writer="daily_pipeline")
         else:
-            repo.append_etf_enriched(value)
+            repo.append_etf_enriched(value, writer="etf_daily_pipeline")
 
     write_canonical(frame())
     engine = BacktestEngine(repo)
@@ -120,7 +120,10 @@ def test_matrix_cache_respects_coverage_and_historical_corrections(repo, monkeyp
     from app.backtest.engine import settings
 
     monkeypatch.setattr(settings, "backtest_matrix_disk_cache_enabled", True)
-    repo.append_enriched(pl.concat([frame(), frame(DAY + timedelta(days=1), 11.0)]))
+    repo.append_enriched(
+        pl.concat([frame(), frame(DAY + timedelta(days=1), 11.0)]),
+        writer="daily_pipeline",
+    )
     engine = BacktestEngine(repo)
     plan = SimpleNamespace(
         execution_backend="matrix_native", base_columns={"close"},
@@ -135,20 +138,20 @@ def test_matrix_cache_respects_coverage_and_historical_corrections(repo, monkeyp
     assert load().cache_status == "exact"
     # A requested wider cache must also be invalidated by writes in its coverage.
     load(DAY + timedelta(days=1))
-    repo.append_enriched(frame(DAY, 9.0))
+    repo.append_enriched(frame(DAY, 9.0), writer="daily_pipeline")
     corrected = load()
     assert corrected.cache_status == "built"
     assert corrected.close[0, 0] == 9.0
 
 
 def test_prefix_versions_survive_restart_noop_and_abandon(repo):
-    repo.append_enriched(frame())
+    repo.append_enriched(frame(), writer="daily_pipeline")
     old = get_enriched_generation_snapshot(repo.store.data_dir)
-    repo.append_enriched(frame(DAY + timedelta(days=1), 12.0))
+    repo.append_enriched(frame(DAY + timedelta(days=1), 12.0), writer="daily_pipeline")
     current = get_enriched_generation_snapshot(repo.store.data_dir)
     assert old.through(DAY) == current.through(DAY)
     assert old.generation != current.generation
-    repo.append_enriched(frame(DAY + timedelta(days=1), 12.0))
+    repo.append_enriched(frame(DAY + timedelta(days=1), 12.0), writer="daily_pipeline")
     empty = EnrichedPublication(repo.store.data_dir)
     empty.begin()
     empty.abandon()
@@ -164,12 +167,15 @@ def test_range_metadata_is_bounded_and_unknown_changes_reset_it(repo):
     from app.enriched_generation import _MAX_RANGE_GENERATIONS
 
     for offset in range(_MAX_RANGE_GENERATIONS + 2):
-        repo.append_enriched(frame(DAY + timedelta(days=offset)))
+        repo.append_enriched(frame(DAY + timedelta(days=offset)), writer="daily_pipeline")
     snapshot = repo.get_enriched_generation_snapshot()
     assert len(snapshot.ranges) == _MAX_RANGE_GENERATIONS
     retained_day = DAY + timedelta(days=2)
     token = snapshot.through(retained_day)
-    repo.append_enriched(frame(DAY + timedelta(days=_MAX_RANGE_GENERATIONS + 3)))
+    repo.append_enriched(
+        frame(DAY + timedelta(days=_MAX_RANGE_GENERATIONS + 3)),
+        writer="daily_pipeline",
+    )
     assert repo.get_enriched_generation_snapshot().through(retained_day) == token
     publication = EnrichedPublication(repo.store.data_dir)
     publication.begin()
@@ -179,9 +185,12 @@ def test_range_metadata_is_bounded_and_unknown_changes_reset_it(repo):
 
 
 def test_correction_before_query_start_invalidates_indicator_dependencies(repo):
-    repo.append_enriched(pl.concat([frame(), frame(DAY + timedelta(days=1), 11.0)]))
+    repo.append_enriched(
+        pl.concat([frame(), frame(DAY + timedelta(days=1), 11.0)]),
+        writer="daily_pipeline",
+    )
     before = repo.get_enriched_generation_snapshot()
-    repo.append_enriched(frame(DAY, 9.0))
+    repo.append_enriched(frame(DAY, 9.0), writer="daily_pipeline")
     after = repo.get_enriched_generation_snapshot()
     # A rolling feature on D+1 may depend on D even when D is outside the query.
     assert before.through(DAY + timedelta(days=1)) != after.through(DAY + timedelta(days=1))

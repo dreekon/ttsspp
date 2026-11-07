@@ -89,7 +89,9 @@ def test_mixed_minute_sync_keeps_asset_stores_separate(market):
 def test_partial_etf_sync_is_readable_and_retry_preserves_stock_data(market, monkeypatch):
     repo, request, _ = market
     root = repo.store.data_dir
-    kline_sync._write_minute_partition(_bars(STOCK), root / "kline_minute")
+    kline_sync._write_minute_partition(
+        _bars(STOCK), root / "kline_minute", writer="minute_pipeline"
+    )
     stock_file = root / "kline_minute" / f"date={DAY}" / "part.parquet"
     stock_bytes = stock_file.read_bytes()
     fetch = kline_sync.sync_minute_batch
@@ -118,7 +120,9 @@ def test_etf_sync_uses_its_own_minute_window(market, monkeypatch, extend_backwar
     previous = date(2026, 11, 4)
     for asset, symbol, day in (("stock", STOCK, DAY), ("etf", ETF, previous)):
         table = "kline_etf_minute" if asset == "etf" else "kline_minute"
-        kline_sync._write_minute_partition(_bars(symbol, day), repo.store.data_dir / table)
+        kline_sync._write_minute_partition(
+            _bars(symbol, day), repo.store.data_dir / table, writer="minute_pipeline"
+        )
         repo.refresh_view(table, f"{repo.store.data_dir}/{table}/**/*.parquet")
     windows = []
 

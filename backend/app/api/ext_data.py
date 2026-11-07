@@ -28,6 +28,7 @@ from app.services.ext_data import (
     detect_symbol_candidates,
     ensure_utf8_csv,
     ext_api_key_field,
+    ext_snapshot_status,
     fix_symbol_format,
     get_ext_api_key,
     infer_fields_from_df,
@@ -611,6 +612,15 @@ def _apply_row_sort(df: pl.DataFrame, sort: str | None) -> pl.DataFrame:
 _ROW_FILTER_QUERY = Query(None, description="过滤 条件`字段:值1|值2`, 可重复多条 (AND)")
 
 
+@router.get("/{config_id}/snapshot-status")
+def snapshot_status(request: Request, config_id: str):
+    """扩展表版本/新鲜度：as_of、行数、sha256、是否 stale、保留版本。"""
+    config = _store(request).get(config_id)
+    if not config:
+        raise HTTPException(404, f"配置 '{config_id}' 不存在")
+    return {"id": config.id, "mode": config.mode, **ext_snapshot_status(config.id, _data_dir(request))}
+
+
 @router.get("/{config_id}/rows")
 def list_rows(
     request: Request,
@@ -670,6 +680,7 @@ def list_rows(
         "label": config.label,
         "mode": config.mode,
         "date": active_date,
+        "snapshot_status": ext_snapshot_status(config.id, data_dir),
         "total": total,
         "offset": offset,
         "limit": limit,

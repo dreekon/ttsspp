@@ -38,9 +38,12 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import polars as pl
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 EXT = "kline_daily_ext"
 
@@ -129,6 +132,9 @@ def main() -> int:
         total_nulled += nulled
         changed += 1
         if not a.dry_run:
+            from app.tickflow.repository import assert_canonical_write_path
+
+            assert_canonical_write_path(p, "lgdb_ext_backfill")
             t.write_parquet(p)
         if i % 800 == 0 or i == len(parts):
             print(f"  [{i}/{len(parts)}] {ds} rows={t.height} nulled={nulled}",

@@ -1,0 +1,20 @@
+[Unit]
+Description=stockdb snapshot watcher (.15 -> NAS, no fixed wait window)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/vol1/1000/appdata/stockdb
+Environment=STOCKDB_MIRROR_URL=http://10.10.10.15:8000
+Environment=STOCKDB_SNAPSHOT_DIR=/vol1/1000/appdata/stockdb/snapshot
+Environment=STOCKDB_SYNC_SCRIPT=/vol1/1000/appdata/stockdb/nas_daily_sync.sh
+ExecStart=/usr/bin/python3 /vol1/1000/appdata/stockdb/stockdb_watch.py --interval 300
+Restart=always
+RestartSec=30
+StandardOutput=append:/vol1/1000/appdata/stockdb/stockdb_watch.log
+StandardError=append:/vol1/1000/appdata/stockdb/stockdb_watch.log
+
+[Install]
+WantedBy=multi-user.target

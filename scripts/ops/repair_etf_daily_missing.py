@@ -175,11 +175,14 @@ def main() -> int:
         return 0
 
     report: dict = {}
-    for rows, source in ((rows_lgdb, "lgdb"), (rows_minute, "gtimg_agg")):
+    # D07 红线：gtimg 分钟聚合不得写 canonical ETF 日K。
+    # 权威 LGDB 行才进 canonical；分钟聚合只补 live 层，供盘中展示，次日由正式源覆盖。
+    for rows, source, table in ((rows_lgdb, "lgdb", args.table),
+                                (rows_minute, "gtimg_agg", f"{args.table}_live")):
         if not rows:
             continue
         write_into(
-            data_dir, args.table, {args.date: rows},
+            data_dir, table, {args.date: rows},
             dry_run=args.dry_run, allowed=sorted(r["symbol"] for r in rows),
             fill_columns={"source": source}, report=report,
         )
@@ -187,8 +190,9 @@ def main() -> int:
         len(pl.read_parquet(target, columns=["symbol"]))
         if not args.dry_run else len(have) + len(rows_lgdb) + len(rows_minute)
     )
-    print(f"{'[dry-run] ' if args.dry_run else ''}写入后 {after} 行 "
-          f"(+{len(rows_lgdb) + len(rows_minute)}), purge={report.get('purged', 0)}")
+    print(f"{'[dry-run] ' if args.dry_run else ''}canonical 写入后 {after} 行 "
+          f"(+{len(rows_lgdb)} lgdb；{len(rows_minute)} 行分钟聚合只写 live), "
+          f"purge={report.get('purged', 0)}")
     return 0
 
 

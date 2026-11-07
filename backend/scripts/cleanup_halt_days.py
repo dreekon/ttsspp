@@ -22,6 +22,10 @@ logger = logging.getLogger(__name__)
 
 # kline_daily 原始表与 enriched 表的脏数据都在这些分区里
 HALT_TABLES = ["kline_daily", "kline_daily_enriched"]
+TABLE_WRITERS = {
+    "kline_daily": "daily_pipeline",
+    "kline_daily_enriched": "daily_pipeline",
+}
 DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 HALT_PRED = (pl.col("open") == 0) & (pl.col("high") == 0)
 
@@ -64,9 +68,15 @@ def _clean_table(table: str, dry_run: bool) -> int:
                         table, dt, diff, after)
             continue
         if after == 0:
+            from app.tickflow.repository import assert_canonical_write_path
+
+            assert_canonical_write_path(part, TABLE_WRITERS[table])
             part.unlink()
             logger.info("[%s %s] 删除 %d 行后分区为空, 已移除文件", table, dt, diff)
         else:
+            from app.tickflow.repository import assert_canonical_write_path
+
+            assert_canonical_write_path(part, TABLE_WRITERS[table])
             cleaned.write_parquet(part)
             logger.info("[%s %s] 删除 %d 行 (停牌), 剩余 %d 行已重写",
                         table, dt, diff, after)

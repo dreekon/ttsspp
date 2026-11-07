@@ -105,7 +105,7 @@ def test_current_stock_partition_survives_etf_preparation(market):
         "symbol": ["600519.SH"], "date": [DAY], "open": [10.0], "high": [10.0],
         "low": [10.0], "close": [10.0], "volume": [100.0], "amount": [1000.0],
     })
-    market.repo.append_daily(stock)
+    market.repo.append_daily(stock, writer="daily_pipeline")
     path = root / "kline_daily" / f"date={DAY}" / "part.parquet"
     original = path.read_bytes()
     assert market.client.post("/api/watchlist/prepare", json={"symbols": [ETF]}).json()["results"][0]["status"] == "ready"

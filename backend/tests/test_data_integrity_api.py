@@ -116,8 +116,8 @@ def test_api_repair_reports_old_history_and_next_attempt_repairs_it(app_env, mon
         })
 
     for day in (old, recent):
-        app.state.repo.append_daily(frame(day, bad=day == old))
-        app.state.repo.append_enriched(frame(day))
+        app.state.repo.append_daily(frame(day, bad=day == old), writer="daily_pipeline")
+        app.state.repo.append_enriched(frame(day), writer="daily_pipeline")
     issue = data_integrity.IntegrityIssue(recent, "kline_daily", "invalid", symbols=(symbol,))
     daily_health.record_scan(root, [issue], assets=["stock"], start=recent, end=recent)
     daily_health.record_scan(root, [], assets=["stock"], start=recent, end=recent)

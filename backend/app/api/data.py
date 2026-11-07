@@ -830,6 +830,14 @@ async def status(request: Request) -> dict:
     }
 
 
+@router.get("/read-model")
+def read_model_status() -> dict:
+    """读模型路由、快照新鲜度与最近一次双跑对账结果（只读）。"""
+    from app.services import read_model
+
+    return read_model.status()
+
+
 @router.post("/clear")
 def clear_data(request: Request):
     """清除所有本地 Parquet 数据（保留 capabilities.json 和目录结构）。

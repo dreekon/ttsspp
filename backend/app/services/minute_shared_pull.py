@@ -81,9 +81,13 @@ def pull(repo, symbols: list[str], *, asset_type: str, start: datetime, end: dat
                     live = frame
                 with repo._write_lock:
                     if not past.is_empty():
-                        kline_sync._write_minute_partition(past, folder)
+                        kline_sync._write_minute_partition(
+                            past, folder, writer="minute_pipeline"
+                        )
                     if not live.is_empty():
-                        kline_sync._write_minute_partition(live, live_folder)
+                        kline_sync._write_minute_partition(
+                            live, live_folder, writer="minute_pipeline"
+                        )
                 if on_updated:
                     on_updated("minute")
             except Exception:  # noqa: BLE001 -- persistence must preserve live/local fallback

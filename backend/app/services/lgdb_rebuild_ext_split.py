@@ -184,6 +184,9 @@ def main() -> int:
     for tbl in (STOCK_T, ETF_T):
         old = data_dir / tbl
         bak = data_dir / f".{tbl}.bak_rebuild"
+        from app.tickflow.repository import assert_canonical_write_path
+
+        assert_canonical_write_path(old, "lgdb_ext_backfill")
         if bak.exists():
             shutil.rmtree(bak)
         old.rename(bak)

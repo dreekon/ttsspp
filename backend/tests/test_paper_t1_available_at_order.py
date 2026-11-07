@@ -38,7 +38,7 @@ def _write_daily(tmp_path: Path, rows: list[tuple[date, float, float]]) -> None:
             "amount": [r[2] * 10000.0 for r in rows],
         }
     )
-    repo.append_daily(df)
+    repo.append_daily(df, writer="daily_pipeline")
 
 
 def _buy_intraday(tmp_path: Path, monkeypatch, qty: int) -> None:

@@ -19,6 +19,7 @@ from app.services.ext_data import (
     ExtConfig,
     ExtConfigStore,
     PullConfig,
+    mark_ext_stale,
     rows_to_parquet,
     run_ext_data_io,
 )
@@ -468,13 +469,18 @@ async def fetch_and_ingest(
     """
     # 同上: 落盘分区按北京日期, 否则 UTC 容器在北京时间 08:00 之前写的是前一天。
     day = target_date or cn_today()
-    rows = await fetch_rows_for_date(config, day, data_dir)
-    if not rows:
-        raise ValueError("提取到的行数为 0")
-    n = await run_ext_data_io(
-        rows_to_parquet, rows, config, data_dir, snapshot_date=day,
-        keep_strategy_cache=keep_strategy_cache,
-    )
+    try:
+        rows = await fetch_rows_for_date(config, day, data_dir)
+        if not rows:
+            raise ValueError("提取到的行数为 0")
+        n = await run_ext_data_io(
+            rows_to_parquet, rows, config, data_dir, snapshot_date=day,
+            keep_strategy_cache=keep_strategy_cache,
+        )
+    except Exception as exc:
+        # D19: 源失败/空响应不覆盖旧快照，只打 stale 标记。
+        mark_ext_stale(config.id, Path(data_dir), str(exc))
+        raise
     return n, day.isoformat()
 
 

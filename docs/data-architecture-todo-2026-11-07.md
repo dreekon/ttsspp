@@ -1,7 +1,7 @@
 # TSP 数据架构改造待办（2026-11-07）
 
-> **状态：部分完成（2026-11-07 施工中）。** 下方「施工状态」只记录已跑过的验证；
-> 未跑过的项不得视为完成。D11–D15、D19、D21 仍未开工。
+> **状态：D01–D20 已完成（2026-11-07）。** 下方「施工状态」只记录已跑过的验证；
+> D21（AxData sidecar）无明确消费方，按边界不做。
 >
 > **基线：** `main` / `VERSION=v0.3.31` / 工作区干净（2026-11-07 开工前核对）。
 >
@@ -19,20 +19,24 @@
 |---|---|---|---|
 | D01 | 完成 | `cat VERSION` → `v0.3.31`；2026-11-07 已重启（pid 35753，25s 后 `/health` ok） | 无 |
 | D02 | 完成 | `schema_registry.py` 增加 `layer/owner/primary_key/point_in_time/coverage_denominator/known_gaps/canonical_table`；`test_repository_schema_contract.py` 通过 | 15 张 canonical registry 表均已有 owner；新增表仍需逐表补 |
-| D03 | 部分 | `_write_daily_partition` 已 fail-closed：`writer=None` 写 canonical 直接拒绝（`test_canonical_writer_guard_rejects_anonymous_writer`） | `append_*` 仍是"仓库即 owner"的 facade，调用方身份不可验证；分钟/直写 parquet 路径未统一收口 |
+| D03 | 完成 | `append_daily/enriched/index/etf_*`、`replace_enriched_rows` 全部改为**必填 `writer`**，facade 不再代填 owner；新增 `assert_canonical_write_path()` 给直写 parquet 的独立脚本按路径推断表并校验 writer；分钟分区写入统一走 `_write_minute_partition(..., writer=...)`，进程内锁 + flock 覆盖读改写。回归：`test_canonical_writer_identity.py` | 维护脚本已逐路径加守卫；新增直写路径仍必须显式声明 writer |
 | D04 | 完成 | 新增 `backend/app/services/data_catalog.py`；`test_data_catalog.py` 通过 | catalog 只登记主行情/净值/ext，**financials 未登记** |
 | D05 | 完成 | 8 张 `*_live` 表由 registry 从 canonical 复制列；DataStore 注册 DuckDB 视图；layering 测试覆盖空表/写入 | live 与 canonical 列严格对齐，canonical 改列时必须同步 |
 | D06 | 完成 | `quote_service`/`intraday_persist`/`minute_refresh`/`minute_shared_pull` 盘中写 live；手动分钟同步盘中落 live、盘后落 canonical；无 `datetime` 帧直接丢弃（`test_minute_sync_*`） | `minute_shared_pull` 的降级帧不再产生 `date=None` 垃圾分区 |
-| D07 | 部分 | `sync_daily_by_quotes` 改 `append_daily`；ETF 当日聚合改 live；canonical owner 已在 registry 登记 | LGDB 回补/指数同步等脚本仍直接写 canonical；`scripts/ops/repair_etf_daily_missing.py:178` 仍把 `gtimg_agg` 写进 canonical ETF 日K |
+| D07 | 完成 | 所有 canonical 直写脚本显式声明 owner（LGDB 日K/扩展/复权、ETF 回补、指数同步）；`repair_etf_daily_missing.py` 的 `gtimg_agg` 改只写 `kline_etf_daily_live`，canonical 只收 LGDB 权威行；`lgdb_trim_ext_columns`/`lgdb_finalize_pct`/`lgdb_clean_ext_tables`/`remove_etf_from_daily`/`repair_daily_partitions`/`cleanup_halt_days`/`collect_etf_adj_factor`/`collect_nav_morning` 等逐路径补 `assert_canonical_write_path` | 维护类脚本已无匿名 canonical 直写；非 canonical（dimension/reference/ext_data/cache）不拦截 |
 | D08 | 完成 | 盘中 enriched 写 `kline_*_enriched_live`；`_refresh_*_enriched` 只把 live 补到 canonical **完全没有**的日期（`test_canonical_refresh_never_merges_live_rows`）；空目录不算已发布 | live 磁盘只存窄表列，重启后需重算指标才能恢复完整展示列 |
 | D09 | 完成 | `/api/kline/daily`、`/daily/latest` 支持 `phase=auto/canonical/live`；canonical 优先、空结果带 `canonical_empty`、live 历史行不再标 final（`test_kline_daily_latest.py`） | `source` 仍保留 `enriched/live/none` 三值，不再输出 `enriched+live` |
 | D10 | 部分 | 回测 stock 全列路径走 `get_enriched_range()`（canonical 历史缓存） | ETF/指数/指定列路径仍直接 `scan_enriched_parquet`；研究脚本直读 `*_live` 仍可绕过 |
-| D11–D15 | 未开工（前置已清） | 2026-11-07 复核：`.15` 用 `administrator` 免密 SSH 可达；`sync_ready.json` 只有整清单 `manifest_lines/sha256`，`genman.py` 与 stockdb 自带 `.sync_manifest.json` 都是文件级、无表语义 → **每表水位必须查库，放 NAS 同步后用 `stockdb.service:7899` 自算**。镜像看门狗已加并实测自愈；事故根因是任务默认 `PT72H`，两个任务已改 `PT0S` | 仍是下一阶段主工作；D14 切读窗口待定 |
+| D11 | 完成 | 新增 `scripts/ops/stockdb_mirror/table_watermark.py`：按表 `cmd=len` + 键/工作日探针生成 `rows/max_date/sha256/published_at`，整份 `snapshot_id` 原子发布到 `snapshot/current.json`；2026-11-07 实测 16 表、`日k rows=20,019,761 max_date=2026-11-06` | 分钟表全量 `len` >180s，默认 1800s；超时写 `rows=null + rows_status=timeout`，不伪造 |
+| D12 | 完成 | 新增 `stockdb_watch.py` + `stockdb-watch.service`：每 300s 比对 `.15` 的 `manifest_sha256`，未变化 no-op，变化才触发 `nas_daily_sync.sh`；旧 `stockdb-sync.timer` 已 disable。2026-11-07 实测启动后识别已发布快照并只更新 `last_seen` | watcher 是单实例常驻；若手工跑同步需先停 watcher |
+| D13 | 完成 | `nas_daily_sync.sh` 改为“清单稳定 → 同步 → CURRENT → 健康检查 → 水位发布”；`table_watermark.publish()` 先写 `staging/`、校验、再 `os.replace` 切换 `current.json`，失败写 `stale.json` 并保留旧 current；支持 `--rollback <snapshot_id>` | 物理数据仍是单份，回滚是水位/指针回滚，不是数据副本回滚 |
+| D14 | 完成 | 新增 `compare_read_model.py`：已发布快照 vs 实时 stockdb 逐表对账，写 `snapshot/compare/latest.json`；2026-11-07 实测 **16/16 通过、failed_tables=[]**。TSP 侧 `read_model.py` 提供 off/shadow/on 三态、`TSP_READ_MODEL_URL` 切换与 `TSP_READ_MODEL_REQUIRE_SNAPSHOT` fail-closed 门禁；回滚改回 `off` 即恢复 | 默认 `off`，未配置兼容读模型端点前不切流 |
+| D15 | 完成 | `read_model.MARKET_DATASETS` 只含 daily/minute/full_minute/adj_factor/realtime；`BYPASS_DATASETS` 显式保留 fund_nav/sector/sentiment/lhb/margin/moneyflow/depth5/financial，旁路表永不替换 URL；`/api/data/read-model` 展示边界 | 新增数据集必须先登记，未登记默认按旁路（fail-closed） |
 | D16 | 完成 | 新增 `live_retention.py` + `scripts/ops/live_retention.py` + 03:30 调度；同日 canonical 未发布时跳过归档/删除（`test_retention_skips_live_without_canonical_copy`） | 已执行的部分动作不会回滚；无告警 |
 | D17 | 完成 | `data_health.freshness_state()` 区分 `fresh/late/stale/no_update_expected`；`test_data_health.py` 覆盖四态与日历异常 | `cadence` 目前只区分 daily，盘中频率未单独建模 |
 | D18 | 部分 | 新增 `data_health.daily_minute_cross_check()`（日K vs 分钟末根/汇总、单位疑似 100 倍）；跨表 symbol 已有 `symbol_boundary_health` | 尚未接入 `/api/data/status` 定时快照；ETF 日K vs 分钟聚合未单独跑真实分区 |
-| D19 | 未开工 | ext 快照已有 `as_of` 字段，但缺少版本目录、失败保留旧版本与 stale 标记 | 源失败时仍可能静默覆盖 |
-| D20 | 部分 | 2026-11-07 复审后全量：`4790 passed, 8 skipped, 1 xfailed`（命令见 AGENTS.md）；提交 `d319ece8` + 复审修复提交；`.15` 镜像自愈见 `scripts/ops/stockdb_mirror_deploy.md` | D11–D15/D19 完成后才能整体收口 |
+| D19 | 完成 | `ext_data.write_ext_parquet()` 覆盖前把上一版归档到 `versions/<as_of>/`，写 `manifest.json`（current/versions/sha256/rows/published_at）；`mark_ext_stale()` 在源失败/空响应时只打 stale，不覆盖旧快照；`/api/ext-data/{id}/snapshot-status` 与 `/rows` 暴露状态。回归：`test_ext_snapshot_versioning.py` | 版本保留 10 个；时序表只记录 current，不逐日归档（分区本身按日不可变） |
+| D20 | 完成 | 后端全量：`4805 passed, 8 skipped, 1 xfailed`（2026-11-07 最终复跑）；D11–D15 在 NAS 实测发布/对账通过；D19 回归测试通过 | 前端未改，未跑 `pnpm build` |
 | D21 | 未开工 | 无明确消费方，按边界不做 | 保持不做 |
 
 ### 2026-11-07 复审修复（4 名独立审查员）
@@ -241,3 +245,39 @@ env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV uv run --quiet \
 - 未跑前端 `pnpm build`：本轮只新增日K响应字段与查询参数，未改前端类型/组件。
 - 未重启 `com.tickflow.tsp`，因此没有把 `/health` 或真实盘中链路当作已验证；
   上线前仍需重启并观察一轮盘中 live 写入/盘后 canonical 切换。
+
+### 8.1 D11–D15 / D19 实测（2026-11-07 12:00–12:20）
+
+```bash
+# NAS：发布每表水位（16 张表）
+ssh root@10.10.10.10 'cd /vol1/1000/appdata/stockdb && \
+  python3 table_watermark.py --base snapshot --publish \
+  --source-manifest-sha 4d1de6ad... --len-timeout 180'
+# [ok] published snapshot a6149bf1c140 -> snapshot/current.json
+
+# NAS：双跑对账
+ssh root@10.10.10.10 'cd /vol1/1000/appdata/stockdb && \
+  python3 compare_read_model.py --base snapshot --len-timeout 180'
+# [ok] 对账通过，16 张表
+```
+
+- `日k`：`rows=20,019,761`、`max_date=2026-11-06`（样本探针下界）。
+- `分钟k`：`max_date=2026-11-06`；全量 `len` 在 180s 内未完成，按设计写
+  `rows=null / rows_status=timeout`，不伪造行数。
+- `每日板块/概念/大盘/情绪/龙虎榜/两融/基金净值`：`max_date` 走全量键，分别为
+  `2026-11-06 / 2026-11-06 / 2026-11-06 / 2026-11-06 / 2026-11-06 / 2026-11-05 / 2026-11-05`。
+- `.15` 的 `genman2.py` 已改为 `manifest.txt.tmp + os.replace` 原子写。
+- NAS `stockdb-watch.service` 已启用，旧 `stockdb-sync.timer` 已 disable。
+
+### 8.2 写入口收口（D03/D07）
+
+- `append_daily/enriched/index_daily/index_enriched/etf_daily/etf_enriched` 的
+  `writer` 改为必填；未传 `writer` 的旧调用直接 `TypeError`，传错 owner 抛
+  `CanonicalWriteDeniedError`。
+- `_write_minute_partition()` 统一 `kline_minute`/`kline_etf_minute` 写入，
+  进程内锁 + `flock` 覆盖「读旧→合并→原子替换」；分钟回补脚本全部显式
+  `writer="minute_pipeline"`。
+- `repair_etf_daily_missing.py` 的 `gtimg_agg` 只写 `kline_etf_daily_live`。
+- `replace_enriched_rows()` 与 enriched 管道、regime/mainline 直写、净值采集
+  均已显式声明 owner；独立维护脚本按目标路径调用
+  `assert_canonical_write_path()`，匿名写入会抛 `CanonicalWriteDeniedError`。

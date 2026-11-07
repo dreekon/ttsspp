@@ -124,6 +124,14 @@ def _repair(data_dir: Path, table: str, day: str, *, dry_run: bool) -> int:
 
     out = cur_path
     tmp = out.with_name(out.name + ".tmp")
+    from app.tickflow.repository import assert_canonical_write_path
+
+    writer = {
+        "kline_daily": "daily_pipeline",
+        "kline_index_daily": "index_pipeline",
+        "kline_etf_daily": "etf_daily_pipeline",
+    }.get(table)
+    assert_canonical_write_path(out, writer)
     merged.write_parquet(tmp)
     tmp.replace(out)
     print(f"[DONE] 已写入 {out}")

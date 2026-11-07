@@ -64,7 +64,7 @@ def test_auto_read_uses_live_until_canonical_publishes(tmp_path):
     yesterday = date(2026, 11, 5)
     today = date(2026, 11, 6)
 
-    repo.append_enriched(_daily(yesterday, 10.0))
+    repo.append_enriched(_daily(yesterday, 10.0), writer="daily_pipeline")
     repo.flush_live_enriched_asset("stock", _daily(today, 11.0))
 
     auto = repo.get_daily_asset(
@@ -91,7 +91,7 @@ def test_canonical_publish_supersedes_live_for_same_day(tmp_path):
     day = date(2026, 11, 6)
 
     repo.flush_live_enriched_asset("stock", _daily(day, 11.0))
-    repo.append_enriched(_daily(day, 10.5))
+    repo.append_enriched(_daily(day, 10.5), writer="daily_pipeline")
 
     auto = repo.get_daily_asset(
         "stock", "600000.SH", day, day, columns=["date", "close"], phase="auto",
@@ -140,7 +140,7 @@ def test_canonical_refresh_never_merges_live_rows(tmp_path):
     repo = KlineRepository(DataStore(tmp_path))
     published = date(2026, 11, 6)
 
-    repo.append_enriched(_daily(published, 10.0))
+    repo.append_enriched(_daily(published, 10.0), writer="daily_pipeline")
     live_extra = _daily(published, 20.0).with_columns(pl.lit("600001.SH").alias("symbol"))
     repo.flush_live_enriched_asset(
         "stock", pl.concat([_daily(published, 99.0), live_extra]),

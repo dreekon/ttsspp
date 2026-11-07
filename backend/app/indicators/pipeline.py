@@ -1552,6 +1552,11 @@ def recompute_daily_symbols(
     batch_size = max(1, min(preferences.get_enriched_batch_size(), 200))
     publication = EnrichedPublication(root, asset_type, recover=True,
                                      claim_wait_s=_PUBLICATION_CLAIM_WAIT_S, purpose="daily_repair")
+    writer = {
+        "stock": "daily_pipeline",
+        "etf": "etf_daily_pipeline",
+        "index": "index_pipeline",
+    }[asset_type]
     written = 0
     total = (len(selected) + batch_size - 1) // batch_size
     try:
@@ -1578,7 +1583,10 @@ def recompute_daily_symbols(
                 historical_shares=shares.filter(pl.col("symbol").is_in(batch)) if not shares.is_empty() else shares,
             )
             output = _select_storage_cols(enriched.filter(pl.col("date") >= start))
-            written += repo.replace_enriched_rows(asset_type, output, start=start, symbols=batch, publication=publication)
+            written += repo.replace_enriched_rows(
+                asset_type, output, start=start, symbols=batch,
+                publication=publication, writer=writer,
+            )
             publication.heartbeat()
             if on_batch_done:
                 on_batch_done(offset // batch_size + 1, total)
@@ -1649,6 +1657,9 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     t0 = _t.perf_counter()
 
     d = Path(data_dir or settings.data_dir)
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(d / "kline_daily_enriched", "daily_pipeline")
     if enriched_publication_incomplete(d, "stock"):
         logger.warning("检测到未完成的 enriched 发布,改为全量重建")
         symbols = None

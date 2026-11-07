@@ -115,6 +115,9 @@ def main(argv: list[str] | None = None) -> int:
         stamp = datetime.now().strftime("%Y%m%d%H%M%S")
         backup = path.with_name(f"{path.name}.bak-{stamp}")
         shutil.copy2(path, backup)
+        from app.tickflow.repository import assert_canonical_write_path
+
+        assert_canonical_write_path(path, "lgdb_ext_backfill")
         atomic_write_parquet(out, path)
         print(f"  已写入，备份: {backup}")
 

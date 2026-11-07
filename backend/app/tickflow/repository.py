@@ -125,6 +125,31 @@ def _assert_writer(table: str, writer: str | None) -> None:
         )
 
 
+def canonical_table_for_path(path: Path | str) -> str | None:
+    """从磁盘路径推断 canonical 表名；非 registry canonical 表返回 None。"""
+    for part in Path(path).parts:
+        schema = TABLES.get(part)
+        if schema is not None and schema.layer == "canonical":
+            return part
+    return None
+
+
+def assert_canonical_write_path(
+    path: Path | str,
+    writer: str | None,
+    *,
+    table: str | None = None,
+) -> None:
+    """独立脚本直写 parquet 前的守卫；路径推断不到 canonical 表则放行。
+
+    分钟/日K 等脚本不在 Repository 实例里，但同样必须声明 writer；这样
+    「直接 write_parquet」不再是绕过单写者约束的后门。
+    """
+    target = table or canonical_table_for_path(path)
+    if target:
+        _assert_writer(target, writer)
+
+
 def _partition_dates(base: Path) -> list[str]:
     """磁盘上真正可读的分区日期（目录存在且 part.parquet 已落盘）。"""
     if not base.is_dir():
@@ -2950,59 +2975,59 @@ class KlineRepository:
     # 写入 (Pipeline / Sync)
     # ================================================================
 
-    def append_daily(self, df: pl.DataFrame) -> None:
-        """按日分区写入日K数据 (merge-upsert)。"""
+    def append_daily(self, df: pl.DataFrame, *, writer: str) -> None:
+        """按日分区写入日K数据 (merge-upsert)。writer 必须是登记的 canonical owner。"""
         if df.is_empty():
             return
-        self._write_daily_partition(df, "kline_daily", writer="daily_pipeline")
+        self._write_daily_partition(df, "kline_daily", writer=writer)
 
-    def append_enriched(self, df: pl.DataFrame) -> None:
+    def append_enriched(self, df: pl.DataFrame, *, writer: str) -> None:
         """按日分区写入 enriched 数据 (merge-upsert)。磁盘仅写入 14 列存储列。"""
         if df.is_empty():
             return
         from app.indicators.pipeline import ENRICHED_STORAGE_COLS
         storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
         df_storage = df.select(storage_cols)
-        self._write_daily_partition(df_storage, "kline_daily_enriched", writer="daily_pipeline")
+        self._write_daily_partition(df_storage, "kline_daily_enriched", writer=writer)
 
-    def append_index_daily(self, df: pl.DataFrame) -> None:
+    def append_index_daily(self, df: pl.DataFrame, *, writer: str) -> None:
         """按日分区写入指数日K数据 (merge-upsert)。"""
         if df.is_empty():
             return
-        self._write_daily_partition(df, "kline_index_daily", writer="index_pipeline")
+        self._write_daily_partition(df, "kline_index_daily", writer=writer)
 
-    def append_index_enriched(self, df: pl.DataFrame) -> None:
+    def append_index_enriched(self, df: pl.DataFrame, *, writer: str) -> None:
         """按日分区写入指数 enriched 数据。磁盘仅写入通用基础行情窄表。"""
         if df.is_empty():
             return
         from app.indicators.pipeline import ENRICHED_STORAGE_COLS
         storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
         df_storage = df.select(storage_cols)
-        self._write_daily_partition(df_storage, "kline_index_enriched", writer="index_pipeline")
+        self._write_daily_partition(df_storage, "kline_index_enriched", writer=writer)
 
-    def append_etf_daily(self, df: pl.DataFrame) -> None:
+    def append_etf_daily(self, df: pl.DataFrame, *, writer: str) -> None:
         """按日分区写入 ETF 日K数据 (merge-upsert)。"""
         if df.is_empty():
             return
-        self._write_daily_partition(df, "kline_etf_daily", writer="etf_daily_pipeline")
+        self._write_daily_partition(df, "kline_etf_daily", writer=writer)
 
-    def append_etf_enriched(self, df: pl.DataFrame) -> None:
+    def append_etf_enriched(self, df: pl.DataFrame, *, writer: str) -> None:
         """按日分区写入 ETF enriched 数据。磁盘仅写入基础行情窄表。"""
         if df.is_empty():
             return
         from app.indicators.pipeline import ENRICHED_STORAGE_COLS
         storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
         df_storage = df.select(storage_cols)
-        self._write_daily_partition(df_storage, "kline_etf_enriched", writer="etf_daily_pipeline")
+        self._write_daily_partition(df_storage, "kline_etf_enriched", writer=writer)
 
-    def append_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
+    def append_daily_asset(self, asset_type: str, df: pl.DataFrame, *, writer: str) -> None:
         """按资产类型写入日K；stock/index 保持旧目录兼容。"""
         if asset_type == "stock":
-            self.append_daily(df)
+            self.append_daily(df, writer=writer)
         elif asset_type == "index":
-            self.append_index_daily(df)
+            self.append_index_daily(df, writer=writer)
         elif asset_type == "etf":
-            self.append_etf_daily(df)
+            self.append_etf_daily(df, writer=writer)
 
     def append_live_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
         """盘中日K merge-upsert 到 live 表；不触碰 canonical。"""
@@ -3028,6 +3053,7 @@ class KlineRepository:
     def replace_daily_rows(
         self, asset_type: str, day: date, incoming: pl.DataFrame, *,
         symbols: list[str] | None, backup_dir: Path, remove_symbols: list[str] | None = None,
+        writer: str,
     ) -> None:
         """修正一个日期的指定股票; symbols=None 仅用于无法读取的整日分区。
 
@@ -3035,7 +3061,9 @@ class KlineRepository:
         """
         import shutil
 
-        part = self.store.data_dir / daily_dirname(asset_type) / f"date={day}"
+        table = daily_dirname(asset_type)
+        _assert_writer(table, writer)
+        part = self.store.data_dir / table / f"date={day}"
         self._validate_repair_path(part)
         self._validate_repair_path(backup_dir)
         removals = set(remove_symbols or [])
@@ -3187,14 +3215,16 @@ class KlineRepository:
 
     def replace_enriched_rows(
         self, asset_type: str, frame: pl.DataFrame, *, start: date,
-        symbols: list[str], publication: EnrichedPublication,
+        symbols: list[str], publication: EnrichedPublication, writer: str,
     ) -> int:
         """发布受影响股票从 start 起的基础指标, 保留同分区其他股票。
 
         同时处理停牌过滤后消失的旧行, 避免仅 upsert 留下旧的错误状态。
         调用方负责一次逻辑重算的 publication.commit()。
         """
-        base = self.store.data_dir / enriched_dirname(asset_type)
+        table = enriched_dirname(asset_type)
+        _assert_writer(table, writer)
+        base = self.store.data_dir / table
         dates = {date.fromisoformat(p.name[5:]) for p in base.glob("date=*") if p.is_dir()}
         if not frame.is_empty():
             dates.update(frame["date"].to_list())
@@ -3234,14 +3264,14 @@ class KlineRepository:
             for suffix in ("enriched_cache", "enriched_cache_date", "live_agg_cache", "live_agg_cache_date"):
                 setattr(self, f"_{asset_type}_{suffix}", None)
 
-    def append_enriched_asset(self, asset_type: str, df: pl.DataFrame) -> None:
+    def append_enriched_asset(self, asset_type: str, df: pl.DataFrame, *, writer: str) -> None:
         """按资产类型写入 enriched；stock/index 保持旧目录兼容。"""
         if asset_type == "stock":
-            self.append_enriched(df)
+            self.append_enriched(df, writer=writer)
         elif asset_type == "index":
-            self.append_index_enriched(df)
+            self.append_index_enriched(df, writer=writer)
         elif asset_type == "etf":
-            self.append_etf_enriched(df)
+            self.append_etf_enriched(df, writer=writer)
 
     def save_index_instruments(self, df: pl.DataFrame) -> None:
         """保存指数标的维表。"""

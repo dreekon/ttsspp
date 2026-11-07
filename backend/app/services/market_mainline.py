@@ -257,6 +257,9 @@ def replace_mainline_range(data_dir: Path, start: date, end: date, kind: str, ne
     old = pl.read_parquet(path) if path.exists() else pl.DataFrame()
     kept = old.filter(~((pl.col("kind") == kind) & pl.col("date").is_between(start, end))) if not old.is_empty() else old
     combined = pl.concat([kept, new_rows], how="diagonal_relaxed").sort(["date", "kind", "rank"])
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(path, "mainline_pipeline")
     atomic_write_parquet(combined, path)
 
 
@@ -284,6 +287,9 @@ def upsert_mainline_history(data_dir: Path, new_rows: pl.DataFrame) -> None:
         kept = kept.select(keep_exprs)
         combined = pl.concat([kept, new_rows.select(target_cols)], how="vertical_relaxed")
     combined = combined.sort(["date", "kind", "rank"])
+    from app.tickflow.repository import assert_canonical_write_path
+
+    assert_canonical_write_path(p, "mainline_pipeline")
     atomic_write_parquet(combined, p)
 
 

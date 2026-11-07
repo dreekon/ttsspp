@@ -488,9 +488,9 @@ def sync_and_persist_index_daily(
     start_time = start_date or (end_time - timedelta(days=365))
 
     def _persist_index_frame(raw: pl.DataFrame) -> int:
-        repo.append_index_daily(raw)
+        repo.append_index_daily(raw, writer="index_pipeline")
         enriched = compute_enriched(raw, factors=None, instruments=None)
-        repo.append_index_enriched(enriched)
+        repo.append_index_enriched(enriched, writer="index_pipeline")
         del enriched
         return raw.height
 
@@ -716,7 +716,7 @@ def sync_and_persist_etf_daily(
 
     def _persist_etf_frame(raw: pl.DataFrame) -> int:
         frame_symbols = raw["symbol"].unique().to_list()
-        repo.append_etf_daily(raw)
+        repo.append_etf_daily(raw, writer="etf_daily_pipeline")
         batch_factors = (
             factors.filter(pl.col("symbol").is_in(frame_symbols))
             if not factors.is_empty() else factors
@@ -727,7 +727,7 @@ def sync_and_persist_etf_daily(
         hist = local if not local.is_empty() else raw
         # ETF 使用复权和通用技术指标; 不传 instruments, 避免套用 A股涨跌停/连板逻辑。
         enriched = compute_enriched(hist, factors=batch_factors, instruments=None)
-        repo.append_etf_enriched(enriched)
+        repo.append_etf_enriched(enriched, writer="etf_daily_pipeline")
         del enriched, local, hist
         return raw.height
 

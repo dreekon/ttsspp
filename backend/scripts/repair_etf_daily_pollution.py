@@ -197,6 +197,9 @@ def main() -> int:
             if args.dry_run:
                 continue
 
+            from app.tickflow.repository import assert_canonical_write_path
+
+            assert_canonical_write_path(part, "etf_daily_pipeline")
             shutil.copy2(part, backup_dir / f"date={d}.parquet")
             merged.write_parquet(part)
             print(f"  ✅ 已写入（原文件备份至 {backup_dir.name}）")

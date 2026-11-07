@@ -28,9 +28,12 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import polars as pl
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 KEEP = [
     "symbol", "date",
@@ -75,6 +78,9 @@ def main() -> int:
         for p in parts:
             t = pl.read_parquet(p).select(KEEP)
             if not a.dry_run:
+                from app.tickflow.repository import assert_canonical_write_path
+
+                assert_canonical_write_path(p, "lgdb_ext_backfill")
                 t.write_parquet(p)
             n += t.height
         print(f"{tbl}: {len(parts)} 分区, {n:,} 行, {len(sample.columns)} -> {len(KEEP)} 列"

@@ -65,16 +65,16 @@ class _FakeRepo:
     def get_etf_instruments(self):
         return pl.DataFrame({"symbol": ["510300.SH"]})
 
-    def append_index_daily(self, df):
+    def append_index_daily(self, df, **kwargs):
         self.index_rows.append(df)
 
-    def append_index_enriched(self, df):
+    def append_index_enriched(self, df, **kwargs):
         self.index_enriched.append(df)
 
-    def append_etf_daily(self, df):
+    def append_etf_daily(self, df, **kwargs):
         self.etf_rows.append(df)
 
-    def append_etf_enriched(self, df):
+    def append_etf_enriched(self, df, **kwargs):
         self.etf_enriched.append(df)
 
     def refresh_index_views(self):

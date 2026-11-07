@@ -39,7 +39,7 @@ def cache_benchmark(root: Path) -> dict:
     history = pl.concat(frames)
     repo = KlineRepository(DataStore(root))
     try:
-        repo.append_enriched(history)
+        repo.append_enriched(history, writer="daily_pipeline")
         repo._enriched_history_cache = history
         repo._enriched_history_start = days[0]
         repo._enriched_history_generation = repo.get_matrix_data_generation()
