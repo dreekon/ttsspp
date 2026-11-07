@@ -75,13 +75,33 @@ function render(ui: React.ReactNode) {
   )
 }
 
+/**
+ * 等到断言条件成立再继续。
+ *
+ * 这里原来用固定 `setTimeout(120)` 等异步查询落地: 全量并行跑时 100 个测试文件
+ * 抢同一个 event loop, 120ms 可能不够, 于是同一份代码串行必过、并行必挂。
+ * 条件轮询让等待时长跟着实际完成时间走, 上限只是失败时的兜底。
+ */
+async function waitFor(assertion: () => void, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      assertion()
+      return
+    } catch (err) {
+      if (Date.now() >= deadline) throw err
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+  }
+}
+
 it('信号库页: 数字右值条件不再触发错误边界, 正常渲染', async () => {
   render(
     <ExtensionBoundary extensionId="official.signals">
       <Signals />
     </ExtensionBoundary>,
   )
-  await new Promise(r => setTimeout(r, 120))
+  await waitFor(() => expect(container!.textContent).toContain('0.6'))
   expect(container!.textContent).not.toContain('暂时不可用')
   expect(container!.textContent).toContain('信号库')
   // 数字右值条件正常显示 (不再因 .startsWith 崩溃)

@@ -2664,3 +2664,67 @@ git revert bb8f9f95
   `upgrade_surface.py` `failures=0`。
 - **遗留**：官方 tag 尚未进入 `main` 祖先链；后续待办与新发现 bug 见
   [`handoff-2026-11-06-v0.3.31.md`](handoff-2026-11-06-v0.3.31.md)。
+
+### 40. 上游 v0.3.33 升级（2026-11-07）
+
+- **先修谱系债（T0）**：v0.3.31 的官方 tag `ea4d38e0` 不是 `main` 祖先（本地
+  `e0d59133` 是单父手工吸收）。直接 merge v0.3.33 会重放整个 v0.3.31 →
+  91 个冲突块 / 121 个双方同改文件。处理：
+  1. `45c68d9a` 快照提交工作区（78 个改动，含 D01–D19 + ext 快照版本化）；
+  2. `git merge -s ours --no-ff v0.3.31` → `e7c23c38`，树完全不变
+     （`git diff --quiet 45c68d9a HEAD` 通过），`HEAD..v0.3.31` 归零；
+  3. 再 merge v0.3.33（`4f63c6cc`）→ 文本冲突降到 **5 个文件**。
+- **5 个冲突的解法**：
+  1. `api/kline.py`：保留本地 `phase` / `_phase_metadata` / `_resolve_live_used` /
+     `_canonical_has_today`，在其上叠加上游 `quote_freshness`；latest 的
+     `source` 仍保留 `live|enriched|none`；
+  2. `services/ext_data.py`：采用上游重写的合并主干（`cast_df_to_schema` +
+     `diagonal_relaxed` + 类型兼容校验），只保留本地 D19 的
+     `_archive_snapshot_version` 前置归档与 `mark_ext_stale`；
+  3. `services/quote_service.py`：先 `_fetch_etf_realtime_via_bridge()` 桥补
+     ETF，再用补齐后的 `received` 算订阅缺口（避免重复拉 ETF）；
+  4. `frontend/src/lib/api.ts`：`phase/as_of/is_final/quality_flags/live_used`
+     与 `quote_freshness` 并存；`KlineDailyLatestResponse.source` 不收窄为
+     `'live'|'none'`（后端 canonical 分支仍返回 `enriched`）；
+  5. `frontend/src/lib/kline.ts`：只保留上游 `klineDateRange`，删除重复
+     `cnToday`/`cnNowHHMM`，改为 `export { cnToday } from '@/lib/date'`。
+- **合并中发现的静默语义问题（已修）**：
+  - `test_quote_chain.py` / `test_quote_freshness.py` 补 `writer=`；
+    canonical 只放昨日、今日走 live 层，并断言「canonical 同日分区不存在」；
+  - `test_quote_demand.py` 补 `monkeypatch` 偏好，否则读本机真实
+    `preferences.json`（fuyao）走错分支；
+  - `api/kline.py` `_attach_ext` 改用 `ext_data.parse_ext_columns`（支持 `@09:20`）；
+  - `frontend/src/lib/queryKeys.ts` 的 `EXT_DATA_QUERY_PREFIXES` 补
+    `limit-ladder` / `alerts` / `abnormal-overview` / `abnormal-intraday`；
+  - `pages/Indices.tsx` 的 `defaultRange()` 改用 `klineDateRange()`，
+    `prevClose` 只在 `selectedIdx > 0` 时取前一根（不再用「倒数第二根」冒充）；
+  - `lib/date.ts` 的 `cnToday(now = new Date())` 支持参数化调用方；
+  - `dailyTailExtend.ts` / `minuteTailExtend.ts` 新增「ETF 缺 `quote_ts` 导致的
+    unknown 不阻断尾部修补」窄兜底（`stale/delayed/missing` 与股票 unknown 仍阻断）。
+- **本次新修（审计发现）**：
+  - `api/kline.py` 的 `phase=live` / `phase=canonical` 两个**提前返回分支**漏了
+    `quote_freshness`，导致空结果时前端拿不到时效原因。已补，并加参数化回归
+    测试 `test_daily_empty_branches_still_carry_quote_freshness`。
+  - `scripts/ops/upgrade_surface.py` 有三处分类缺陷，导致审计刷出 92 条假 FAIL：
+    1. 把「上游此刻没有该文件」的本地新增一律当成「改了官方文件」；
+    2. 把只有权限位差异（本地整树 755 vs 上游 644）算作内容分叉；
+    3. 对 `new_modules` 已声明的本地独占文件仍要求登记 `core_patches`。
+    已改为按「上游是否存在 + 内容是否真的不同」判定，并新增 `本地新增` 计数。
+  - `frontend/src/custom/signals/Signals.numeric-right.test.tsx` 用固定
+    `setTimeout(120)` 等异步查询：串行必过、并行必挂（全量 100 文件抢同一个
+    event loop）。改为条件轮询 `waitFor`，等待时长跟随实际完成时间。
+- **`docs/upgrade-manifest.yaml` 重建**：旧清单把 10 个**上游不存在**的文件
+  （`api/s10_premium.py`、`api/trades.py`、`services/s10_momentum.py`、
+  `services/pipeline_state.py`、`services/intraday_persist.py`、
+  `lgdb_backfill_lof_etf.py`、`lgdb_daily_ext_backfill.py`、
+  `scripts/ops/eltdx_gateway.py`、`scripts/trading/scripts/system_health_check.py`、
+  `docs/scripts/gen_data_dict.py`）登记成 `core_patches`，属于分类错误；
+  已移入 `new_modules`。清单现为 `core_patches=66` / `new_modules=58`。
+- **验证**：后端全量 `4934 passed, 8 skipped, 1 xfailed`（+129，上游新增测试）；
+  前端 `tsc --noEmit` rc=0，`vitest run` 100 files / 682 tests passed（并行模式）；
+  `git diff --check` rc=0；`upgrade_surface.py --baseline 4f63c6cc` FAIL=0。
+- **已知数据缺口（非本次引入）**：ETF enriched `quote_ts` 实测 2179/2179 全空，
+  指数 560/568 空 → 盘中 freshness 只能是 `unknown`，已在前端做窄兜底；
+  根治需后端给 ETF 补时间戳，记录为后续待办。
+- **剩余观察项**：`MiniIntraday` 未复用 `intradayScale`，迷你分时与详情分时轴
+  语义不一致（本次不修）。

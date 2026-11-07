@@ -27,3 +27,39 @@ it('ignores invalid prices and dates older than the last stored candle', () => {
   expect(extendDailyTail(base, [{ ...live[0], close: NaN }], { stock: '2026-11-05' })[stock]).toBe(base[stock])
   expect(extendDailyTail(base, [{ ...live[0], date: '2026-11-03' }], { stock: '2026-11-05' })[stock]).toBe(base[stock])
 })
+
+it('ETF 缺成交时间导致的 unknown 仍可修补, 股票 unknown 继续阻断', () => {
+  const checkedAt = Date.now()
+  const etfUnknown = {
+    ...live[1], date: '2026-11-05', close: 1.2,
+    quote_freshness: {
+      state: 'unknown' as const, message: '', data_date: '2026-11-05',
+      quote_ts: null, checked_at: checkedAt, max_age_ms: 90_000,
+    },
+  }
+  const stockUnknown = {
+    ...live[0],
+    quote_freshness: {
+      state: 'unknown' as const, message: '', data_date: '2026-11-05',
+      quote_ts: null, checked_at: checkedAt, max_age_ms: 90_000,
+    },
+  }
+  const result = extendDailyTail(
+    base,
+    [stockUnknown, etfUnknown],
+    { stock: '2026-11-05', etf: '2026-11-05' },
+  )
+  expect(result[etf].at(-1)?.close).toBe(1.2)
+  expect(result[stock]).toBe(base[stock])
+})
+
+it('ETF 带真实时间戳但已 stale 时仍阻断, 不因资产类型放行', () => {
+  const stale = {
+    ...live[1], date: '2026-11-05', close: 1.2,
+    quote_freshness: {
+      state: 'stale' as const, message: '', data_date: '2026-11-05',
+      quote_ts: 1, checked_at: Date.now(), max_age_ms: 90_000,
+    },
+  }
+  expect(extendDailyTail(base, [stale], { etf: '2026-11-05' })[etf]).toBe(base[etf])
+})

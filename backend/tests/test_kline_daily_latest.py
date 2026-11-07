@@ -420,3 +420,35 @@ def test_daily_latest_canonical_phase_is_empty_before_publish(monkeypatch) -> No
     assert body["is_final"] is False
     assert body["live_used"] is False
     assert body["quality_flags"] == ["canonical_empty"]
+
+
+@pytest.mark.parametrize("phase", ["live", "canonical"])
+def test_daily_empty_branches_still_carry_quote_freshness(monkeypatch, phase: str) -> None:
+    """空结果的每个分支都必须带 quote_freshness。
+
+    前端 KlineDailyResponse.quote_freshness 是可空字段, 但空结果最需要它:
+    用户看到的是一张空图, 只有 freshness 能说明「数据源没给」还是「今天还没开盘」。
+    phase=live/canonical 走的是早退分支, 不经过 resp 组装, 很容易漏加。
+    """
+    from app.api import kline as kline_api
+
+    monkeypatch.setattr(kline_api, "cn_today", lambda: date.today())
+
+    class _EmptyRepo(_FakeRepo):
+        def get_daily_asset(self, asset_type, symbol, start, end, columns=None, phase="auto"):
+            return pl.DataFrame()
+
+    repo = _EmptyRepo("stock", None, date.today() - timedelta(days=1), None)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.repo = repo
+    app.state.quote_service = None
+
+    body = TestClient(app).get(
+        "/api/kline/daily",
+        params={"symbol": "600000.SH", "phase": phase, "days": 30},
+    ).json()
+
+    assert body["rows"] == []
+    assert "quote_freshness" in body, f"phase={phase} 的空结果缺少 quote_freshness"
+    assert body["quote_freshness"]["state"] == "missing"

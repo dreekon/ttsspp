@@ -7,13 +7,10 @@ import { QK } from '@/lib/queryKeys'
 import { useCapabilities } from '@/lib/useSharedQueries'
 import { EChartsCandlestick, type OHLC } from '@/components/EChartsCandlestick'
 import { EChartsIntraday } from '@/components/EChartsIntraday'
+import { klineDateRange } from '@/lib/kline'
 
 function defaultRange() {
-  const now = new Date()
-  const end = now.toISOString().slice(0, 10)
-  const s = new Date(now)
-  s.setMonth(s.getMonth() - 6)
-  return { start: s.toISOString().slice(0, 10), end }
+  return klineDateRange()
 }
 
 function toOHLC(rows: KlineRow[]): OHLC[] {
@@ -132,11 +129,9 @@ export function Indices() {
     && minute.data?.date === selectedDate && daily.data?.symbol === selectedSymbol
     ? minute.data.rows : []
   const selectedIdx = selectedDate ? chartRows.findIndex(r => r.date === selectedDate) : -1
-  const prevClose = selectedIdx > 0
-    ? chartRows[selectedIdx - 1].close
-    : chartRows.length >= 2
-      ? chartRows[chartRows.length - 2].close
-      : undefined
+  // 昨收只能取所选日的前一根；区间首日没有前一根时保持 undefined，
+  // 不能用「倒数第二根」冒充——上游按昨收对称画轴会把错误基准放大成整条中轴。
+  const prevClose = selectedIdx > 0 ? chartRows[selectedIdx - 1].close : undefined
 
   useEffect(() => {
     setSelectedDate(null)
@@ -277,6 +272,7 @@ export function Indices() {
                     {minuteRows.length > 0 && (
                       <EChartsIntraday
                         key={`${selectedSymbol}:${selectedDate}`}
+                        assetType="index"
                         data={minuteRows}
                         height={620}
                         prevClose={prevClose}

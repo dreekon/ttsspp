@@ -13,7 +13,6 @@ from zoneinfo import ZoneInfo
 import anyio
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
-from app.db_safe import is_valid_ext_ident
 from app.indicators.pipeline import compute_enriched_single
 from app.market_time import cn_now, cn_today, in_continuous_session
 from app.price_limits import (
@@ -531,6 +530,7 @@ def get_daily(
                     "symbol": symbol, "asset_type": asset_type, "name": stock_name,
                     "stock_info": stock_info, "rows": [], "source": "live",
                     **_phase_metadata(phase, [], live_used=False),
+                    "quote_freshness": _daily_freshness(request, [], end),
                 },
                 pref_key="daily_batch_compress",
             )
@@ -543,6 +543,7 @@ def get_daily(
                     "symbol": symbol, "asset_type": asset_type, "name": stock_name,
                     "stock_info": stock_info, "rows": [], "source": "none",
                     **_phase_metadata(phase, [], live_used=False),
+                    "quote_freshness": _daily_freshness(request, [], end),
                 },
                 pref_key="daily_batch_compress",
             )
@@ -571,6 +572,7 @@ def get_daily(
                     "symbol": symbol, "asset_type": asset_type, "name": stock_name,
                     "stock_info": stock_info, "rows": [], "source": "none",
                     **_phase_metadata(phase, [], live_used=False),
+                    "quote_freshness": _daily_freshness(request, [], end),
                 },
                 pref_key="daily_batch_compress",
             )
@@ -591,6 +593,7 @@ def get_daily(
             "source": "live" if live_used else "enriched",
             **_phase_metadata(phase, rows, live_used=live_used),
         }
+        resp["quote_freshness"] = _daily_freshness(request, rows, end)
         return _gzip_payload(
             request,
             _attach_ext(resp, repo, symbol, ext_columns),
@@ -614,11 +617,18 @@ def get_daily(
         "source": "enriched",
         **_phase_metadata(phase, rows, live_used=live_used),
     }
+    resp["quote_freshness"] = _daily_freshness(request, rows, end)
     return _gzip_payload(
         request,
         _attach_ext(resp, repo, symbol, ext_columns),
         pref_key="daily_batch_compress",
     )
+
+
+def _daily_freshness(request: Request, rows: list[dict], end: date) -> dict:
+    from app.services.quote_freshness import QuoteFreshness
+
+    return QuoteFreshness.for_request(request).describe(rows[-1] if rows else None, historical=end < cn_today())
 
 
 def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> dict:
@@ -631,15 +641,12 @@ def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> di
     if not ext_columns or not ext_columns.strip():
         return resp
 
-    specs: list[tuple[str, str]] = []
-    for part in ext_columns.split(","):
-        part = part.strip()
-        if "." not in part:
-            continue
-        config_id, field_name = part.split(".", 1)
-        config_id, field_name = config_id.strip(), field_name.strip()
-        if config_id and field_name and is_valid_ext_ident(config_id):
-            specs.append((config_id, field_name))
+    from app.services.ext_data import parse_ext_columns
+
+    try:
+        specs = [(config_id, field_name) for config_id, field_name, _at in parse_ext_columns(ext_columns)]
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if not specs:
         return resp
 
@@ -732,6 +739,8 @@ def _latest_live_candle(
         "change_pct": q.get("change_pct"),
         "is_live": True,
     }
+    if q.get("quote_ts") is not None:
+        live_row["quote_ts"] = q["quote_ts"]
     for key in ("ma5", "ma10", "ma20", "ma30", "ma60",
                 "macd_dif", "macd_dea", "macd_hist",
                 "kdj_k", "kdj_d", "kdj_j",
@@ -912,6 +921,7 @@ def get_daily_latest(
             row = _latest_live_candle(request, symbol, asset_type, refresh_asset=False, phase="auto")
             source = "live" if row is not None else "none"
             live_used = row is not None
+    from app.services.quote_freshness import QuoteFreshness
 
     return {
         "symbol": symbol,
@@ -919,6 +929,7 @@ def get_daily_latest(
         "row": row,
         "source": source,
         **_phase_metadata(phase, [row] if row else [], live_used=live_used),
+        **({"quote_freshness": QuoteFreshness.for_request(request).describe(row)} if row else {}),
     }
 
 

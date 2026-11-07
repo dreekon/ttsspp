@@ -318,6 +318,15 @@ export interface KlineRow {
   [key: string]: any
 }
 
+export interface QuoteFreshness {
+  state: 'live' | 'delayed' | 'stale' | 'historical' | 'unknown' | 'missing' | 'paused' | 'disabled'
+  message: string
+  data_date: string | null
+  quote_ts: number | null
+  checked_at: number
+  max_age_ms: number
+}
+
 export interface KlineDailyResponse {
   symbol: string
   asset_type?: 'stock' | 'etf' | 'index'
@@ -325,23 +334,28 @@ export interface KlineDailyResponse {
   stock_info?: { name?: string; total_shares?: number; float_shares?: number; ext?: Record<string, unknown> }
   rows: KlineRow[]
   source?: string
+  /** 数据阶段与定版标记: 决定是否画当日实时蜡烛 (auto/canonical/live 三态)。 */
   phase?: 'auto' | 'canonical' | 'live'
   as_of?: string | null
   is_final?: boolean
   quality_flags?: string[]
   live_used?: boolean
+  /** 行情时效: 决定是否显示「延迟/过期」徽标, 与 phase 是两层语义, 不可互相替代。 */
+  quote_freshness?: QuoteFreshness | null
 }
 
 export interface KlineDailyLatestResponse {
   symbol: string
   asset_type?: 'stock' | 'etf' | 'index'
   row: KlineRow | null
+  /** canonical 分支可返回 enriched, 收窄成 'live' | 'none' 会与后端契约不符。 */
   source: 'live' | 'enriched' | 'none'
   phase?: 'auto' | 'canonical' | 'live'
   as_of?: string | null
   is_final?: boolean
   quality_flags?: string[]
   live_used?: boolean
+  quote_freshness?: QuoteFreshness | null
 }
 
 // ===== Watchlist =====
@@ -3356,6 +3370,14 @@ export const api = {
       { method: 'PUT', body: JSON.stringify({ interval }) },
     ),
   intradayRefresh: () => request<{ status: string }>('/api/intraday/refresh', { method: 'POST' }),
+  subscribeQuotes: (clientId: string, symbols: string[]) =>
+    request<{ lease_seconds: number }>(`/api/intraday/subscriptions/${encodeURIComponent(clientId)}`, {
+      method: 'PUT', body: JSON.stringify({ symbols }), quiet: true, timeoutMs: 10_000,
+    }),
+  unsubscribeQuotes: (clientId: string) =>
+    request<{ status: string }>(`/api/intraday/subscriptions/${encodeURIComponent(clientId)}`, {
+      method: 'DELETE', quiet: true, keepalive: true, timeoutMs: 10_000,
+    }),
   indexQuotes: (symbols?: string[]) =>
     request<{ rows: IndexQuote[]; count: number }>(
       `/api/intraday/indices${symbols?.length ? `?symbols=${encodeURIComponent(symbols.join(','))}` : ''}`,

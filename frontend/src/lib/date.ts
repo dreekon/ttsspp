@@ -3,8 +3,8 @@ export function cnDate(value: Date): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(value)
 }
 
-export function cnToday(): string {
-  return cnDate(new Date())
+export function cnToday(now = new Date()): string {
+  return cnDate(now)
 }
 
 /** 北京时间此刻 'HH:MM' (24 小时制)。 */

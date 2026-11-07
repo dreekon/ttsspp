@@ -12,7 +12,9 @@ const fixture = vi.hoisted(() => ({ rows: [
   { date: '2026-11-06', open: 10.2, high: 11.88, low: 9.72, close: 9.72, volume: 100, signal_limit_down: true, signal_broken_limit_up: true },
 ] as KlineRow[] }))
 vi.mock('@tanstack/react-query', () => ({ useQuery: () => ({ data: fixture, isLoading: false, isError: false }) }))
-vi.mock('@/lib/kline', () => ({ klineDailyQueryOptions: vi.fn(() => ({})) }))
+vi.mock('@/lib/kline', async importOriginal => ({
+  ...await importOriginal<typeof import('@/lib/kline')>(), klineDailyQueryOptions: vi.fn(() => ({})),
+}))
 vi.mock('./charts/LightweightDaily', () => ({ LightweightDaily: (props: any) => <output>{JSON.stringify(props)}</output> }))
 vi.mock('./EChartsCandlestick', () => ({ EChartsCandlestick: (props: any) => <output>{JSON.stringify(props)}</output> }))
 

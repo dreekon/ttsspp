@@ -43,6 +43,7 @@ export function mergeLatestKlineRow(
 ): KlineDailyResponse | undefined {
   if (!current || current.symbol !== latest.symbol) return current
   if (latest.asset_type && latest.asset_type !== current.asset_type) current = { ...current, asset_type: latest.asset_type }
+  if (latest.quote_freshness) current = { ...current, quote_freshness: latest.quote_freshness }
   if (!latest.row) return current
 
   const latestDate = String(latest.row.date).slice(0, 10)
@@ -81,6 +82,15 @@ const CLOSE_MINUTE = '15:00'
  * (15:30) 同口径; 盘后管道默认 15:35 在此之后启动。 */
 const MARKET_ALL_OVER = '15:30'
 
+/** 近 N 个月窗口 (北京时间今日为终点; 月末夹取, 不用 UTC toISOString 避免错日)。 */
+export function klineDateRange(months = 6, today = cnToday()): { start: string; end: string } {
+  const [year, month, day] = today.split('-').map(Number)
+  const start = new Date(Date.UTC(year, month - 1 - months, 1))
+  const lastDay = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0)).getUTCDate()
+  start.setUTCDate(Math.min(day, lastDay))
+  return { start: start.toISOString().slice(0, 10), end: today }
+}
+export { cnToday } from '@/lib/date'
 /** 行 datetime ('YYYY-MM-DD HH:MM:SS' 北京墙钟契约) → 'HH:MM'; 非常规格式返回 ''。 */
 function rowMinute(r: { datetime?: string } | undefined): string {
   const s = String(r?.datetime ?? '')

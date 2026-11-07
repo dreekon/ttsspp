@@ -106,6 +106,38 @@ def _changed_paths(baseline: str) -> dict[str, str]:
     return changed
 
 
+def _exists_in(baseline: str, path: str) -> bool:
+    """path 在该 commit 里是否存在。
+
+    没有这一步时，`A`（相对 baseline 新增）会被一律当成「官方文件被改」，
+    于是本地独占目录（scripts/ops、scripts/trading、plugins/stocksdk …）
+    会把审计刷成几十条假 FAIL。真正的判据是「上游此刻有没有这个文件」。
+    """
+    result = subprocess.run(
+        ["git", "cat-file", "-e", f"{baseline}:{path}"],
+        cwd=ROOT,
+        capture_output=True,
+    )
+    return result.returncode == 0
+
+
+def _is_mode_only(baseline: str, path: str) -> bool:
+    """相对 baseline 只有权限位变化（本地整树 755 vs 上游 644）。
+
+    只对 baseline 里已存在的文件成立：新增文件在 `--numstat` 里也是 "0 0"，
+    但那是「新增空文件」而不是「改权限」，不能据此跳过。
+    """
+    if not _exists_in(baseline, path):
+        return False
+    numstat = _git("diff", "--numstat", baseline, "--", path).strip()
+    if not numstat:
+        return False
+    parts = numstat.split("\t")
+    if len(parts) < 2:
+        return False
+    return parts[0] in {"0", "-"} and parts[1] in {"0", "-"}
+
+
 def audit(manifest: dict, baseline: str) -> dict:
     core = {entry["path"]: entry for entry in manifest.get("core_patches", [])}
     new_modules = {entry["path"]: entry for entry in manifest.get("new_modules", [])}
@@ -114,16 +146,33 @@ def audit(manifest: dict, baseline: str) -> dict:
     failures: list[str] = []
     warnings: list[str] = []
 
-    modified_core = {
-        path: status for path, status in changed.items()
-        if status in {"M", "A", "D", "R"} and _is_core(path)
-    }
+    # 官方冲突面 = 上游已有、且我们改了内容。分三类排除：
+    #   1. 只有权限位差异 → 与内容无关，不要求登记；
+    #   2. 相对 baseline 新增、且上游此刻没有这个文件 → 本地新增，归 new_modules；
+    #   3. 相对 baseline 新增、但上游已有 → 合并带入的官方实现，本地未分叉。
+    modified_core: dict[str, str] = {}
+    local_new_core: set[str] = set()
+    for path, status in changed.items():
+        if not _is_core(path):
+            continue
+        if status in {"M", "A", "R"} and _is_mode_only(baseline, path):
+            continue
+        if status in {"A", "?"} and not _exists_in(baseline, path):
+            local_new_core.add(path)
+            continue
+        if status in {"M", "A", "D", "R"}:
+            modified_core[path] = status
+
     untracked_core = {
         path: status for path, status in changed.items()
         if status == "?" and _is_core(path)
     }
 
     for path, status in sorted(modified_core.items()):
+        # new_modules 是已声明的本地独占文件；它们出现在 baseline 里只说明
+        # baseline 已经是合并后的提交，不该再要求登记进 core_patches。
+        if path in new_modules:
+            continue
         if path not in core:
             failures.append(
                 f"官方文件被修改但未登记 core_patches: {path} ({status})"
@@ -155,6 +204,7 @@ def audit(manifest: dict, baseline: str) -> dict:
         "baseline": baseline,
         "head": head,
         "modified_core": len(modified_core),
+        "local_new_core": len(local_new_core),
         "declared_core": len(core),
         "new_modules": len(new_modules),
         "failures": failures,
@@ -166,6 +216,7 @@ def _print_text(result: dict) -> None:
     print(f"baseline: {result['baseline']}")
     print(
         f"官方文件修改: {result['modified_core']}  "
+        f"本地新增: {result.get('local_new_core', 0)}  "
         f"清单登记: {result['declared_core']}  "
         f"新增模块: {result['new_modules']}"
     )

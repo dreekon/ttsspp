@@ -46,25 +46,34 @@
 
 ## 2. 当前冲突面
 
-基线：`v0.3.31` 代码提交 `e0d59133`。官方 tag `ea4d38e0` 尚未进入
-`main` 祖先链，`git describe` 仍显示 `v0.3.30-102-g649ae519`；这是待处理
-的升级流程债，详见
-[`handoff-2026-11-06-v0.3.31.md`](handoff-2026-11-06-v0.3.31.md) §3 B0。
+基线：`v0.3.33` 代码提交 `4f63c6cc`（官方 tag 同为 `v0.3.33`）。清单里的
+`baseline.commit` 是**上次同步点**（我们自己的合并提交），不是上游 tag；
+审计时想对比上游，用 `--baseline <上游 commit>` 覆盖。
+
+> **谱系债 T0 已清偿（2026-11-07）**：`v0.3.31` 的官方 tag 此前不在 `main`
+> 祖先链上（`e0d59133` 是单父手工吸收），导致直接 merge 下一个版本会重放
+> 整个 v0.3.31。已用 `git merge -s ours --no-ff v0.3.31` 做了一次
+> **record-only 合并**（`e7c23c38`，树完全不变）把 tag 接进祖先链，之后再
+> merge v0.3.33 时文本冲突从 91 块降到 5 个文件。以后升级**先确认
+> `git merge-base --is-ancestor <上一个 tag> HEAD` 为真**，否则先补这一课。
 
 > **2026-11-06 v0.3.31 升级**：已按「官方实现为基线、本地只补上游没有的能力」
 > 提交到 `main`（`e0d59133`）。ETF 分钟分表、`symbol=`→`date=` 迁移、null-datetime
 > 清理已改由官方实现，本地重复代码已删除；`kline_sync.py` 只保留插件化实时
 > 快照、分钟分区列对齐、gtimg 实时前置源 3 处增量。待办覆盖评估见
 > [`upgrade-v0.3.31-impact-2026-11-06.md`](upgrade-v0.3.31-impact-2026-11-06.md)。
-> `upgrade-manifest.yaml` 的 baseline 已同步为 `e0d59133`。
+>
+> **2026-11-07 v0.3.33 升级**：合并面见
+> [`secondary-development-changelog.md`](secondary-development-changelog.md) §40。
+> 文本冲突 5 个文件（`api/kline.py`、`services/ext_data.py`、
+> `services/quote_service.py`、`lib/api.ts`、`lib/kline.ts`）。
 
-截至 2026-11-06，本地工作区：
+截至 2026-11-07，本地工作区：
 
-- **25 个官方文件被修改**（逐项见 `upgrade-manifest.yaml` 的 `core_patches`）；
-- **8 个新增后端模块**（`known_gaps` / `daily_partition_audit` / `data_health` /
-  `instrument_status` / `lgdb_fetch` / `schema_registry` / `schema_audit` /
-  `etf_adj_factor_derive`）；
-- **10 个新增运维脚本**（`scripts/ops/`）；
+- **66 个官方文件被改内容**（逐项见 `upgrade-manifest.yaml` 的 `core_patches`）；
+- **58 个上游不存在的本地模块/脚本**（`new_modules`），其中被核心 import 的
+  必须保留，否则启动即失败；
+- 71 个文件只有权限位差异（本地整树 755 vs 上游 644），**不算分叉**，审计会跳过；
 - 其余为新增测试和文档，不需要逐项登记。
 
 按主题分组：
@@ -78,6 +87,9 @@
 | 状态 / 覆盖率 | `services/pipeline_state.py`、`api/data.py`、`api/financials.py` | `core_ready`、ETF 覆盖审计、财务三态 |
 | 前端契约 | `frontend/src/lib/api.ts`、`components/data/DataIntegrityPanel.tsx` | 报告字段 `accepted/report_only/observed` |
 | 工具 | `scripts/ops/eltdx_gateway.py`、`scripts/trading/scripts/system_health_check.py`、`docs/scripts/gen_data_dict.py` | 8775 端口、H1~H4、26 表自动发现 |
+| 行情时效 | `services/quote_freshness.py`、`api/kline.py`、`lib/quote-freshness.ts`、`lib/useQuoteClock.ts` | 空结果分支也要带 `quote_freshness`；`phase` 与 freshness 是两层语义 |
+| S10 / 交易记录 | `api/s10_premium.py`、`api/trades.py`、`services/s10_*.py`、`pages/S10Premium.tsx`、`pages/Trades.tsx` | 上游无这些文件，属本地独占；升级只需确认 import 未断 |
+| 挖掘进度 | `api/mining.py`、`services/auto_mining.py`、`services/mining_manager.py`、`lib/miningTask.ts` | L1 筛选在 run 线程内跑；`percent` 由 `done/total` 前端补算 |
 
 校验命令：
 
@@ -90,6 +102,15 @@ backend/.venv/bin/python scripts/ops/upgrade_surface.py
   升级后逐条确认即可。
 - `backend/app/custom/**`、`frontend/src/custom/**` 是二开自动发现目录，
   脚本会排除，不要求登记 `core_patches`。
+
+分类口径（2026-11-07 修正，之前会刷出大量假 FAIL）：
+
+| 情形 | 归类 | 是否 FAIL |
+| --- | --- | --- |
+| 上游有该文件，我们改了内容 | `core_patches` | 未登记则 FAIL |
+| 上游此刻没有该文件 | `new_modules` | 否（只 WARN） |
+| 只有权限位差异 | 忽略 | 否 |
+| 上游 v0.3.33 新增、我们原样带入 | 忽略 | 否 |
 
 ## 3. 升级前
 
