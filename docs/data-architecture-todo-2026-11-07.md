@@ -27,12 +27,12 @@
 | D08 | 完成 | 盘中 enriched 写 `kline_*_enriched_live`；`_refresh_*_enriched` 支持 canonical 优先、live 补缺；canonical 同日发布后 live 缓存让位 | live 磁盘只存窄表列，重启后需重算指标才能恢复完整展示列 |
 | D09 | 完成 | `/api/kline/daily`、`/daily/latest` 支持 `phase=auto/canonical/live`，响应带 `phase/as_of/is_final/quality_flags/live_used`；`test_kline_daily_latest.py`、`test_kline_daily_provider_route.py` 通过 | `is_final` 对 live 历史分区按“非最终”处理，调用方需显式读 `phase` |
 | D10 | 完成 | 回测面板走 `get_enriched_range()`（canonical 历史缓存）；盘中共用接口显式注入 live 只在 API 层 | 研究脚本若直接读 `*_live` 仍可绕过，需代码审查约束 |
-| D11–D15 | 未开工 | 需要 15/NAS 侧 manifest、watcher、原子物化与双跑对账；本机无权限单独完成 | 仍是下一阶段主工作 |
+| D11–D15 | 未开工（前置已清） | 2026-11-07 复核：`.15` 用 `administrator` 免密 SSH 可达；`sync_ready.json` 只有整清单 `manifest_lines/sha256`，`genman.py` 与 stockdb 自带 `.sync_manifest.json` 都是文件级、无表语义 → **每表水位必须查库，放 NAS 同步后用 `stockdb.service:7899` 自算**。`.15` 镜像已加看门狗并实测自愈（杀进程 10s 拉起） | 仍是下一阶段主工作；D14 切读窗口待定 |
 | D16 | 完成 | 新增 `live_retention.py` + `scripts/ops/live_retention.py` + 03:30 调度；`test_live_retention.py` 通过 | 归档/删除只按分区目录，异常时 fail-closed |
 | D17 | 完成 | `data_health.freshness_state()` 区分 `fresh/late/stale/no_update_expected`；`test_data_health.py` 覆盖四态与日历异常 | `cadence` 目前只区分 daily，盘中频率未单独建模 |
 | D18 | 部分 | 新增 `data_health.daily_minute_cross_check()`（日K vs 分钟末根/汇总、单位疑似 100 倍）；跨表 symbol 已有 `symbol_boundary_health` | 尚未接入 `/api/data/status` 定时快照；ETF 日K vs 分钟聚合未单独跑真实分区 |
 | D19 | 未开工 | ext 快照已有 `as_of` 字段，但缺少版本目录、失败保留旧版本与 stale 标记 | 源失败时仍可能静默覆盖 |
-| D20 | 部分 | 本轮新增/更新测试与文档；未提交 | D11–D15/D19 完成后才能整体收口 |
+| D20 | 部分 | 本轮测试与文档已提交（`d319ece8`，后端 4778 passed）；`.15` 镜像自愈修复见 `scripts/ops/stockdb_mirror_deploy.md` | D11–D15/D19 完成后才能整体收口 |
 | D21 | 未开工 | 无明确消费方，按边界不做 | 保持不做 |
 
 ### 已知限制（必须随代码一起看）

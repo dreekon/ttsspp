@@ -59,8 +59,15 @@ LevelDB 运行时对 9 个文件持有 Windows 独占锁：
 ```powershell
 # 1. HTTP 镜像（常开，是 NAS 的唯一数据通道）
 #    C:\Users\administrator\stockdb_http.py  端口 8000，root=D:\stockdb
+#    启动器 run_http_mirror.bat 本仓有副本，部署时覆盖过去
 schtasks /create /tn "stockdb-http-mirror" /tr "C:\Users\administrator\run_http_mirror.bat" `
   /sc onstart /ru SYSTEM /rl HIGHEST /f
+
+# 1b. 镜像看门狗（每 5 分钟幂等检查一次，补 onstart 任务被杀后不自愈的洞）
+#     2026-11-07 事故：镜像 python 在 11-06 18:39 被 Ctrl+C 后无人拉起，
+#     8000 静默停摆到次日 10:25；onstart 任务上次结果仍是「正在运行」。
+schtasks /create /tn "stockdb-http-watchdog" /tr "C:\Users\administrator\run_http_mirror.bat" `
+  /sc minute /mo 5 /ru SYSTEM /rl HIGHEST /f
 
 # 2. 每日数据更新（交易日闸门 → 编排器 → manifest → ready），带守护重试
 #    入口是 _daily_sync_loop.py 而不是 .bat：失败会每 30 分钟重试，
@@ -84,6 +91,7 @@ schtasks /change /tn "stockdb-service" /disable
 | `daily_sync.bat` | `D:\stockdb\_daily_sync.bat` | 跑一轮完整流程 |
 | `daily_sync_loop.py` | `D:\stockdb\_daily_sync_loop.py` | 守护重试，直到今天有 ready |
 | `make_ready.py` | `C:\Users\administrator\make_ready.py` | **按 manifest 指纹**决定写不写 ready |
+| `run_http_mirror.bat` | `C:\Users\administrator\run_http_mirror.bat` | 镜像启动器：幂等（8000 已在听就退出）+ 退出后 10s 重启 |
 
 **`make_ready.py` 的指纹校验不能省。** 原版无条件写 ready，而编排器
 rc=0 也包含「重试 6 次后放弃、零字节增长」这种情况 —— 照写就会让 NAS
@@ -119,6 +127,8 @@ systemctl enable --now stockdb-sync.timer    # 16:10 触发同步
 ```bash
 tail -30 /vol1/1000/appdata/stockdb/nas_daily_sync.log   # NAS 同步日志
 tail -20 /vol1/1000/appdata/stockdb/stockdb_sync.log     # .15 下载日志
+ssh win10ltsc "type D:\stockdb\_http_watchdog.log"       # 镜像启停记录（.15）
+curl -s http://10.10.10.15:8000/health                   # 镜像判活，应返回 status=ok
 ```
 
 **手动触发一次完整同步**：
