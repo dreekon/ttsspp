@@ -55,25 +55,28 @@ def test_daily_write_preserves_repair_audit_column(tmp_path):
 def test_etf_live_merge_does_not_erase_existing_source(tmp_path):
     repo = KlineRepository(DataStore(tmp_path))
     original = _daily("510300.SH").with_columns(pl.lit("lgdb_backfill").alias("source"))
-    repo.append_etf_daily(original)
+    # live 层是盘中唯一写入目标；canonical 由盘后 owner 发布。
+    repo.flush_live_daily_asset("etf", original)
 
     partial = _daily("510300.SH").with_columns(pl.lit(10.1).alias("close"))
     repo.merge_live_daily_asset("etf", partial)
 
-    out = pl.read_parquet(tmp_path / "kline_etf_daily" / "date=2026-11-06" / "part.parquet")
-    assert out.columns == list(schema_registry.get_schema("kline_etf_daily").names)
+    out = pl.read_parquet(tmp_path / "kline_etf_daily_live" / "date=2026-11-06" / "part.parquet")
+    assert out.columns == list(schema_registry.get_schema("kline_etf_daily_live").names)
     assert out["close"].to_list() == [10.1]
     assert out["source"].to_list() == ["lgdb_backfill"]
+    assert not (tmp_path / "kline_etf_daily" / "date=2026-11-06" / "part.parquet").exists()
 
 
 def test_live_merge_does_not_erase_existing_quote_ts(tmp_path):
     repo = KlineRepository(DataStore(tmp_path))
     original = _daily().with_columns(pl.lit(123456789).alias("quote_ts"))
-    repo.append_daily(original)
+    repo.flush_live_daily(original)
 
     partial = _daily().with_columns(pl.lit(10.2).alias("close"))
     repo.merge_live_daily_asset("stock", partial)
 
-    out = pl.read_parquet(tmp_path / "kline_daily" / "date=2026-11-06" / "part.parquet")
+    out = pl.read_parquet(tmp_path / "kline_daily_live" / "date=2026-11-06" / "part.parquet")
     assert out["close"].to_list() == [10.2]
     assert out["quote_ts"].to_list() == [123456789]
+    assert not (tmp_path / "kline_daily" / "date=2026-11-06" / "part.parquet").exists()

@@ -34,12 +34,15 @@ class _FakeRepo:
     def resolve_asset_type(self, symbol: str) -> str:
         return self.asset_type
 
-    def get_enriched_latest_asset(self, asset_type: str, refresh: bool = True):
+    def get_enriched_latest_asset(self, asset_type: str, refresh: bool = True, phase: str = "auto"):
         self.latest_asset_calls += 1
         self.latest_asset_refresh = refresh
         if self.latest_asset is not None:
             return self.latest_asset
         raise AssertionError("stock latest row must use QuoteService's memory cache")
+
+    def get_live_enriched_day(self, asset_type: str, day=None, symbols=None):
+        return pl.DataFrame(), None
 
 
 def _client(
@@ -122,6 +125,11 @@ def test_daily_latest_returns_none_for_stale_cache(monkeypatch) -> None:
         "asset_type": "stock",
         "row": None,
         "source": "none",
+        "phase": "auto",
+        "as_of": None,
+        "is_final": False,
+        "quality_flags": [],
+        "live_used": False,
     }
 
 
@@ -180,6 +188,11 @@ def test_daily_latest_returns_none_when_symbol_is_missing(monkeypatch) -> None:
         "asset_type": "stock",
         "row": None,
         "source": "none",
+        "phase": "auto",
+        "as_of": None,
+        "is_final": False,
+        "quality_flags": [],
+        "live_used": False,
     }
 
 
@@ -304,7 +317,7 @@ def test_get_daily_default_end_is_beijing_today(monkeypatch) -> None:
                 "total_shares": [1.0], "float_shares": [1.0],
             })
 
-        def get_daily_asset(self, asset_type, symbol, start, end, columns=None):
+        def get_daily_asset(self, asset_type, symbol, start, end, columns=None, phase="auto"):
             captured.append((start, end))
             return pl.DataFrame({
                 "symbol": ["600000.SH"], "date": [BJ],

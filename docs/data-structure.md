@@ -2,7 +2,7 @@
 
 > **用途**：`AGENTS.md` 只留指引，本文承载「改数据相关代码时才需要」的细节。
 > **维护责任**：改动数据源、字段口径、本地布局后**必须同步本文**，否则 agent 会按过期文档写错代码。
-> **最后核对**：2026-11-06（对应 TSP v0.3.30）。
+> **最后核对**：2026-11-07（对应 TSP v0.3.31）。
 > 易变值（数量/版本/端口）真源是 `docs/agent-facts.yaml`，本文不重复登记，只讲结构与口径。
 
 ---
@@ -56,16 +56,18 @@
 
 **真实来源**：`services/lgdb_backfill_lof_etf.py` 一次性回补（`--what etf`）。这是**脚本写入**，不走日常 `daily_data_provider` 路由 —— 所以看 `daily_data_provider=fuyao` 无法推出 ETF 日K 的来源，必须查数据本身。
 
-**当日盘中 ETF 日K（2026-10-23 已补）**：由 `services/intraday_persist.py` 在分钟落盘后聚合
-（`_aggregate_minute_to_daily` → `append_etf_daily` + `_build_etf_enriched_daily` → `append_etf_enriched`），
-`source="gtimg_agg"`。读取端点扫的是 **`kline_etf_enriched`**（`_scan_etf_daily_symbol`），故 raw 与 enriched 必须同时写。
+**当日盘中 ETF 日K（2026-10-23 已补，2026-11-07 改 live）**：由 `services/intraday_persist.py`
+在分钟落盘后聚合（`_aggregate_minute_to_daily` → `append_live_daily_asset("etf", …)` +
+`_build_etf_enriched_daily` → `append_live_enriched_asset("etf", …)`），写入
+**`kline_etf_daily_live` / `kline_etf_enriched_live`**，`source="gtimg_agg"`。
+读取端点仍扫 canonical `kline_etf_enriched`，canonical 没有当日分区时才回退 live。
 
 - 口径（2026-10-22 与官方日K 对照 1699 只）：`close` **100% 完全一致**；
   `open` 99.3% / `high` 98.6% / `low` 99.9% / `volume` 99.9% 在 0.5% 误差内。
   差异来源：官方日K 含 09:25 集合竞价极值，分钟根从 09:30 起。
 - 覆盖策略：次日 **19:00**（2026-10-26 由 15:35 后移，见 changelog §22）`daily_pipeline`
-  的 `sync_and_persist_etf_daily` 重拉一年窗口，
-  以 `keep="last"` 覆盖为官方口径（`_optimistic_upsert_partition`）。故 `gtimg_agg` 是
+  的 `sync_and_persist_etf_daily` 重拉一年窗口，发布 canonical `kline_etf_daily`。
+  canonical 一旦有该日分区，`phase=auto` 读取即忽略 `*_live`；故 `gtimg_agg` 是
   「盘中可用、收盘近似、次日转正」。
 - `source` 列取值：`gtimg_agg`（当日分钟聚合）/ `lgdb_backfill`（历史回补）。
   历史 5265 分区已回填，全表统一 9 列。
@@ -277,15 +279,23 @@ return c + ".SZ"
 ```
 data/
 ├── kline_daily/              股票日K原始       date=YYYY-MM-DD/part.parquet
+├── kline_daily_live/         股票盘中日K（canonical 发布后自动失效）
 ├── kline_daily_enriched/     股票日K含约60指标  ← 页面/策略主要读这个
+├── kline_daily_enriched_live/ 股票盘中指标（窄表，重启后需重算）
 ├── kline_daily_ext/          股票日K扩展字段 (pre_close/pct_chg/pe_ttm/pb/total_mv…)
 ├── kline_etf_daily/          ETF 日K原始 (2004 起; 列签名 3 种, 见 §六)
+├── kline_etf_daily_live/     ETF 盘中日K（分钟聚合，source=gtimg_agg）
 ├── kline_etf_enriched/       ETF 日K含指标
+├── kline_etf_enriched_live/  ETF 盘中指标
 ├── kline_etf_daily_ext/      ETF/LOF 扩展字段 (2014 起; 列签名 2 种, 见 §六)
 ├── ~~kline_fund_daily_ext/~~  已废弃 2026-10-23 → 数据并入 kline_etf_daily_ext
 ├── kline_index_daily/        指数日K
+├── kline_index_daily_live/   指数盘中日K
 ├── kline_index_enriched/     指数日K含指标
+├── kline_index_enriched_live/ 指数盘中指标
 ├── kline_minute/             分钟K (symbol/datetime/OHLC/volume/amount/source)
+├── kline_minute_live/        股票盘中分钟K
+├── kline_etf_minute_live/    ETF/LOF 盘中分钟K
 ├── fund_nav/part.parquet     基金净值 (code/date/nav/acc_nav/source/created_at)  ← 2026-10-23 新建
 ├── user_trades/part.parquet  用户交易流水 (date/seq/code/action/qty/price/fee/cash_balance) ← 读侧主源
 ├── instruments/instruments.parquet            股票维表
@@ -297,6 +307,26 @@ data/
 ├── auction_benchmark/        竞价异动缓存 json
 └── user_data/                secrets.json / api_tokens.json / auth.json / preferences.json
 ```
+
+### 4.0 canonical / live 分层（2026-11-07）
+
+同一份行情现在有**质量层**，不是两张不同事实：
+
+- **canonical**（`kline_daily`、`kline_etf_daily`、`kline_minute`、`*_enriched` 等）：
+  只由盘后 owner 发布（`daily_pipeline` / `etf_daily_pipeline` / `index_pipeline` /
+  `minute_pipeline` / LGDB 回补）。研究、回测、因子、历史接口默认只认这一层。
+- **live**（`*_live`）：盘中实时/分钟聚合写入，`point_in_time=intraday_provisional`。
+  canonical 一旦有同一 `(symbol, date)` 分区，live 对 auto 读取立即失效，**不自动 merge**。
+- **读取 phase**：`auto` = canonical 优先、live 只补 canonical 缺的日期；
+  `canonical` = 只读 canonical；`live` = 只读 live。
+  `/api/kline/daily`、`/api/kline/daily/latest` 已支持 `phase`，响应带
+  `phase/as_of/is_final/quality_flags/live_used`。
+- **单写者**：`repository._assert_writer()` 拒绝非 owner 写 canonical；
+  该守卫目前覆盖 `_write_daily_partition`，分钟/直写脚本仍需逐路径审查。
+- **生命周期**：live 热保留 5 个交易日，之后归档到 `data/archive/live/`，
+  超过 30 天删除；canonical 永久保留。任务每天 03:30 跑
+  `app/services/live_retention.py`，CLI 默认 dry-run：
+  `python scripts/ops/live_retention.py --data-dir data`。
 
 **分区规范**：除 `fund_nav` 与 `user_trades`（均为单文件全历史）外，日级数据统一 `date=YYYY-MM-DD/part.parquet`。
 这是**官方数据格式**，所有日级表（含 `ext_data/<id>/timeseries/`）一律照此，不做年/月合并。

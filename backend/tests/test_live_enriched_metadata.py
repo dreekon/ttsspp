@@ -54,7 +54,7 @@ def test_live_enriched_cache_keeps_instrument_metadata_without_persisting_it(tmp
     assert cached["float_shares"].null_count() == 0
 
     persisted = pl.read_parquet(
-        tmp_path / "kline_daily_enriched" / f"date={cn_today().isoformat()}" / "part.parquet"
+        tmp_path / "kline_daily_enriched_live" / f"date={cn_today().isoformat()}" / "part.parquet"
     )
     assert "name" not in persisted.columns
     assert "total_shares" not in persisted.columns

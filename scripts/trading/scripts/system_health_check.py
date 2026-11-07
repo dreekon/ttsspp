@@ -180,7 +180,8 @@ def schema_contract():
         "pipeline_state", "job_store", "logs", "archive",
         "ext_data",  # 容器目录，6 张 ext 表各自在内层
     }
-    registry = sorted(TABLES)
+    # live 表盘中才存在、盘后可能为空，不参与「契约表必须在盘上有 parquet」判定。
+    registry = sorted(t for t, schema in TABLES.items() if schema.layer != "live")
     registry_missing = [t for t in registry if not has_parquet(t)]
     disk_tables = [
         n for n in sorted(os.listdir(data))

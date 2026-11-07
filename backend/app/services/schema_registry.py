@@ -17,7 +17,12 @@ import polars as pl
 
 @dataclass(frozen=True)
 class TableSchema:
-    """一张表的规范列与写入属性。"""
+    """一张表的规范列与写入属性。
+
+    `layer` / `owner` / `point_in_time` / `coverage_denominator` / `known_gaps`
+    是数据架构元数据：读侧据此决定 canonical/live 路由，写侧据此校验单写者。
+    默认值保持历史表可用，但新增表必须显式声明。
+    """
 
     columns: tuple[tuple[str, pl.DataType], ...]
     partitioning: str
@@ -25,6 +30,13 @@ class TableSchema:
     write_semantics: str
     coverage_family: str | None = None
     allowed_extra: tuple[str, ...] = ()
+    layer: str = "canonical"
+    owner: str | None = None
+    point_in_time: str = "unknown"
+    coverage_denominator: str | None = None
+    known_gaps: tuple[str, ...] = ()
+    # live 表声明其对应的 canonical 表，供 gateway 做自动合并；canonical 表为 None。
+    canonical_table: str | None = None
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -43,6 +55,12 @@ def _schema(
     write_semantics: str,
     coverage_family: str | None = None,
     allowed_extra: tuple[str, ...] = (),
+    layer: str = "canonical",
+    owner: str | None = None,
+    point_in_time: str = "unknown",
+    coverage_denominator: str | None = None,
+    known_gaps: tuple[str, ...] = (),
+    canonical_table: str | None = None,
 ) -> TableSchema:
     return TableSchema(
         columns=tuple(columns),
@@ -51,6 +69,12 @@ def _schema(
         write_semantics=write_semantics,
         coverage_family=coverage_family,
         allowed_extra=allowed_extra,
+        layer=layer,
+        owner=owner,
+        point_in_time=point_in_time,
+        coverage_denominator=coverage_denominator,
+        known_gaps=known_gaps,
+        canonical_table=canonical_table,
     )
 
 
@@ -80,6 +104,9 @@ TABLES: dict[str, TableSchema] = {
         write_semantics="merge",
         coverage_family="stock",
         allowed_extra=("repair_source",),
+        owner="daily_pipeline",
+        point_in_time="final_only",
+        coverage_denominator="instruments.tradable",
     ),
     "kline_daily_enriched": _schema(
         [
@@ -103,6 +130,9 @@ TABLES: dict[str, TableSchema] = {
         primary_key=("symbol", "date"),
         write_semantics="merge",
         coverage_family="stock",
+        owner="daily_pipeline",
+        point_in_time="final_only",
+        coverage_denominator="instruments.tradable",
     ),
     "kline_daily_ext": _schema(
         [
@@ -128,6 +158,9 @@ TABLES: dict[str, TableSchema] = {
         primary_key=("symbol", "date"),
         write_semantics="merge",
         coverage_family="stock",
+        owner="lgdb_ext_backfill",
+        point_in_time="final_only",
+        coverage_denominator="instruments.tradable",
     ),
     "kline_etf_daily": _schema(
         [
@@ -146,6 +179,9 @@ TABLES: dict[str, TableSchema] = {
         write_semantics="merge",
         coverage_family="etf",
         allowed_extra=("repair_source",),
+        owner="etf_daily_pipeline",
+        point_in_time="final_only",
+        coverage_denominator="instruments_etf.tradable",
     ),
     "kline_etf_enriched": _schema(
         [
@@ -166,6 +202,9 @@ TABLES: dict[str, TableSchema] = {
         primary_key=("symbol", "date"),
         write_semantics="merge",
         coverage_family="etf",
+        owner="etf_daily_pipeline",
+        point_in_time="final_only",
+        coverage_denominator="instruments_etf.tradable",
     ),
     "kline_etf_daily_ext": _schema(
         [
@@ -191,6 +230,9 @@ TABLES: dict[str, TableSchema] = {
         primary_key=("symbol", "date"),
         write_semantics="merge",
         coverage_family="etf",
+        owner="lgdb_ext_backfill",
+        point_in_time="final_only",
+        coverage_denominator="instruments_etf.tradable",
     ),
     "kline_index_daily": _schema(
         [
@@ -209,6 +251,9 @@ TABLES: dict[str, TableSchema] = {
         write_semantics="merge",
         coverage_family="index",
         allowed_extra=("repair_source",),
+        owner="index_pipeline",
+        point_in_time="final_only",
+        coverage_denominator="instruments_index.tradable",
     ),
     "kline_index_enriched": _schema(
         [
@@ -229,6 +274,9 @@ TABLES: dict[str, TableSchema] = {
         primary_key=("symbol", "date"),
         write_semantics="merge",
         coverage_family="index",
+        owner="index_pipeline",
+        point_in_time="final_only",
+        coverage_denominator="instruments_index.tradable",
     ),
     "kline_minute": _schema(
         [
@@ -245,6 +293,9 @@ TABLES: dict[str, TableSchema] = {
         partitioning="date",
         primary_key=("symbol", "datetime"),
         write_semantics="merge",
+        owner="minute_pipeline",
+        point_in_time="final_only",
+        coverage_denominator="instruments.tradable",
     ),
     "kline_etf_minute": _schema(
         [
@@ -261,6 +312,9 @@ TABLES: dict[str, TableSchema] = {
         partitioning="date",
         primary_key=("symbol", "datetime"),
         write_semantics="merge",
+        owner="minute_pipeline",
+        point_in_time="final_only",
+        coverage_denominator="instruments_etf.tradable",
     ),
     "adj_factor": _schema(
         [
@@ -277,6 +331,8 @@ TABLES: dict[str, TableSchema] = {
         primary_key=("symbol", "trade_date"),
         write_semantics="merge",
         coverage_family="stock",
+        owner="adj_factor_sync",
+        point_in_time="final_only",
     ),
     "adj_factor_etf": _schema(
         [
@@ -289,6 +345,9 @@ TABLES: dict[str, TableSchema] = {
         primary_key=("symbol", "trade_date"),
         write_semantics="merge",
         coverage_family="etf",
+        owner="etf_adj_factor_derive",
+        point_in_time="final_only",
+        known_gaps=("etf_adj_factor_partial",),
     ),
     "instruments": _schema(
         [
@@ -310,6 +369,9 @@ TABLES: dict[str, TableSchema] = {
         primary_key=("symbol",),
         write_semantics="overwrite",
         allowed_extra=("status", "is_tradable", "source_coverage"),
+        layer="dimension",
+        owner="instrument_sync",
+        point_in_time="reference",
     ),
     "instruments_etf": _schema(
         [
@@ -322,6 +384,9 @@ TABLES: dict[str, TableSchema] = {
         primary_key=("symbol",),
         write_semantics="overwrite",
         allowed_extra=("status", "is_tradable", "source_coverage"),
+        layer="dimension",
+        owner="instrument_sync",
+        point_in_time="reference",
     ),
     "instruments_index": _schema(
         [
@@ -334,6 +399,9 @@ TABLES: dict[str, TableSchema] = {
         primary_key=("symbol",),
         write_semantics="overwrite",
         allowed_extra=("status", "is_tradable", "source_coverage"),
+        layer="dimension",
+        owner="instrument_sync",
+        point_in_time="reference",
     ),
     "fund_nav": _schema(
         [
@@ -347,6 +415,9 @@ TABLES: dict[str, TableSchema] = {
         partitioning="single",
         primary_key=("code", "date"),
         write_semantics="merge",
+        owner="nav_collector",
+        point_in_time="final_only",
+        known_gaps=("fund_nav_watchlist_only",),
     ),
     "trading_calendar": _schema(
         [
@@ -358,6 +429,9 @@ TABLES: dict[str, TableSchema] = {
         partitioning="single",
         primary_key=("date",),
         write_semantics="merge",
+        layer="reference",
+        owner="trading_calendar",
+        point_in_time="reference",
     ),
     "regime_history": _schema(
         [
@@ -396,6 +470,8 @@ TABLES: dict[str, TableSchema] = {
         partitioning="single",
         primary_key=("date",),
         write_semantics="merge",
+        owner="regime_pipeline",
+        point_in_time="final_only",
     ),
     "mainline_history": _schema(
         [
@@ -414,8 +490,83 @@ TABLES: dict[str, TableSchema] = {
         partitioning="single",
         primary_key=("date", "kind", "member"),
         write_semantics="merge",
+        owner="mainline_pipeline",
+        point_in_time="final_only",
     ),
 }
+
+
+# ---------------------------------------------------------------------------
+# live 分层: 盘中数据只写这些表，盘后 canonical 只由 owner 发布。
+# 列与 canonical 严格对齐，读侧可直接 union / 覆盖；表名固定为 `<canonical>_live`。
+# ---------------------------------------------------------------------------
+
+LIVE_TABLE_FOR: dict[str, str] = {
+    "kline_daily_live": "kline_daily",
+    "kline_etf_daily_live": "kline_etf_daily",
+    "kline_index_daily_live": "kline_index_daily",
+    "kline_minute_live": "kline_minute",
+    "kline_etf_minute_live": "kline_etf_minute",
+    "kline_daily_enriched_live": "kline_daily_enriched",
+    "kline_etf_enriched_live": "kline_etf_enriched",
+    "kline_index_enriched_live": "kline_index_enriched",
+}
+
+_LIVE_OWNERS = {
+    "kline_daily_live": "realtime_quote",
+    "kline_etf_daily_live": "intraday_persist",
+    "kline_index_daily_live": "realtime_quote",
+    "kline_minute_live": "intraday_persist",
+    "kline_etf_minute_live": "intraday_persist",
+    "kline_daily_enriched_live": "realtime_quote",
+    "kline_etf_enriched_live": "realtime_quote",
+    "kline_index_enriched_live": "realtime_quote",
+}
+
+for _live_name, _canonical_name in LIVE_TABLE_FOR.items():
+    _canonical = TABLES[_canonical_name]
+    TABLES[_live_name] = _schema(
+        list(_canonical.columns),
+        partitioning=_canonical.partitioning,
+        primary_key=_canonical.primary_key,
+        write_semantics="merge",
+        coverage_family=_canonical.coverage_family,
+        allowed_extra=_canonical.allowed_extra,
+        layer="live",
+        owner=_LIVE_OWNERS[_live_name],
+        point_in_time="intraday_provisional",
+        coverage_denominator=_canonical.coverage_denominator,
+        canonical_table=_canonical_name,
+    )
+
+
+def canonical_tables() -> tuple[str, ...]:
+    """所有 canonical 物理表（不含衍生 live 表）。"""
+    return tuple(name for name, schema in TABLES.items() if schema.layer == "canonical")
+
+
+def live_tables() -> tuple[str, ...]:
+    return tuple(name for name, schema in TABLES.items() if schema.layer == "live")
+
+
+def is_canonical(table: str) -> bool:
+    schema = TABLES.get(table)
+    return bool(schema and schema.layer == "canonical")
+
+
+def canonical_for(table: str) -> str | None:
+    """live 表返回对应 canonical；canonical 原样返回；未登记返回 None。"""
+    schema = TABLES.get(table)
+    if schema is None:
+        return None
+    if schema.layer == "live":
+        return schema.canonical_table
+    return table
+
+
+def owner_of(table: str) -> str | None:
+    schema = TABLES.get(table)
+    return schema.owner if schema else None
 
 
 def get_schema(table: str) -> TableSchema:

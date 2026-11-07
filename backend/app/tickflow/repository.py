@@ -42,7 +42,11 @@ from app.market_time import CN_TZ, cn_today
 from app.parquet import scan_enriched_parquet
 from app.polars_guard import guarded_collect
 from app.services.minute_adjust import apply_minute_adjustment, minute_basis_is_raw
-from app.services.schema_registry import TABLES, normalize_frame
+from app.services.schema_registry import (
+    TABLES,
+    normalize_frame,
+    owner_of,
+)
 from app.startup_diagnostics import startup_phase
 
 logger = logging.getLogger(__name__)
@@ -88,6 +92,43 @@ def enriched_dirname(asset_type: str) -> str:
 
 def daily_dirname(asset_type: str) -> str:
     return {"stock": "kline_daily", "etf": "kline_etf_daily", "index": "kline_index_daily"}[asset_type]
+
+
+LIVE_DAILY_DIRNAME: dict[str, str] = {
+    "stock": "kline_daily_live",
+    "etf": "kline_etf_daily_live",
+    "index": "kline_index_daily_live",
+}
+LIVE_ENRICHED_DIRNAME: dict[str, str] = {
+    "stock": "kline_daily_enriched_live",
+    "etf": "kline_etf_enriched_live",
+    "index": "kline_index_enriched_live",
+}
+
+
+class CanonicalWriteDeniedError(RuntimeError):
+    """非登记 owner 试图写 canonical 表。"""
+
+
+def _assert_writer(table: str, writer: str | None) -> None:
+    """canonical 单写者守卫；live 表不受 canonical owner 限制。"""
+    schema = TABLES.get(table)
+    if schema is None or schema.layer != "canonical" or not schema.owner:
+        return
+    if writer != schema.owner:
+        raise CanonicalWriteDeniedError(
+            f"{table} 的 canonical owner 是 {schema.owner!r}，拒绝 {writer!r} 写入"
+        )
+
+
+def _partition_day(path: Path) -> date | None:
+    name = path.parent.name
+    if not name.startswith("date="):
+        return None
+    try:
+        return date.fromisoformat(name[5:])
+    except ValueError:
+        return None
 
 
 # 盘中递推状态的最长窗口 (交易日): MA60 部分和 tail(59)、60 日动量 tail(60)
@@ -170,6 +211,14 @@ class DataStore:
             "kline_etf_enriched",
             "kline_etf_minute",
             "kline_minute",
+            "kline_daily_live",
+            "kline_etf_daily_live",
+            "kline_index_daily_live",
+            "kline_minute_live",
+            "kline_etf_minute_live",
+            "kline_daily_enriched_live",
+            "kline_etf_enriched_live",
+            "kline_index_enriched_live",
             "adj_factor",
             "adj_factor_etf",
             "financials",
@@ -289,6 +338,22 @@ class DataStore:
                 SELECT * FROM read_parquet('{d}/kline_etf_minute/**/*.parquet', union_by_name=true)""",
             f"""CREATE OR REPLACE VIEW kline_minute AS
                 SELECT * FROM read_parquet('{d}/kline_minute/**/*.parquet', union_by_name=true)""",
+            f"""CREATE OR REPLACE VIEW kline_daily_live AS
+                SELECT * FROM read_parquet('{d}/kline_daily_live/**/*.parquet', union_by_name=true)""",
+            f"""CREATE OR REPLACE VIEW kline_etf_daily_live AS
+                SELECT * FROM read_parquet('{d}/kline_etf_daily_live/**/*.parquet', union_by_name=true)""",
+            f"""CREATE OR REPLACE VIEW kline_index_daily_live AS
+                SELECT * FROM read_parquet('{d}/kline_index_daily_live/**/*.parquet', union_by_name=true)""",
+            f"""CREATE OR REPLACE VIEW kline_minute_live AS
+                SELECT * FROM read_parquet('{d}/kline_minute_live/**/*.parquet', union_by_name=true)""",
+            f"""CREATE OR REPLACE VIEW kline_etf_minute_live AS
+                SELECT * FROM read_parquet('{d}/kline_etf_minute_live/**/*.parquet', union_by_name=true)""",
+            f"""CREATE OR REPLACE VIEW kline_daily_enriched_live AS
+                SELECT * FROM read_parquet('{d}/kline_daily_enriched_live/**/*.parquet', union_by_name=true)""",
+            f"""CREATE OR REPLACE VIEW kline_etf_enriched_live AS
+                SELECT * FROM read_parquet('{d}/kline_etf_enriched_live/**/*.parquet', union_by_name=true)""",
+            f"""CREATE OR REPLACE VIEW kline_index_enriched_live AS
+                SELECT * FROM read_parquet('{d}/kline_index_enriched_live/**/*.parquet', union_by_name=true)""",
             f"""CREATE OR REPLACE VIEW adj_factor AS
                 SELECT * FROM read_parquet('{d}/adj_factor/**/*.parquet', union_by_name=true)""",
             f"""CREATE OR REPLACE VIEW adj_factor_etf AS
@@ -456,6 +521,8 @@ class KlineRepository:
         # ---- Polars 缓存 ----
         self._enriched_cache: pl.DataFrame | None = None       # 最新一天 (~5500行)
         self._enriched_cache_date: date | None = None
+        # 缓存是否来自 live 写入：canonical 同日发布后必须重建，不能让 live 继续胜出。
+        self._enriched_cache_from_live = False
         self._live_agg_cache: pl.DataFrame | None = None       # 预计算聚合表 (~5500行)
         self._live_agg_cache_date: date | None = None
         self._live_agg_check_date: date | None = None          # 上次跨日校验时的 today (快路径节流)
@@ -470,6 +537,7 @@ class KlineRepository:
         self._index_instruments_cache: pl.DataFrame | None = None
         self._etf_enriched_cache: pl.DataFrame | None = None
         self._etf_enriched_cache_date: date | None = None
+        self._etf_enriched_cache_from_live = False
         self._etf_live_agg_cache: pl.DataFrame | None = None
         self._etf_live_agg_cache_date: date | None = None
         self._etf_instruments_cache: pl.DataFrame | None = None
@@ -478,6 +546,7 @@ class KlineRepository:
         self._etf_symbol_set_cache: set[str] | None = None
         self._index_enriched_cache: pl.DataFrame | None = None
         self._index_enriched_cache_date: date | None = None
+        self._index_enriched_cache_from_live = False
 
         # ---- enriched 后台预热 ----
         # 启动时 compute_indicators (107万行, 低配机 50s+) 移出 lifespan 关键路径,
@@ -495,8 +564,13 @@ class KlineRepository:
         self._enriched_glob = str(store.data_dir / "kline_daily_enriched" / "**" / "*.parquet")
         self._index_enriched_glob = str(store.data_dir / "kline_index_enriched" / "**" / "*.parquet")
         self._etf_enriched_glob = str(store.data_dir / "kline_etf_enriched" / "**" / "*.parquet")
+        self._live_enriched_glob = str(store.data_dir / "kline_daily_enriched_live" / "**" / "*.parquet")
+        self._live_index_enriched_glob = str(store.data_dir / "kline_index_enriched_live" / "**" / "*.parquet")
+        self._live_etf_enriched_glob = str(store.data_dir / "kline_etf_enriched_live" / "**" / "*.parquet")
         self._minute_glob = str(store.data_dir / "kline_minute" / "**" / "*.parquet")
         self._etf_minute_glob = str(store.data_dir / "kline_etf_minute" / "**" / "*.parquet")
+        self._live_minute_glob = str(store.data_dir / "kline_minute_live" / "**" / "*.parquet")
+        self._live_etf_minute_glob = str(store.data_dir / "kline_etf_minute_live" / "**" / "*.parquet")
         self._inst_glob = str(store.data_dir / "instruments" / "**" / "*.parquet")
         self._index_inst_glob = str(store.data_dir / "instruments_index" / "**" / "*.parquet")
         self._etf_inst_glob = str(store.data_dir / "instruments_etf" / "**" / "*.parquet")
@@ -670,6 +744,7 @@ class KlineRepository:
             self._prepared_daily.clear()
         self._enriched_cache = None
         self._enriched_cache_date = None
+        self._enriched_cache_from_live = False
         self._enriched_history_cache = None
         self._enriched_history_start = None
         self._enriched_history_generation = None
@@ -681,6 +756,7 @@ class KlineRepository:
         self._index_instruments_cache = None
         self._etf_enriched_cache = None
         self._etf_enriched_cache_date = None
+        self._etf_enriched_cache_from_live = False
         self._etf_live_agg_cache = None
         self._etf_live_agg_cache_date = None
         self._etf_instruments_cache = None
@@ -689,8 +765,9 @@ class KlineRepository:
         self._name_map_cache = None
         self._index_enriched_cache = None
         self._index_enriched_cache_date = None
+        self._index_enriched_cache_from_live = False
 
-    def _refresh_enriched(self) -> bool:
+    def _refresh_enriched(self, *, include_live: bool = True) -> bool:
         """刷新 enriched 内存缓存。返回 True 表示因数据换代被丢弃、可重试。
 
         返回 False 覆盖两种情形: 成功建成, 或非换代失败 (不重试, 保持降级)。
@@ -700,7 +777,7 @@ class KlineRepository:
 
         with shared_heavy_job_limiter.slot("exclusive"):
             try:
-                self._refresh_enriched_impl()
+                self._refresh_enriched_impl(include_live=include_live)
             except EnrichedGenerationUnavailableError as e:
                 logger.warning("enriched 历史缓存因数据换代被丢弃 (可重试): %s", e)
                 return True
@@ -727,7 +804,7 @@ class KlineRepository:
             _ENRICHED_WARMUP_MAX_ATTEMPTS,
         )
 
-    def _refresh_enriched_impl(self) -> None:
+    def _refresh_enriched_impl(self, *, include_live: bool = True) -> None:
         """从 parquet 加载 enriched 最新日到内存 + 构建聚合表。
 
         enriched parquet 仅存 14 列基础数据。启动时读入历史数据并即时计算完整指标，
@@ -746,7 +823,12 @@ class KlineRepository:
 
             step = time.perf_counter()
             logger.info("enriched refresh step start: latest date")
-            latest = self._latest_enriched_date_duckdb()
+            latest_canonical = self._latest_enriched_date_duckdb()
+            latest_live = self.live_enriched_latest_date("stock") if include_live else None
+            latest = max(
+                (d for d in (latest_canonical, latest_live) if d is not None),
+                default=None,
+            )
             logger.info("enriched refresh step done: latest date=%s (%.2fs)", latest, time.perf_counter() - step)
             if not latest:
                 # 磁盘已无数据: 必须清空内存缓存, 否则旧数据会残留
@@ -759,6 +841,11 @@ class KlineRepository:
             enriched_dir = self.store.data_dir / "kline_daily_enriched"
             ds = latest.isoformat() if hasattr(latest, "isoformat") else str(latest)
             target_parquet = enriched_dir / f"date={ds}" / "part.parquet"
+            latest_from_live = not target_parquet.exists()
+            if not target_parquet.exists():
+                # canonical 尚未发布该日 → 读 live；canonical 一旦发布，同一天
+                # 走上面的 canonical 路径，live 自动失效。
+                target_parquet = self.store.data_dir / "kline_daily_enriched_live" / f"date={ds}" / "part.parquet"
 
             if not target_parquet.exists():
                 logger.info("enriched refresh skipped: %s not found (%.2fs)", target_parquet, time.perf_counter() - started)
@@ -782,11 +869,23 @@ class KlineRepository:
                 read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
                                          "volume", "amount", "raw_close", "raw_high", "raw_low"]
                              if c in df_latest.columns]
-                lf = (
-                    scan_enriched_parquet(self._enriched_glob)
-                    .filter(pl.col("date") >= start_full)
-                    .sort(["symbol", "date"])
-                )
+                if latest_canonical is not None:
+                    lf = scan_enriched_parquet(self._enriched_glob).filter(
+                        pl.col("date") >= start_full
+                    )
+                else:
+                    lf = scan_enriched_parquet(self._live_enriched_glob).filter(
+                        pl.col("date") >= start_full
+                    )
+                if latest_canonical is not None and latest_live is not None:
+                    live_lf = scan_enriched_parquet(self._live_enriched_glob).filter(
+                        pl.col("date") >= start_full
+                    )
+                    # canonical 在前：同 (symbol, date) 以 canonical 为准。
+                    lf = pl.concat([lf, live_lf], how="diagonal_relaxed").unique(
+                        subset=["symbol", "date"], keep="first"
+                    )
+                lf = lf.sort(["symbol", "date"])
 
                 step = time.perf_counter()
                 logger.info("enriched refresh step start: collect history from %s", start_full)
@@ -861,6 +960,7 @@ class KlineRepository:
                     df_today = df_full.filter(pl.col("date") == latest)
                     if not df_today.is_empty():
                         self._enriched_cache = df_today
+                        self._enriched_cache_from_live = latest_from_live
                         self._enriched_cache_date = latest
                         # 构建盘中递推基准: 若最新分区是今天的实时盘中数据,
                         # 递推状态必须停在上一交易日, 不能把今天作为“昨日”。
@@ -879,6 +979,7 @@ class KlineRepository:
                             self._enriched_history_cache = df_full
                             self._enriched_history_snapshot = (df_full, refresh_snapshot)
                             self._enriched_cache = repaired_today
+                            self._enriched_cache_from_live = latest_from_live
                             df_today = repaired_today
                         logger.info("enriched 缓存已计算: %d 只, 日期 %s (即时计算)", len(df_today), latest)
                         logger.info("enriched refresh done (%.2fs)", time.perf_counter() - started)
@@ -890,6 +991,7 @@ class KlineRepository:
 
             # 降级: 直接使用 14 列数据 + 构建 live_agg
             self._enriched_cache = df_latest
+            self._enriched_cache_from_live = latest_from_live
             self._enriched_cache_date = latest
             step = time.perf_counter()
             logger.info("enriched refresh fallback step start: build live agg")
@@ -1239,20 +1341,34 @@ class KlineRepository:
 
         return df_hist, agg_a
 
-    def _refresh_etf_enriched(self) -> None:
+    def _refresh_etf_enriched(self, *, include_live: bool = True) -> None:
         """从 ETF enriched parquet 加载最新日到内存缓存。"""
         try:
             enriched_dir = self.store.data_dir / "kline_etf_enriched"
+            live_dir = self.store.data_dir / "kline_etf_enriched_live"
             dates = sorted(
                 p.name[5:] for p in enriched_dir.glob("date=*")
                 if p.is_dir() and p.name.startswith("date=")
             ) if enriched_dir.exists() else []
-            if not dates:
+            live_dates = sorted(
+                p.name[5:] for p in live_dir.glob("date=*")
+                if p.is_dir() and p.name.startswith("date=")
+            ) if include_live and live_dir.exists() else []
+            canonical_latest = date.fromisoformat(dates[-1]) if dates else None
+            live_latest = date.fromisoformat(live_dates[-1]) if live_dates else None
+            latest = max(
+                (d for d in (canonical_latest, live_latest) if d is not None),
+                default=None,
+            )
+            if latest is None:
                 self._etf_enriched_cache = None
                 self._etf_enriched_cache_date = None
                 return
-            latest = date.fromisoformat(dates[-1])
-            target_parquet = enriched_dir / f"date={dates[-1]}" / "part.parquet"
+            ds = latest.isoformat()
+            target_parquet = enriched_dir / f"date={ds}" / "part.parquet"
+            latest_from_live = not target_parquet.exists()
+            if not target_parquet.exists():
+                target_parquet = live_dir / f"date={ds}" / "part.parquet"
             df_latest = pl.read_parquet(target_parquet)
             if df_latest.is_empty():
                 return
@@ -1264,24 +1380,40 @@ class KlineRepository:
             read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
                                      "volume", "amount", "raw_close", "raw_high", "raw_low"]
                          if c in df_latest.columns]
+            if canonical_latest is not None:
+                lf = scan_enriched_parquet(
+                    self._etf_enriched_glob,
+                    cast_options=pl.ScanCastOptions(integer_cast="allow-float"),
+                ).filter(pl.col("date") >= start_full)
+            else:
+                lf = scan_enriched_parquet(
+                    self._live_etf_enriched_glob,
+                    cast_options=pl.ScanCastOptions(integer_cast="allow-float"),
+                ).filter(pl.col("date") >= start_full)
+            if canonical_latest is not None and live_latest is not None:
+                live_lf = scan_enriched_parquet(
+                    self._live_etf_enriched_glob,
+                    cast_options=pl.ScanCastOptions(integer_cast="allow-float"),
+                ).filter(pl.col("date") >= start_full)
+                lf = pl.concat([lf, live_lf], how="diagonal_relaxed").unique(
+                    subset=["symbol", "date"], keep="first"
+                )
             df_hist = guarded_collect(
-                scan_enriched_parquet(self._etf_enriched_glob,
-                                cast_options=pl.ScanCastOptions(integer_cast="allow-float"))
-                .filter(pl.col("date") >= start_full)
-                .select(read_cols)
-                .sort(["symbol", "date"]),
+                lf.select(read_cols).sort(["symbol", "date"]),
                 priority="background",
             )
             if df_hist.is_empty():
                 self._etf_enriched_cache = df_latest.sort(["symbol"])
+                self._etf_enriched_cache_from_live = latest_from_live
             else:
                 df_full = compute_signals(compute_indicators(df_hist))
                 self._etf_enriched_cache = df_full.filter(pl.col("date") == latest).sort(["symbol"])
+                self._etf_enriched_cache_from_live = latest_from_live
             self._etf_enriched_cache_date = latest
         except Exception as e:  # noqa: BLE001
             logger.debug("ETF enriched 缓存刷新跳过: %s", e)
 
-    def _refresh_index_enriched(self) -> None:
+    def _refresh_index_enriched(self, *, include_live: bool = True) -> None:
         """从指数 enriched parquet 加载最新日到内存缓存 (300天重算通用指标)。
 
         磁盘窄表无指标列, 必须 scan 近 300 天重算, 否则监控信号规则无列可评估。
@@ -1289,16 +1421,30 @@ class KlineRepository:
         """
         try:
             enriched_dir = self.store.data_dir / "kline_index_enriched"
+            live_dir = self.store.data_dir / "kline_index_enriched_live"
             dates = sorted(
                 p.name[5:] for p in enriched_dir.glob("date=*")
                 if p.is_dir() and p.name.startswith("date=")
             ) if enriched_dir.exists() else []
-            if not dates:
+            live_dates = sorted(
+                p.name[5:] for p in live_dir.glob("date=*")
+                if p.is_dir() and p.name.startswith("date=")
+            ) if include_live and live_dir.exists() else []
+            canonical_latest = date.fromisoformat(dates[-1]) if dates else None
+            live_latest = date.fromisoformat(live_dates[-1]) if live_dates else None
+            latest = max(
+                (d for d in (canonical_latest, live_latest) if d is not None),
+                default=None,
+            )
+            if latest is None:
                 self._index_enriched_cache = None
                 self._index_enriched_cache_date = None
                 return
-            latest = date.fromisoformat(dates[-1])
-            target_parquet = enriched_dir / f"date={dates[-1]}" / "part.parquet"
+            ds = latest.isoformat()
+            target_parquet = enriched_dir / f"date={ds}" / "part.parquet"
+            latest_from_live = not target_parquet.exists()
+            if not target_parquet.exists():
+                target_parquet = live_dir / f"date={ds}" / "part.parquet"
             df_latest = pl.read_parquet(target_parquet)
             if df_latest.is_empty():
                 return
@@ -1308,19 +1454,35 @@ class KlineRepository:
             read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
                                      "volume", "amount"]
                          if c in df_latest.columns]
+            if canonical_latest is not None:
+                lf = scan_enriched_parquet(
+                    self._index_enriched_glob,
+                    cast_options=pl.ScanCastOptions(integer_cast="allow-float"),
+                ).filter(pl.col("date") >= start_full)
+            else:
+                lf = scan_enriched_parquet(
+                    self._live_index_enriched_glob,
+                    cast_options=pl.ScanCastOptions(integer_cast="allow-float"),
+                ).filter(pl.col("date") >= start_full)
+            if canonical_latest is not None and live_latest is not None:
+                live_lf = scan_enriched_parquet(
+                    self._live_index_enriched_glob,
+                    cast_options=pl.ScanCastOptions(integer_cast="allow-float"),
+                ).filter(pl.col("date") >= start_full)
+                lf = pl.concat([lf, live_lf], how="diagonal_relaxed").unique(
+                    subset=["symbol", "date"], keep="first"
+                )
             df_hist = guarded_collect(
-                scan_enriched_parquet(self._index_enriched_glob,
-                                cast_options=pl.ScanCastOptions(integer_cast="allow-float"))
-                .filter(pl.col("date") >= start_full)
-                .select(read_cols)
-                .sort(["symbol", "date"]),
+                lf.select(read_cols).sort(["symbol", "date"]),
                 priority="background",
             )
             if df_hist.is_empty():
                 self._index_enriched_cache = df_latest.sort(["symbol"])
+                self._index_enriched_cache_from_live = latest_from_live
             else:
                 df_full = self._compute_index_enriched_range(df_hist)
                 self._index_enriched_cache = df_full.filter(pl.col("date") == latest).sort(["symbol"])
+                self._index_enriched_cache_from_live = latest_from_live
             self._index_enriched_cache_date = latest
         except Exception as e:  # noqa: BLE001
             logger.debug("指数 enriched 缓存刷新跳过: %s", e)
@@ -1379,13 +1541,57 @@ class KlineRepository:
         if root is not None:
             assert_usable(root, asset_type, symbols=symbols, end=end, enriched_only=True)
 
-    def get_enriched_latest(self, *, symbols=None, end=None) -> tuple[pl.DataFrame, date | None]:
+    def get_enriched_latest(
+        self, *, symbols=None, end=None, phase: str = "auto",
+    ) -> tuple[pl.DataFrame, date | None]:
         """返回缓存的 enriched 最新日 DataFrame + 日期。如无缓存则懒加载。
 
         后台预热期间 (_enriched_warming=True) 返回空表, 不触发同步重算 ——
         否则首次访问会把异步化想避免的 50s+ 计算拉回同步路径。
         """
         self._assert_daily_usable(symbols=symbols, end=end)
+        from app.services.data_catalog import normalize_phase
+
+        phase = normalize_phase(phase)
+        if phase == "live":
+            return self.get_live_enriched_day("stock", symbols=symbols)
+        live_latest = self.live_enriched_latest_date("stock")
+        canonical_latest = self.canonical_enriched_latest_date("stock")
+        if (
+            phase == "canonical"
+            and canonical_latest is not None
+            and (
+                self._enriched_cache is None
+                or self._enriched_cache_from_live
+                or self._enriched_cache_date is None
+                or self._enriched_cache_date > canonical_latest
+            )
+            and not self._enriched_warming
+        ):
+            self._refresh_enriched(include_live=False)
+        if (
+            phase == "auto"
+            and canonical_latest is not None
+            and self._enriched_cache_from_live
+            and (self._enriched_cache_date is None or self._enriched_cache_date <= canonical_latest)
+            and not self._enriched_warming
+        ):
+            # canonical 同日已发布：live 缓存必须让位。
+            self._refresh_enriched(include_live=False)
+        if (
+            phase == "auto"
+            and
+            live_latest is not None
+            and (canonical_latest is None or live_latest > canonical_latest)
+            and (
+                self._enriched_cache_date is None
+                or self._enriched_cache_date < live_latest
+            )
+            and not self._enriched_warming
+        ):
+            # live 只补 canonical 尚未发布的日期；一旦 canonical 发布同一天，
+            # auto 读会自然回到 canonical。
+            self._refresh_enriched()
         if self._enriched_cache is None:
             if self._enriched_warming:
                 return pl.DataFrame(), None
@@ -1393,33 +1599,217 @@ class KlineRepository:
         if self._enriched_cache is None:
             return pl.DataFrame(), self._enriched_cache_date
         frame = self._enriched_cache
+        cache_date = self._enriched_cache_date
+        if phase == "canonical":
+            if canonical_latest is None:
+                return pl.DataFrame(), None
+            if cache_date is None or cache_date > canonical_latest:
+                frame = frame.filter(pl.col("date") <= canonical_latest)
+                cache_date = canonical_latest
         if symbols is not None:
             frame = frame.filter(pl.col("symbol").is_in(symbols))
-        return frame, self._enriched_cache_date
+        return frame, cache_date
 
-    def get_enriched_latest_asset(self, asset_type: str, refresh: bool = True) -> tuple[pl.DataFrame, date | None]:
+    def get_enriched_latest_asset(
+        self, asset_type: str, refresh: bool = True, phase: str = "auto",
+    ) -> tuple[pl.DataFrame, date | None]:
         """按资产类型返回最新 enriched 缓存。stock 保持旧缓存语义。
 
         refresh=False: 缓存冷时不触发同步 _refresh_etf_enriched(300 天 scan+compute)。
         供行情轮询线程使用 —— 避免在热路径上做重活阻塞股票行情/告警;缓存由 ETF 实时
         flush 焐热, 未焐热(无 ETF 实时数据)时返回空表, 本轮跳过 ETF 评估即可。
         """
+        from app.services.data_catalog import normalize_phase
+
+        phase = normalize_phase(phase)
         self._assert_daily_usable(asset_type)
         if asset_type == "stock":
-            return self.get_enriched_latest()
+            return self.get_enriched_latest(phase=phase)
+        if phase == "live":
+            return self.get_live_enriched_day(asset_type)
+        live_latest = self.live_enriched_latest_date(asset_type)
+        canonical_latest = self.canonical_enriched_latest_date(asset_type)
+        live_newer = live_latest is not None and (
+            canonical_latest is None or live_latest > canonical_latest
+        )
         if asset_type == "etf":
-            if self._etf_enriched_cache is None and refresh:
+            if (
+                phase == "canonical"
+                and canonical_latest is not None
+                and (
+                    self._etf_enriched_cache_from_live
+                    or self._etf_enriched_cache_date is None
+                    or self._etf_enriched_cache_date > canonical_latest
+                )
+            ):
+                self._refresh_etf_enriched(include_live=False)
+            if (
+                phase == "auto"
+                and canonical_latest is not None
+                and self._etf_enriched_cache_from_live
+                and (self._etf_enriched_cache_date is None or self._etf_enriched_cache_date <= canonical_latest)
+            ):
+                self._refresh_etf_enriched(include_live=False)
+            if (
+                self._etf_enriched_cache is None
+                or (
+                    live_newer
+                    and phase == "auto"
+                    and (
+                        self._etf_enriched_cache_date is None
+                        or self._etf_enriched_cache_date < live_latest
+                    )
+                )
+            ) and refresh:
                 self._refresh_etf_enriched()
             if self._etf_enriched_cache is None:
                 return pl.DataFrame(), self._etf_enriched_cache_date
-            return self._etf_enriched_cache, self._etf_enriched_cache_date
-        if asset_type == "index":
-            if self._index_enriched_cache is None and refresh:
+            frame, cache_date = self._etf_enriched_cache, self._etf_enriched_cache_date
+        elif asset_type == "index":
+            if (
+                phase == "canonical"
+                and canonical_latest is not None
+                and (
+                    self._index_enriched_cache_from_live
+                    or self._index_enriched_cache_date is None
+                    or self._index_enriched_cache_date > canonical_latest
+                )
+            ):
+                self._refresh_index_enriched(include_live=False)
+            if (
+                phase == "auto"
+                and canonical_latest is not None
+                and self._index_enriched_cache_from_live
+                and (self._index_enriched_cache_date is None or self._index_enriched_cache_date <= canonical_latest)
+            ):
+                self._refresh_index_enriched(include_live=False)
+            if (
+                self._index_enriched_cache is None
+                or (
+                    live_newer
+                    and phase == "auto"
+                    and (
+                        self._index_enriched_cache_date is None
+                        or self._index_enriched_cache_date < live_latest
+                    )
+                )
+            ) and refresh:
                 self._refresh_index_enriched()
             if self._index_enriched_cache is None:
                 return pl.DataFrame(), self._index_enriched_cache_date
-            return self._index_enriched_cache, self._index_enriched_cache_date
-        return pl.DataFrame(), None
+            frame, cache_date = self._index_enriched_cache, self._index_enriched_cache_date
+        else:
+            return pl.DataFrame(), None
+        if phase == "canonical":
+            if canonical_latest is None:
+                return pl.DataFrame(), None
+            if cache_date is None or cache_date > canonical_latest:
+                frame = frame.filter(pl.col("date") <= canonical_latest)
+                cache_date = canonical_latest
+        return frame, cache_date
+
+    # ---- live 读取 (auto 模式只在 canonical 未发布该日时使用) ----
+
+    def live_enriched_latest_date(self, asset_type: str = "stock") -> date | None:
+        """live enriched 表的最新分区日；不存在返回 None。"""
+        dirname = LIVE_ENRICHED_DIRNAME.get(asset_type)
+        if not dirname:
+            return None
+        base = self.store.data_dir / dirname
+        if not base.is_dir():
+            return None
+        latest: date | None = None
+        for entry in base.glob("date=*"):
+            if not entry.is_dir():
+                continue
+            try:
+                value = date.fromisoformat(entry.name[5:])
+            except ValueError:
+                continue
+            if latest is None or value > latest:
+                latest = value
+        return latest
+
+    def canonical_enriched_latest_date(self, asset_type: str = "stock") -> date | None:
+        dirname = enriched_dirname(asset_type)
+        base = self.store.data_dir / dirname
+        if not base.is_dir():
+            return None
+        latest: date | None = None
+        for entry in base.glob("date=*"):
+            if not entry.is_dir():
+                continue
+            try:
+                value = date.fromisoformat(entry.name[5:])
+            except ValueError:
+                continue
+            if latest is None or value > latest:
+                latest = value
+        return latest
+
+    def get_live_enriched_day(
+        self,
+        asset_type: str = "stock",
+        day: date | None = None,
+        symbols: list[str] | None = None,
+    ) -> tuple[pl.DataFrame, date | None]:
+        """读取 live enriched 单日分区；不触发指标重算，返回磁盘存储列。"""
+        dirname = LIVE_ENRICHED_DIRNAME.get(asset_type)
+        if not dirname:
+            return pl.DataFrame(), None
+        base = self.store.data_dir / dirname
+        if day is None:
+            day = self.live_enriched_latest_date(asset_type)
+        if day is None:
+            return pl.DataFrame(), None
+        path = base / f"date={day.isoformat()}" / "part.parquet"
+        if not path.exists():
+            return pl.DataFrame(), None
+        try:
+            df = pl.read_parquet(path)
+        except Exception as e:  # noqa: BLE001 — 坏分区由自检处理，读取降级
+            logger.warning("读取 live enriched 失败 %s: %s", path, e)
+            return pl.DataFrame(), None
+        if symbols is not None and not df.is_empty() and "symbol" in df.columns:
+            df = df.filter(pl.col("symbol").is_in(symbols))
+        return df, day
+
+    def get_live_enriched_range(
+        self,
+        asset_type: str,
+        start: date,
+        end: date,
+        symbols: list[str] | None = None,
+        columns: list[str] | None = None,
+    ) -> pl.DataFrame:
+        """读取 live enriched 区间；只返回 live 层已有分区。"""
+        dirname = LIVE_ENRICHED_DIRNAME.get(asset_type)
+        if not dirname:
+            return pl.DataFrame()
+        base = self.store.data_dir / dirname
+        files = [
+            str(p)
+            for p in sorted(base.glob("date=*/part.parquet"))
+            if _partition_day(p) is not None and start <= _partition_day(p) <= end  # type: ignore[operator]
+        ]
+        if not files:
+            return pl.DataFrame()
+        try:
+            lf = scan_enriched_parquet(files).filter(
+                (pl.col("date") >= start) & (pl.col("date") <= end)
+            )
+            if symbols is not None:
+                lf = lf.filter(pl.col("symbol").is_in(symbols))
+            names = lf.collect_schema().names()
+            sort_cols = [c for c in ("symbol", "date") if c in names]
+            if sort_cols:
+                lf = lf.sort(sort_cols)
+            if columns:
+                lf = lf.select([c for c in columns if c in names])
+            return guarded_collect(lf)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("live enriched 区间读取失败: %s", e)
+            return pl.DataFrame()
 
     def remember_prepared_daily(self, asset_type: str, frame: pl.DataFrame) -> None:
         """保留定向补齐的最新展示行，按已有 generation 验证有效性。"""
@@ -1708,6 +2098,7 @@ class KlineRepository:
         start: date,
         end: date,
         columns: list[str] | None = None,
+        include_live: bool = True,
     ) -> pl.DataFrame:
         """单股日K查询 — 从14列parquet读取后即时计算指标。"""
         from datetime import timedelta
@@ -1720,7 +2111,7 @@ class KlineRepository:
         if columns:
             df = self._scan_daily_symbol(symbol, start, end, columns)
             if not df.is_empty() and all(c in df.columns for c in columns):
-                cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end)
+                cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end) if include_live else (pl.DataFrame(), None)
                 if cached is not None and not cached.is_empty() and cache_date:
                     if start <= cache_date <= end:
                         cached_part = self._filter_cached(cached, symbol, columns)
@@ -1755,7 +2146,7 @@ class KlineRepository:
                 df = self._compute_enriched_range(df)
 
         # 尝试用缓存数据覆盖最新日 (盘中更准确)
-        cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end)
+        cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end) if include_live else (pl.DataFrame(), None)
         if not df.is_empty() and cached is not None and not cached.is_empty() and cache_date:
             if start <= cache_date <= end:
                 cached_part = self._filter_cached(cached, symbol, None)
@@ -1826,6 +2217,7 @@ class KlineRepository:
         start: date,
         end: date,
         columns: list[str] | None = None,
+        include_live: bool = True,
     ) -> pl.DataFrame:
         """指数日K查询 — 从独立指数 enriched parquet 读取后即时计算通用指标。"""
         from datetime import timedelta
@@ -1837,7 +2229,10 @@ class KlineRepository:
         if columns:
             df = self._scan_index_daily_symbol(symbol, start, end, columns)
             if not df.is_empty() and all(c in df.columns for c in columns):
-                return df
+                return (
+                    self._merge_live_enriched(df, "index", symbol, start, end, columns)
+                    if include_live else df
+                )
 
         warmup_start = start - timedelta(days=150)
         df = self._scan_index_daily_symbol(symbol, warmup_start, end, None)
@@ -1855,6 +2250,7 @@ class KlineRepository:
         start: date,
         end: date,
         columns: list[str] | None = None,
+        include_live: bool = True,
     ) -> pl.DataFrame:
         """ETF 日K查询 — 优先读独立 ETF enriched，兼容旧版 index enriched 中的 ETF。"""
         from datetime import timedelta
@@ -1865,7 +2261,10 @@ class KlineRepository:
         if columns:
             df = self._scan_etf_daily_symbol(symbol, start, end, columns)
             if not df.is_empty() and all(c in df.columns for c in columns):
-                return df
+                return (
+                    self._merge_live_enriched(df, "etf", symbol, start, end, columns)
+                    if include_live else df
+                )
 
         warmup_start = start - timedelta(days=150)
         df = self._scan_etf_daily_symbol(symbol, warmup_start, end, None)
@@ -1887,13 +2286,22 @@ class KlineRepository:
         start: date,
         end: date,
         columns: list[str] | None = None,
+        phase: str = "auto",
     ) -> pl.DataFrame:
+        from app.services.data_catalog import normalize_phase
+
+        phase = normalize_phase(phase)
+        if phase == "live":
+            return self.get_live_enriched_range(
+                asset_type, start, end, symbols=[symbol], columns=columns,
+            )
+        include_live = phase != "canonical"
         if asset_type == "stock":
-            return self.get_daily(symbol, start, end, columns)
+            return self.get_daily(symbol, start, end, columns, include_live=include_live)
         if asset_type == "index":
-            return self.get_index_daily(symbol, start, end, columns)
+            return self.get_index_daily(symbol, start, end, columns, include_live=include_live)
         if asset_type == "etf":
-            return self.get_etf_daily(symbol, start, end, columns)
+            return self.get_etf_daily(symbol, start, end, columns, include_live=include_live)
         return pl.DataFrame()
 
     def get_daily_closes(
@@ -1931,6 +2339,9 @@ class KlineRepository:
         """按资产类型选择分钟K parquet glob。ETF 分钟数据独立存储于 kline_etf_minute。"""
         return self._etf_minute_glob if asset_type == "etf" else self._minute_glob
 
+    def _live_minute_glob_for(self, asset_type: str) -> str:
+        return self._live_etf_minute_glob if asset_type == "etf" else self._live_minute_glob
+
     def _maybe_adjust_minute(self, df: pl.DataFrame, asset_type: str) -> pl.DataFrame:
         """原始基准标记开启时应用读取时复权投影 (services/minute_adjust 三层架构)。
 
@@ -1945,17 +2356,31 @@ class KlineRepository:
             logger.warning("分钟复权投影失败, 按原始数据返回: %s", e)
             return df
 
-    def _minute_partition_path(self, asset_type: str, trade_date: date) -> str | None:
-        """单日分钟K分区文件路径; 不存在 (含存量未迁移的旧 symbol= 分区) 返回 None。"""
+    def _minute_partition_path(
+        self, asset_type: str, trade_date: date, *, include_live: bool = True,
+    ) -> str | None:
+        """单日分钟K分区文件路径。
+
+        canonical 已发布该日 → 只读 canonical；未发布 → 回退 live。
+        这样盘中分钟可见，盘后正式数据一旦落盘 live 自动失效。
+        """
         base = self._minute_glob_for(asset_type).rsplit("/", 2)[0]
         p = f"{base}/date={trade_date.isoformat()}/part.parquet"
-        return p if Path(p).exists() else None
+        if Path(p).exists():
+            return p
+        if include_live:
+            live_base = self._live_minute_glob_for(asset_type).rsplit("/", 2)[0]
+            live = f"{live_base}/date={trade_date.isoformat()}/part.parquet"
+            if Path(live).exists():
+                return live
+        return None
 
     def get_minute(
         self,
         symbol: str,
         trade_date: date,
         asset_type: str = "stock",
+        include_live: bool = True,
     ) -> pl.DataFrame:
         """分钟K查询 — 优先直读当日分区文件 (免全树 footer IO), 分区缺失回退全树扫描。
 
@@ -1963,7 +2388,7 @@ class KlineRepository:
         本地分钟历史线性增长; 单日数据按约定完整落在 date= 分区内, 谓词不变。
         """
         try:
-            part = self._minute_partition_path(asset_type, trade_date)
+            part = self._minute_partition_path(asset_type, trade_date, include_live=include_live)
             source = part if part is not None else self._minute_glob_for(asset_type)
             df = guarded_collect(
                 pl.scan_parquet(source).filter(
@@ -1981,6 +2406,7 @@ class KlineRepository:
         symbols: list[str],
         trade_date: date,
         asset_type: str = "stock",
+        include_live: bool = True,
     ) -> pl.DataFrame:
         """批量分钟K查询 — 多 symbol 一次 scan, 优先直读当日分区文件。
 
@@ -1990,7 +2416,7 @@ class KlineRepository:
         if not symbols:
             return pl.DataFrame()
         try:
-            part = self._minute_partition_path(asset_type, trade_date)
+            part = self._minute_partition_path(asset_type, trade_date, include_live=include_live)
             source = part if part is not None else self._minute_glob_for(asset_type)
             df = guarded_collect(
                 pl.scan_parquet(source).filter(
@@ -2009,6 +2435,7 @@ class KlineRepository:
         start: date,
         end: date,
         asset_type: str = "stock",
+        include_live: bool = True,
     ) -> pl.DataFrame:
         """多 symbol × 日期范围的分钟K查询 (分钟K精确回测用)。
 
@@ -2019,6 +2446,13 @@ class KlineRepository:
             return pl.DataFrame()
         try:
             lf = pl.scan_parquet(self._minute_glob_for(asset_type))
+            if include_live:
+                live_glob = self._live_minute_glob_for(asset_type)
+                if any(Path(live_glob.rsplit("/", 2)[0]).glob("date=*/part.parquet")):
+                    live_lf = pl.scan_parquet(live_glob)
+                    lf = pl.concat([lf, live_lf], how="diagonal_relaxed").unique(
+                        subset=["symbol", "datetime"], keep="first",
+                    )
             available = set(lf.collect_schema().names())
             select_cols = [c for c in ["symbol", "datetime", "open", "high", "low", "close", "volume", "amount"] if c in available]
             df = guarded_collect(
@@ -2245,6 +2679,34 @@ class KlineRepository:
             logger.debug("ETF 日K查询跳过: %s", e)
             return pl.DataFrame()
 
+    def _merge_live_enriched(
+        self,
+        df: pl.DataFrame,
+        asset_type: str,
+        symbol: str,
+        start: date,
+        end: date,
+        columns: list[str] | None,
+    ) -> pl.DataFrame:
+        """把 live 中 canonical 尚未发布的日期补到结果里（canonical 同日优先）。"""
+        live = self.get_live_enriched_range(
+            asset_type, start, end, symbols=[symbol], columns=columns,
+        )
+        if live.is_empty():
+            return df
+        if not df.is_empty() and "date" in df.columns:
+            live = live.filter(~pl.col("date").is_in(df["date"].unique().to_list()))
+        if live.is_empty():
+            return df
+        if df.is_empty():
+            return live.sort(["date"]) if "date" in live.columns else live
+        common = [c for c in df.columns if c in live.columns]
+        if not common:
+            return df
+        return pl.concat(
+            [df.select(common), live.select(common)], how="diagonal_relaxed",
+        ).sort(["date"])
+
     def _merge_cached_and_scan(
         self,
         cached: pl.DataFrame,
@@ -2295,10 +2757,41 @@ class KlineRepository:
                 [symbol],
             )
             if row and row[0]:
-                return row[0] if isinstance(row[0], date) else date.fromisoformat(str(row[0]))
+                canonical = row[0] if isinstance(row[0], date) else date.fromisoformat(str(row[0]))
+            else:
+                canonical = None
         except duckdb.CatalogException:
-            pass
-        return None
+            canonical = None
+        live = self._latest_live_minute_date(asset_type, symbol=symbol)
+        return max((d for d in (canonical, live) if d is not None), default=None)
+
+    def _latest_live_minute_date(
+        self, asset_type: str = "stock", *, symbol: str | None = None,
+    ) -> date | None:
+        """live 分钟表最新分区日；只读目录名，不扫 parquet。"""
+        base = self.store.data_dir / ("kline_etf_minute_live" if asset_type == "etf" else "kline_minute_live")
+        if not base.is_dir():
+            return None
+        latest: date | None = None
+        for entry in base.glob("date=*"):
+            if not entry.is_dir():
+                continue
+            try:
+                value = date.fromisoformat(entry.name[5:])
+            except ValueError:
+                continue
+            if symbol is not None:
+                part = entry / "part.parquet"
+                if not part.exists():
+                    continue
+                try:
+                    if symbol not in set(pl.read_parquet(part, columns=["symbol"])["symbol"].to_list()):
+                        continue
+                except Exception:  # noqa: BLE001
+                    continue
+            if latest is None or value > latest:
+                latest = value
+        return latest
 
     def latest_minute_date_global(self) -> date | None:
         """全市场最近分钟K日期 (不分 symbol)。用于非交易日回退到上一交易日。"""
@@ -2307,9 +2800,13 @@ class KlineRepository:
                 "SELECT max(CAST(datetime AS DATE)) FROM kline_minute",
             )
             if row and row[0]:
-                return row[0] if isinstance(row[0], date) else date.fromisoformat(str(row[0]))
+                canonical = row[0] if isinstance(row[0], date) else date.fromisoformat(str(row[0]))
+            else:
+                canonical = None
         except Exception:  # noqa: BLE001
-            return None
+            canonical = None
+        live = self._latest_live_minute_date("stock")
+        return max((d for d in (canonical, live) if d is not None), default=None)
 
     def earliest_daily_date(self) -> date | None:
         """本地日K数据的最早日期。"""
@@ -2426,8 +2923,9 @@ class KlineRepository:
                 d = res[0]
                 return d if isinstance(d, date) else date.fromisoformat(str(d))
         except Exception:  # noqa: BLE001
-            return None
-        return None
+            pass
+        # 视图可能在空目录首次启动时未注册；目录名是同一事实的可靠来源。
+        return self.canonical_enriched_latest_date("stock")
 
     # ================================================================
     # 写入 (Pipeline / Sync)
@@ -2437,7 +2935,7 @@ class KlineRepository:
         """按日分区写入日K数据 (merge-upsert)。"""
         if df.is_empty():
             return
-        self._write_daily_partition(df, "kline_daily")
+        self._write_daily_partition(df, "kline_daily", writer="daily_pipeline")
 
     def append_enriched(self, df: pl.DataFrame) -> None:
         """按日分区写入 enriched 数据 (merge-upsert)。磁盘仅写入 14 列存储列。"""
@@ -2446,13 +2944,13 @@ class KlineRepository:
         from app.indicators.pipeline import ENRICHED_STORAGE_COLS
         storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
         df_storage = df.select(storage_cols)
-        self._write_daily_partition(df_storage, "kline_daily_enriched")
+        self._write_daily_partition(df_storage, "kline_daily_enriched", writer="daily_pipeline")
 
     def append_index_daily(self, df: pl.DataFrame) -> None:
         """按日分区写入指数日K数据 (merge-upsert)。"""
         if df.is_empty():
             return
-        self._write_daily_partition(df, "kline_index_daily")
+        self._write_daily_partition(df, "kline_index_daily", writer="index_pipeline")
 
     def append_index_enriched(self, df: pl.DataFrame) -> None:
         """按日分区写入指数 enriched 数据。磁盘仅写入通用基础行情窄表。"""
@@ -2461,13 +2959,13 @@ class KlineRepository:
         from app.indicators.pipeline import ENRICHED_STORAGE_COLS
         storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
         df_storage = df.select(storage_cols)
-        self._write_daily_partition(df_storage, "kline_index_enriched")
+        self._write_daily_partition(df_storage, "kline_index_enriched", writer="index_pipeline")
 
     def append_etf_daily(self, df: pl.DataFrame) -> None:
         """按日分区写入 ETF 日K数据 (merge-upsert)。"""
         if df.is_empty():
             return
-        self._write_daily_partition(df, "kline_etf_daily")
+        self._write_daily_partition(df, "kline_etf_daily", writer="etf_daily_pipeline")
 
     def append_etf_enriched(self, df: pl.DataFrame) -> None:
         """按日分区写入 ETF enriched 数据。磁盘仅写入基础行情窄表。"""
@@ -2476,7 +2974,7 @@ class KlineRepository:
         from app.indicators.pipeline import ENRICHED_STORAGE_COLS
         storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
         df_storage = df.select(storage_cols)
-        self._write_daily_partition(df_storage, "kline_etf_enriched")
+        self._write_daily_partition(df_storage, "kline_etf_enriched", writer="etf_daily_pipeline")
 
     def append_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
         """按资产类型写入日K；stock/index 保持旧目录兼容。"""
@@ -2486,6 +2984,24 @@ class KlineRepository:
             self.append_index_daily(df)
         elif asset_type == "etf":
             self.append_etf_daily(df)
+
+    def append_live_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
+        """盘中日K merge-upsert 到 live 表；不触碰 canonical。"""
+        if df.is_empty() or "date" not in df.columns:
+            return
+        table = LIVE_DAILY_DIRNAME.get(asset_type)
+        if not table:
+            return
+        self._write_daily_partition(df, table)
+
+    def append_live_enriched_asset(self, asset_type: str, df: pl.DataFrame) -> None:
+        """盘中 enriched merge-upsert 到 live 表；不触碰 canonical。"""
+        if df.is_empty() or "date" not in df.columns:
+            return
+        table = LIVE_ENRICHED_DIRNAME.get(asset_type)
+        if not table:
+            return
+        self._write_daily_partition(df, table)
 
     def replace_daily_rows(
         self, asset_type: str, day: date, incoming: pl.DataFrame, *,
@@ -2805,8 +3321,19 @@ class KlineRepository:
             logger.warning("读取现有分区失败, 本跳过覆盖守卫 %s: %s", out, e)
             return None
 
-    def _write_daily_partition(self, df: pl.DataFrame, table: str) -> None:
-        """按 date 分区写入 parquet，每个日期一个文件，支持 merge-upsert。"""
+    def _write_daily_partition(
+        self,
+        df: pl.DataFrame,
+        table: str,
+        *,
+        writer: str | None = None,
+    ) -> None:
+        """按 date 分区写入 parquet，每个日期一个文件，支持 merge-upsert。
+
+        `writer` 用于 canonical 单写者守卫；省略时按 registry owner 处理，
+        仅为历史调用兼容，新增 canonical 写入口必须显式传入。
+        """
+        _assert_writer(table, writer or owner_of(table))
         if table in TABLES:
             df = normalize_frame(table, df)
         base = self.store.data_dir / table
@@ -2924,14 +3451,13 @@ class KlineRepository:
                 raise
 
     def merge_live_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
-        """按 symbol 合并当天指定资产日K分区。用于少量自选实时，不覆盖全市场。"""
+        """按 symbol 合并当天 live 日K分区。用于少量自选实时，不覆盖全市场。
+
+        盘中数据只写 `*_live`；canonical 由盘后 owner 发布，发布后 live 对该日失效。
+        """
         if df.is_empty() or "date" not in df.columns:
             return
-        table = {
-            "stock": "kline_daily",
-            "index": "kline_index_daily",
-            "etf": "kline_etf_daily",
-        }.get(asset_type)
+        table = LIVE_DAILY_DIRNAME.get(asset_type)
         if not table:
             return
         df = normalize_frame(table, df)
@@ -2961,18 +3487,18 @@ class KlineRepository:
         return df.join(metadata, on="symbol", how="left")
 
     def merge_live_enriched_asset(self, asset_type: str, df: pl.DataFrame) -> None:
-        """按 symbol 合并当天 enriched 分区和内存缓存。用于少量自选实时。"""
+        """按 symbol 合并当天 live enriched 分区和内存缓存。用于少量自选实时。"""
         if df.is_empty() or "date" not in df.columns:
             return
         dt = df["date"][0]
         if asset_type == "stock":
-            table = "kline_daily_enriched"
+            table = "kline_daily_enriched_live"
             existing_cache = self._enriched_cache if self._enriched_cache_date == dt else pl.DataFrame()
         elif asset_type == "etf":
-            table = "kline_etf_enriched"
+            table = "kline_etf_enriched_live"
             existing_cache = self._etf_enriched_cache if self._etf_enriched_cache_date == dt else pl.DataFrame()
         elif asset_type == "index":
-            table = "kline_index_enriched"
+            table = "kline_index_enriched_live"
             existing_cache = self._index_enriched_cache if self._index_enriched_cache_date == dt else pl.DataFrame()
         else:
             return
@@ -2992,44 +3518,42 @@ class KlineRepository:
         ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
         out = base / f"date={ds}" / "part.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
-        publication = (
-            EnrichedPublication(self.store.data_dir, asset_type, recover=True)
-            if asset_type in {"stock", "etf"}
-            else None
-        )
-        self._optimistic_upsert_partition(out, df_storage, publication)
+        # live 写入不推进 canonical generation：它不改变已发布事实，只补当日缺口。
+        self._optimistic_upsert_partition(out, df_storage, None)
 
         if asset_type == "stock":
             self._enriched_cache = merged_cache
+            self._enriched_cache_from_live = True
             self._enriched_cache_date = dt
         elif asset_type == "etf":
             self._etf_enriched_cache = merged_cache
+            self._etf_enriched_cache_from_live = True
             self._etf_enriched_cache_date = dt
         elif asset_type == "index":
             self._index_enriched_cache = merged_cache
+            self._index_enriched_cache_from_live = True
             self._index_enriched_cache_date = dt
 
     def flush_live_daily(self, df: pl.DataFrame) -> None:
-        """覆写当天 kline_daily 分区 (实时行情落盘, 非merge)。"""
+        """覆写当天 live 日K分区 (实时行情落盘, 非merge)。"""
         if df.is_empty() or "date" not in df.columns:
             return
         self.flush_live_daily_asset("stock", df)
 
     def flush_live_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
-        """覆写当天指定资产日K分区 (实时行情落盘, 非merge)。
+        """覆写当天指定资产 live 日K分区 (实时行情落盘, 非merge)。
 
         这是**整分区替换**, 唯一会"少一只就真少一只"的日K写路径 (merge-upsert 的
         `append_*_daily` 不会)。2026-11-04 `kline_etf_daily` 从 2176 只掉到 2109 只
         且丢了 source 列, 就是这个语义造成的 —— 所以这里加写入前的品种守卫:
         新帧若比现存分区少超过容差, 拒绝覆写并告警, 保住更全的那份。
+
+        2026-11-07 起目标改为 `*_live`：盘中不再覆盖 canonical，盘后正式数据
+        由 daily_pipeline / index_sync 发布。
         """
         if df.is_empty() or "date" not in df.columns:
             return
-        table = {
-            "stock": "kline_daily",
-            "index": "kline_index_daily",
-            "etf": "kline_etf_daily",
-        }.get(asset_type)
+        table = LIVE_DAILY_DIRNAME.get(asset_type)
         if not table:
             return
         df = normalize_frame(table, df)
@@ -3056,24 +3580,24 @@ class KlineRepository:
             self._atomic_write_parquet(df_sorted, out)
 
     def flush_live_enriched(self, df: pl.DataFrame) -> None:
-        """覆写当天 kline_daily_enriched 分区 (实时 enriched 落盘, 非merge)。
+        """覆写当天 live enriched 分区 (实时 enriched 落盘, 非merge)。
 
         内存缓存保留完整指标列供各服务使用，磁盘仅写入 14 列存储列。
         """
         self.flush_live_enriched_asset("stock", df)
 
     def flush_live_enriched_asset(self, asset_type: str, df: pl.DataFrame) -> None:
-        """覆写当天指定资产 enriched 分区 (实时 enriched 落盘, 非merge)。"""
+        """覆写当天指定资产 live enriched 分区 (实时 enriched 落盘, 非merge)。"""
         if df.is_empty() or "date" not in df.columns:
             return
         dt = df["date"][0]
         cache_df = self._with_instrument_metadata(asset_type, df).sort(["symbol"])
         if asset_type == "stock":
-            table = "kline_daily_enriched"
+            table = "kline_daily_enriched_live"
         elif asset_type == "etf":
-            table = "kline_etf_enriched"
+            table = "kline_etf_enriched_live"
         elif asset_type == "index":
-            table = "kline_index_enriched"
+            table = "kline_index_enriched_live"
         else:
             return
 
@@ -3086,11 +3610,8 @@ class KlineRepository:
         ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
         out = base / f"date={ds}" / "part.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
-        publication = (
-            EnrichedPublication(self.store.data_dir, asset_type, recover=True)
-            if asset_type in {"stock", "etf"}
-            else None
-        )
+        # live 写入不推进 canonical generation。
+        publication = None
         # 覆写语义: 读旧内容只为跳过无变化的写, 读在锁外 (误判最多造成一次
         # 冗余覆写, 不影响正确性); 锁内只做替换 + commit。
         existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
@@ -3099,10 +3620,13 @@ class KlineRepository:
 
         if asset_type == "stock":
             self._enriched_cache = cache_df
+            self._enriched_cache_from_live = True
             self._enriched_cache_date = dt
         elif asset_type == "etf":
             self._etf_enriched_cache = cache_df
+            self._etf_enriched_cache_from_live = True
             self._etf_enriched_cache_date = dt
         elif asset_type == "index":
             self._index_enriched_cache = cache_df
+            self._index_enriched_cache_from_live = True
             self._index_enriched_cache_date = dt

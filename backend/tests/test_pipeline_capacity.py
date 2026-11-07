@@ -114,7 +114,11 @@ def test_cache_refresh_queues_and_can_nest_in_pipeline(capacity, monkeypatch):
     store, limiter = capacity
     repo = object.__new__(KlineRepository)
     calls = []
-    monkeypatch.setattr(repo, "_refresh_enriched_impl", lambda: calls.append(limiter.in_use))
+    monkeypatch.setattr(
+        repo,
+        "_refresh_enriched_impl",
+        lambda **_kwargs: calls.append(limiter.in_use),
+    )
     assert limiter.acquire("normal", timeout=0)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(repo._refresh_enriched)

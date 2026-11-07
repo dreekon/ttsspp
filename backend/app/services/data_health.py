@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -81,6 +81,68 @@ def freshness_health(latest: date | None, target: date) -> dict:
     return {"latest_date": latest.isoformat(), "lag_days": lag, "status": status}
 
 
+def freshness_state(
+    latest: date | None,
+    target: date,
+    *,
+    data_dir: Path | None = None,
+    cadence: str = "daily",
+) -> dict:
+    """按交易日历区分 fresh/late/stale/no_update_expected。
+
+    `no_update_expected` 只在「目标日本身不是交易日」时出现，避免周末/节假日
+    把正常停更误报成数据事故。日历不可用时退化为自然日判断。
+    """
+    from app.services import trading_calendar
+
+    if latest is None:
+        return {"latest_date": None, "lag_days": None, "state": "stale", "status": "red"}
+    if latest >= target:
+        return {"latest_date": latest.isoformat(), "lag_days": 0, "state": "fresh", "status": "green"}
+
+    if data_dir is not None and cadence == "daily":
+        try:
+            is_open = trading_calendar.is_trading_day(target, Path(data_dir))
+            if is_open is not None:
+                reference = target
+                if is_open is False:
+                    reference = (
+                        trading_calendar.previous_trading_day(
+                            target, Path(data_dir), include_self=True,
+                        )
+                        or target
+                    )
+                if latest >= reference:
+                    state = "fresh" if reference == target else "no_update_expected"
+                    return {
+                        "latest_date": latest.isoformat(),
+                        "lag_days": (target - latest).days,
+                        "state": state,
+                        "status": "green",
+                    }
+                # 用缺失的交易日数判断 late/stale，避免周末/长假把滞后自然日放大。
+                missing = trading_calendar.trading_days(
+                    latest + timedelta(days=1), reference, Path(data_dir),
+                )
+                if missing:
+                    lag = len(missing)
+                    state = "late" if lag <= 1 else "stale"
+                    status = "yellow" if state == "late" else "red"
+                    return {
+                        "latest_date": latest.isoformat(),
+                        "lag_days": (target - latest).days,
+                        "state": state,
+                        "status": status,
+                    }
+        except Exception:  # noqa: BLE001 — 日历异常不能把健康检查整体打挂
+            pass
+
+    lag = (target - latest).days
+    state = "late" if lag <= 1 else "stale"
+    status = "yellow" if state == "late" else "red"
+    return {"latest_date": latest.isoformat(), "lag_days": lag, "state": state, "status": status}
+
+
 def symbol_boundary_health(
     left_name: str,
     left: set[str],
@@ -101,6 +163,115 @@ def symbol_boundary_health(
         "left_only_symbols": only_left[:20],
         "right_only_symbols": only_right[:20],
         "ok": ok,
+    }
+
+
+def daily_minute_cross_check(
+    daily: pl.DataFrame,
+    minute: pl.DataFrame,
+    *,
+    tolerance: float = 0.02,
+    limit: int = 20,
+) -> dict:
+    """日K 与分钟K 的勾稽检查（纯函数，不做 IO）。
+
+    - 分钟末根 close 应等于日K close；
+    - 分钟 volume/amount 汇总应等于日K 同口径字段。
+
+    只对两侧都存在的 `(symbol, date)` 做比较；单位疑似差 100 倍时单独标记，
+    方便定位「股/手」混用，而不是简单判成数值错误。
+    """
+    minute_columns = {"symbol", "datetime", "close", "volume", "amount"}
+    if daily.is_empty() or minute.is_empty() or not minute_columns.issubset(minute.columns):
+        return {"ok": True, "checked": 0, "mismatches": [], "unit_suspects": []}
+    if not {"symbol", "date", "close"}.issubset(daily.columns):
+        return {"ok": True, "checked": 0, "mismatches": [], "unit_suspects": []}
+
+    minute_day = minute.with_columns(pl.col("datetime").dt.date().alias("date"))
+    agg = minute_day.group_by(["symbol", "date"]).agg(
+        pl.col("close").sort_by(pl.col("datetime")).last().alias("minute_close"),
+        pl.col("volume").sum().alias("minute_volume"),
+        pl.col("amount").sum().alias("minute_amount"),
+        pl.len().alias("minute_bars"),
+    )
+    daily_cols = [
+        name for name in ("symbol", "date", "close", "volume", "amount")
+        if name in daily.columns
+    ]
+    joined = daily.select(daily_cols).join(agg, on=["symbol", "date"], how="inner")
+    if joined.is_empty():
+        return {"ok": True, "checked": 0, "mismatches": [], "unit_suspects": []}
+
+    def _relative(actual: str, expected: str) -> pl.Expr:
+        denominator = pl.col(expected).abs().clip(lower_bound=1e-9)
+        return ((pl.col(actual) - pl.col(expected)).abs() / denominator)
+
+    def _ratio(actual: str, expected: str) -> pl.Expr:
+        return pl.col(actual) / pl.col(expected).abs().clip(lower_bound=1e-9)
+
+    checked = joined.with_columns(
+        _relative("minute_close", "close").alias("close_diff"),
+    )
+    if "volume" in joined.columns:
+        checked = checked.with_columns(
+            _relative("minute_volume", "volume").alias("volume_diff"),
+            _ratio("minute_volume", "volume").alias("volume_ratio"),
+        )
+    else:
+        checked = checked.with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("volume_diff"),
+            pl.lit(None, dtype=pl.Float64).alias("volume_ratio"),
+        )
+    if "amount" in joined.columns:
+        checked = checked.with_columns(
+            _relative("minute_amount", "amount").alias("amount_diff"),
+            _ratio("minute_amount", "amount").alias("amount_ratio"),
+        )
+    else:
+        checked = checked.with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("amount_diff"),
+            pl.lit(None, dtype=pl.Float64).alias("amount_ratio"),
+        )
+
+    def _unit_suspect(ratio: float | None) -> bool:
+        if ratio is None:
+            return False
+        return 0.009 <= ratio <= 0.011 or 90.0 <= ratio <= 110.0
+
+    rows = checked.sort(["symbol", "date"]).to_dicts()
+    mismatches: list[dict] = []
+    unit_suspects: list[dict] = []
+    for row in rows:
+        volume_bad = row["volume_diff"] is not None and row["volume_diff"] > tolerance
+        amount_bad = row["amount_diff"] is not None and row["amount_diff"] > tolerance
+        close_bad = row["close_diff"] is not None and row["close_diff"] > tolerance
+        suspect = _unit_suspect(row.get("volume_ratio")) or _unit_suspect(
+            row.get("amount_ratio")
+        )
+        item = {
+            "symbol": row["symbol"],
+            "date": str(row["date"]),
+            "close_diff": round(row["close_diff"], 6),
+            "volume_diff": (
+                round(row["volume_diff"], 6) if row["volume_diff"] is not None else None
+            ),
+            "amount_diff": (
+                round(row["amount_diff"], 6) if row["amount_diff"] is not None else None
+            ),
+            "minute_bars": row["minute_bars"],
+        }
+        if close_bad or volume_bad or amount_bad:
+            mismatches.append(item)
+            if suspect:
+                unit_suspects.append(item)
+
+    return {
+        "ok": not mismatches,
+        "checked": len(rows),
+        "mismatch_count": len(mismatches),
+        "unit_suspect_count": len(unit_suspects),
+        "mismatches": mismatches[:limit],
+        "unit_suspects": unit_suspects[:limit],
     }
 
 
@@ -224,7 +395,7 @@ def _family_health(data_dir: Path, family: str, target: date) -> dict:
     symbols = _partition_symbols(data_dir, daily, day) if day else set()
     covered_symbols = symbols & expected
     coverage = coverage_health(len(covered_symbols), len(expected))
-    freshness = freshness_health(daily_day, target)
+    freshness = freshness_state(daily_day, target, data_dir=data_dir)
 
     issues: list[dict] = []
     if day:

@@ -50,6 +50,7 @@ def pull(repo, symbols: list[str], *, asset_type: str, start: datetime, end: dat
     provider = kline_sync._selected_minute_provider_name()
     source = kline_sync.preferences.data_source_stamp()
     folder = root / ("kline_etf_minute" if asset_type == "etf" else "kline_minute")
+    live_folder = root / ("kline_etf_minute_live" if asset_type == "etf" else "kline_minute_live")
     partition = folder / f"date={start.date()}"
     local_version = tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size)
                           for p in sorted(partition.glob("*.parquet")))
@@ -68,8 +69,21 @@ def pull(repo, symbols: list[str], *, asset_type: str, start: datetime, end: dat
             raise WorkBusyError("分钟数据源或价格基准已变化，请重新加载")
         if not frame.is_empty():
             try:
+                from app.market_time import cn_today
+
+                if "datetime" in frame.columns:
+                    today = cn_today()
+                    past = frame.filter(pl.col("datetime").dt.date() < today)
+                    live = frame.filter(pl.col("datetime").dt.date() >= today)
+                else:
+                    # 兼容只有 symbol/close 的降级帧：无法判定日期，按盘中数据落 live。
+                    past = pl.DataFrame()
+                    live = frame
                 with repo._write_lock:
-                    kline_sync._write_minute_partition(frame, folder)
+                    if not past.is_empty():
+                        kline_sync._write_minute_partition(past, folder)
+                    if not live.is_empty():
+                        kline_sync._write_minute_partition(live, live_folder)
                 if on_updated:
                     on_updated("minute")
             except Exception:  # noqa: BLE001 -- persistence must preserve live/local fallback

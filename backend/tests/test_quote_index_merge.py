@@ -16,11 +16,11 @@ def _enriched_row(symbol: str, close: float, dt: date) -> dict:
 
 
 def test_merge_live_enriched_preserves_full_index_partition(tmp_path):
-    """盘后管道 flush 写入全量指数后, 实时 merge 部分指数不丢已有数据。"""
+    """盘中写满 live 全量后, 实时 merge 部分指数不丢已有数据; canonical 不受影响。"""
     repo = KlineRepository(DataStore(tmp_path))
     dt = date(2026, 7, 28)
 
-    # 模拟盘后管道: flush 写入全量 3 只指数
+    # 盘中: live 分区写入全量 3 只指数
     full_df = pl.DataFrame([
         _enriched_row("000001.SH", 3000.0, dt),
         _enriched_row("399001.SZ", 10000.0, dt),
@@ -35,7 +35,7 @@ def test_merge_live_enriched_preserves_full_index_partition(tmp_path):
     repo.merge_live_enriched_asset("index", partial_df)
 
     # 验证: 分区文件仍有 3 只指数, 000001.SH 价格已更新, 其他指数未丢失
-    out = tmp_path / "kline_index_enriched" / f"date={dt.isoformat()}" / "part.parquet"
+    out = tmp_path / "kline_index_enriched_live" / f"date={dt.isoformat()}" / "part.parquet"
     result = pl.read_parquet(out)
     assert len(result) == 3, f"merge 后分区应有 3 只指数, 实际 {len(result)}"
 
@@ -47,10 +47,11 @@ def test_merge_live_enriched_preserves_full_index_partition(tmp_path):
 
     cyb = result.filter(pl.col("symbol") == "399006.SZ")
     assert cyb["close"][0] == 2000.0, "399006.SZ 不应被 merge 覆盖"
+    assert not (tmp_path / "kline_index_enriched" / f"date={dt.isoformat()}").exists()
 
 
 def test_merge_live_daily_preserves_full_index_partition(tmp_path):
-    """日K merge 同样不截断全量分区。"""
+    """日K live merge 同样不截断分区; canonical 不被盘中写入。"""
     repo = KlineRepository(DataStore(tmp_path))
     dt = date(2026, 7, 28)
 
@@ -72,10 +73,11 @@ def test_merge_live_daily_preserves_full_index_partition(tmp_path):
     ])
     repo.merge_live_daily_asset("index", partial_df)
 
-    out = tmp_path / "kline_index_daily" / f"date={dt.isoformat()}" / "part.parquet"
+    out = tmp_path / "kline_index_daily_live" / f"date={dt.isoformat()}" / "part.parquet"
     result = pl.read_parquet(out)
     assert len(result) == 3, f"merge 后分区应有 3 只指数, 实际 {len(result)}"
     assert result.filter(pl.col("symbol") == "000001.SH")["close"][0] == 3001.0
+    assert not (tmp_path / "kline_index_daily" / f"date={dt.isoformat()}").exists()
 
 
 def test_index_live_write_without_monitor_rules(monkeypatch) -> None:

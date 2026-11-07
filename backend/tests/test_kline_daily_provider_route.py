@@ -22,7 +22,10 @@ def test_daily_metadata_carries_asset_type_without_rounding_prices(monkeypatch, 
     from app.services import daily_bootstrap
 
     frame = pl.DataFrame({"date": [DAY], "open": [0.751], "high": [0.828], "low": [0.747], "close": [0.827]})
-    repo = SimpleNamespace(resolve_asset_type=lambda symbol: asset_type, get_daily_asset=lambda *args: frame if has_rows else pl.DataFrame())
+    repo = SimpleNamespace(
+        resolve_asset_type=lambda symbol: asset_type,
+        get_daily_asset=lambda *_args, **_kwargs: frame if has_rows else pl.DataFrame(),
+    )
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)), headers={})
     monkeypatch.setattr(api, "_get_stock_info", lambda *args: {})
     monkeypatch.setattr(api, "_get_asset_info", lambda *args: {})
@@ -44,7 +47,7 @@ def route(monkeypatch, tmp_path):
     })
     repo = KlineRepository(DataStore(tmp_path))
     repo.save_etf_instruments(pl.DataFrame({"symbol": [ETF], "name": ["test"]}))
-    monkeypatch.setattr(repo, "get_daily_asset", lambda *a: pl.DataFrame())
+    monkeypatch.setattr(repo, "get_daily_asset", lambda *a, **k: pl.DataFrame())
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo, capabilities=CapabilitySet())), headers={})
     calls = []
 

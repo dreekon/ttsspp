@@ -29,7 +29,7 @@ def sample(tmp_path, monkeypatch):
     output = []
     repo = SimpleNamespace(
         store=SimpleNamespace(data_dir=tmp_path),
-        get_enriched_latest_asset=lambda _: (today, TODAY),
+        get_enriched_latest_asset=lambda *_args, **_kwargs: (today, TODAY),
         flush_live_enriched_asset=lambda asset, df: output.append(df),
         merge_live_enriched_asset=lambda asset, df: output.append(df),
     )

@@ -74,14 +74,17 @@ def test_etf_written_to_etf_table_not_stock(tmp_path, monkeypatch):
     assert r["ok"] is True
     assert r["symbols"]["etf"] == 2
 
-    etf_dir = tmp_path / "kline_etf_minute" / "date=2026-10-23" / "part.parquet"
-    assert etf_dir.exists(), "ETF 分钟未写入 kline_etf_minute"
+    etf_dir = tmp_path / "kline_etf_minute_live" / "date=2026-10-23" / "part.parquet"
+    assert etf_dir.exists(), "ETF 分钟未写入 kline_etf_minute_live"
     etf_df = pl.read_parquet(etf_dir)
     assert sorted(etf_df["symbol"].to_list()) == sorted(etf)
 
-    stock_dir = tmp_path / "kline_minute" / "date=2026-10-23" / "part.parquet"
+    stock_dir = tmp_path / "kline_minute_live" / "date=2026-10-23" / "part.parquet"
     stock_df = pl.read_parquet(stock_dir)
     assert "510300.SH" not in stock_df["symbol"].to_list(), "ETF 泄漏进股票表"
+    assert not (tmp_path / "kline_minute" / "date=2026-10-23" / "part.parquet").exists(), (
+        "盘中分钟K 不得写 canonical"
+    )
 
 
 def test_buffer_etf_member_is_reclassified(tmp_path, monkeypatch):
@@ -128,7 +131,7 @@ def test_stock_pool_does_not_depend_on_realtime_buffer(tmp_path, monkeypatch):
 
     assert r["ok"] is True
     assert r["symbols"]["stock"] == 2, "实时关闭时股票池仍应为维表全量"
-    stock_dir = tmp_path / "kline_minute" / "date=2026-10-23" / "part.parquet"
+    stock_dir = tmp_path / "kline_minute_live" / "date=2026-10-23" / "part.parquet"
     assert stock_dir.exists(), "实时关闭时股票分钟K 未落盘"
     assert sorted(pl.read_parquet(stock_dir)["symbol"].to_list()) == ["000001.SZ", "600519.SH"]
 

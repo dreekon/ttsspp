@@ -357,7 +357,7 @@ class MinuteRefreshService:
             # 且会共用同一 tmp 文件交错损坏。实测增量轮落盘 ~10ms, 锁占用可忽略。
             with self._repo._write_lock:
                 written = kline_sync._write_minute_partition(
-                    df, self._repo.store.data_dir / "kline_minute",
+                    df, self._repo.store.data_dir / "kline_minute_live",
                 )
             write_ms = (time.perf_counter() - write_started) * 1000
 

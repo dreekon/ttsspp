@@ -57,7 +57,7 @@ class _StubRepo:
         self.store = SimpleNamespace(data_dir=data_dir)
         self.flushed: dict[str, pl.DataFrame] = {}
 
-    def get_enriched_latest_asset(self, asset_type: str):
+    def get_enriched_latest_asset(self, asset_type: str, *, phase: str = "auto"):
         return pl.DataFrame(), None
 
     def flush_live_enriched_asset(self, asset_type: str, df: pl.DataFrame) -> None:

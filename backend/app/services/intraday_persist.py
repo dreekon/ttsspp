@@ -61,8 +61,11 @@ _SOURCE_GTIMG_AGG = "gtimg_agg"
 #   repository._minute_glob_for / latest_minute_date 按 asset_type 选表,
 #   读取端点 /api/kline/minute 用 resolve_asset_type() 分流。
 # ETF 分钟若写进 kline_minute, 读侧按 asset_type="etf" 去 kline_etf_minute 查不到。
-_MINUTE_TABLE_STOCK = "kline_minute"
-_MINUTE_TABLE_ETF = "kline_etf_minute"
+#
+# 2026-11-07 起盘中只写 live 表：canonical 由盘后 LGDB 回补/官方同步发布，
+# canonical 一旦有该日分区，读取端自动忽略 live，避免盘中快照覆盖正式数据。
+_MINUTE_TABLE_STOCK = "kline_minute_live"
+_MINUTE_TABLE_ETF = "kline_etf_minute_live"
 
 
 def _persist_schema_frame(rows: list[dict]) -> pl.DataFrame:
@@ -121,7 +124,9 @@ _ETF_ENRICHED_COLS = [
 _ENRICHED_WARMUP_DAYS = 150
 
 
-def _build_etf_enriched_daily(repo, trade_date) -> pl.DataFrame | None:
+def _build_etf_enriched_daily(
+    repo, trade_date, today_daily: pl.DataFrame | None = None,
+) -> pl.DataFrame | None:
     """当日 ETF 日K → enriched 当日分区 (12 列, 与 kline_etf_enriched 既有 schema 一致)。
 
     为什么需要: 读取端点 `/api/kline/daily` 对 ETF 走 `get_etf_daily`,
@@ -137,22 +142,39 @@ def _build_etf_enriched_daily(repo, trade_date) -> pl.DataFrame | None:
     from app.indicators.pipeline import compute_enriched
 
     base = repo.store.data_dir / "kline_etf_daily"
-    if not base.is_dir():
-        return None
+    live_base = repo.store.data_dir / "kline_etf_daily_live"
     # 取最近 _ENRICHED_WARMUP_DAYS 个分区做 warmup (ma60 等长周期指标需要)
-    dirs = sorted(p for p in base.glob("date=*") if p.is_dir())[-_ENRICHED_WARMUP_DAYS:]
     frames: list[pl.DataFrame] = []
-    for d in dirs:
-        part = d / "part.parquet"
-        if not part.exists():
+    # live 先、当日聚其次、canonical 最后；keep="last" 让 canonical 同日胜出。
+    for root in (live_base,):
+        if not root.is_dir():
             continue
-        try:
-            frames.append(pl.read_parquet(part))
-        except Exception:  # noqa: BLE001 — 单个坏分区不阻断
-            continue
+        dirs = sorted(p for p in root.glob("date=*") if p.is_dir())[-_ENRICHED_WARMUP_DAYS:]
+        for d in dirs:
+            part = d / "part.parquet"
+            if not part.exists():
+                continue
+            try:
+                frames.append(pl.read_parquet(part))
+            except Exception:  # noqa: BLE001 — 单个坏分区不阻断
+                continue
+    if today_daily is not None and not today_daily.is_empty():
+        frames.append(today_daily)
+    if base.is_dir():
+        dirs = sorted(p for p in base.glob("date=*") if p.is_dir())[-_ENRICHED_WARMUP_DAYS:]
+        for d in dirs:
+            part = d / "part.parquet"
+            if not part.exists():
+                continue
+            try:
+                frames.append(pl.read_parquet(part))
+            except Exception:  # noqa: BLE001 — 单个坏分区不阻断
+                continue
     if not frames:
         return None
-    hist = pl.concat(frames, how="diagonal_relaxed")
+    hist = pl.concat(frames, how="diagonal_relaxed").unique(
+        subset=["symbol", "date"], keep="last",
+    )
     enr = compute_enriched(hist, factors=None, instruments=None)
     # quote_ts: 盘中快照时间戳(ms)。compute_enriched 不产出该列, 由写入方补。
     import time as _time
@@ -307,23 +329,23 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
         logger.info("ETF gtimg 落盘: rows=%d symbols=%d written=%d failed=%d",
                     df.height, df["symbol"].n_unique(), written, len(etf_failed))
 
-        # ── ④ 当日分钟聚合 → kline_etf_daily 当日分区 ──────────────
+        # ── ④ 当日分钟聚合 → kline_etf_daily_live 当日分区 ─────────
         # ETF 当日日K 原本无写入路径 (quote_service 的 etf 分支是死代码, 见
         # _aggregate_minute_to_daily docstring)。这里用已落盘的分钟数据聚合,
         # 让交易期间的 ETF 日K 与股票一样实时可用; 次日被 daily_pipeline 覆盖为官方口径。
         try:
             daily_df = _aggregate_minute_to_daily(df, trade_date)
             if not daily_df.is_empty():
-                repo.append_etf_daily(daily_df)
+                repo.append_live_daily_asset("etf", daily_df)
                 source_stat["etf_daily_agg"] = int(daily_df.height)
-                logger.info("ETF 当日日K聚合落盘: rows=%d symbols=%d (次日由 daily_pipeline 覆盖为官方口径)",
+                logger.info("ETF 当日日K聚合落 live: rows=%d symbols=%d (盘后由 daily_pipeline 发布 canonical)",
                             daily_df.height, daily_df["symbol"].n_unique())
                 # 同步生成 enriched —— 读取端点扫的是 kline_etf_enriched, 只写 raw 页面读不到
-                enr_df = _build_etf_enriched_daily(repo, trade_date)
+                enr_df = _build_etf_enriched_daily(repo, trade_date, daily_df)
                 if enr_df is not None and not enr_df.is_empty():
-                    repo.append_etf_enriched(enr_df)
+                    repo.append_live_enriched_asset("etf", enr_df)
                     source_stat["etf_enriched_agg"] = int(enr_df.height)
-                    logger.info("ETF 当日 enriched 聚合落盘: rows=%d symbols=%d",
+                    logger.info("ETF 当日 enriched 聚合落 live: rows=%d symbols=%d",
                                 enr_df.height, enr_df["symbol"].n_unique())
         except Exception as e:  # noqa: BLE001 — 聚合失败不影响分钟主链路
             logger.warning("ETF 当日日K/enriched 聚合失败: %s", e)

@@ -601,9 +601,11 @@ def _realtime_snapshot_records() -> list[dict]:
 
 
 def sync_daily_by_quotes(repo: KlineRepository) -> int:
-    """用实时行情接口拉全市场当日数据,覆写 kline_daily 今天分区。
+    """用实时行情接口拉全市场当日数据, merge-upsert 到 kline_daily 今天分区。
 
     一个请求覆盖 ~5500 只股票,比 batch K-line 快几个数量级。
+    这是盘后管道路径 (canonical owner = daily_pipeline)，不是盘中实时轮询；
+    盘中轮询只写 kline_daily_live。
     返回写入的行数。
     """
     records = _realtime_snapshot_records()
@@ -623,8 +625,8 @@ def sync_daily_by_quotes(repo: KlineRepository) -> int:
     # 过滤停牌 (open/high 为 0; close 可能被填充为前收盘价, 不能用全零判断)
     daily_df = filter_halt_days(daily_df)
 
-    repo.flush_live_daily(daily_df)
-    logger.info("sync_daily_by_quotes: %d symbols flushed for %s", daily_df.height, today)
+    repo.append_daily(daily_df)
+    logger.info("sync_daily_by_quotes: %d symbols merged for %s", daily_df.height, today)
     return daily_df.height
 
 

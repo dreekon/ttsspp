@@ -2086,9 +2086,9 @@ class QuoteService:
             # ---- 尝试增量路径 ----
             live_agg = self._repo.get_live_agg() if asset_type == "stock" else pl.DataFrame()
             prev_enriched, prev_date = (
-                self._repo.get_enriched_latest()
+                self._repo.get_enriched_latest(phase="canonical")
                 if asset_type == "stock"
-                else self._repo.get_enriched_latest_asset(asset_type)
+                else self._repo.get_enriched_latest_asset(asset_type, phase="canonical")
             )
 
             use_incremental = (

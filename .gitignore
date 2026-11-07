@@ -135,3 +135,6 @@ scripts/trading/**/.ruff_cache/
 
 # 协议变更工作文档 (含贡献者个人信息, 自述不入库 — CONTRIBUTING §8/§14.4)
 relicensing/
+
+# pytest 里 MagicMock 的 data_dir 会落地成该目录（测试垃圾，不入库）
+backend/MagicMock/

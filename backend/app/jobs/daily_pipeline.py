@@ -1625,6 +1625,30 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         replace_existing=True,
     )
 
+    # live 分层生命周期: 热保留 5 个交易日, 之后归档 30 天, 再删除。
+    # canonical 不受影响；失败只告警，不阻断盘后主链路。
+    def _prune_live_partitions():
+        from app.services.live_retention import run_retention
+
+        try:
+            result = run_retention(repo.store.data_dir, dry_run=False)
+            if result["archived"] or result["deleted"]:
+                logger.info(
+                    "live retention: archived=%d deleted=%d skipped=%d cutoff=%s",
+                    result["archived"], result["deleted"],
+                    result["skipped"], result["hot_cutoff"],
+                )
+        except Exception as e:  # noqa: BLE001 — 清理失败不得影响行情/管道
+            logger.warning("live retention failed (保留原数据): %s", e)
+
+    scheduler.add_job(
+        _prune_live_partitions,
+        trigger=CronTrigger(hour=3, minute=30, timezone="Asia/Shanghai"),
+        id="live_retention",
+        misfire_grace_time=3600,
+        replace_existing=True,
+    )
+
     # 周期性能力重探: 付费 Key 中途过期/续费无需重启即可被发现。
     # 只热更新 app.state.capabilities(API 端点、盘后管道 _pipeline_then_refresh 均读它);
     # 档位变化记 WARNING, 让「Key 失效」在日志/前端可见, 不再静默按旧档位打 403 端点。

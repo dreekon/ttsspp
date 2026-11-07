@@ -496,6 +496,7 @@ def get_daily(
     start_date: Optional[str] = Query(None, description="起始日期 YYYY-MM-DD, 优先于 days"),
     end_date: Optional[str] = Query(None, description="截止日期 YYYY-MM-DD, 默认今天"),
     ext_columns: Optional[str] = Query(None, description="逗号分隔的 ext 列: config_id.field_name"),
+    phase: str = Query("auto", pattern="^(auto|canonical|live)$", description="auto/canonical/live"),
 ):
     """读取本地 enriched 表中某只股票的日 K。
 
@@ -520,9 +521,19 @@ def get_daily(
     stock_name = stock_info.get("name")
 
     # 从 enriched 表读取 (已含前复权 OHLCV + 技术指标 + 信号); ETF/指数走独立存储
-    df = repo.get_daily_asset(asset_type, symbol, start, end)
+    df = repo.get_daily_asset(asset_type, symbol, start, end, phase=phase)
 
     if df.is_empty():
+        if phase == "live":
+            return _gzip_payload(
+                request,
+                {
+                    "symbol": symbol, "asset_type": asset_type, "name": stock_name,
+                    "stock_info": stock_info, "rows": [], "source": "live",
+                    **_phase_metadata(phase, [], live_used=False),
+                },
+                pref_key="daily_batch_compress",
+            )
         from app.services import daily_bootstrap
         from app.tickflow.capabilities import CapabilitySet
 
@@ -550,9 +561,18 @@ def get_daily(
             (pl.col("symbol") == symbol) & pl.col("date").is_between(start, end),
         ).sort("date").to_dicts()
         # 即使 live 模式也尝试追加实时蜡烛
-        if end >= cn_today():
-            rows = _maybe_inject_live_candle(request, symbol, rows, asset_type)
-        resp = {"symbol": symbol, "asset_type": asset_type, "name": stock_name, "stock_info": stock_info, "rows": rows, "source": "live"}
+        if (
+            end >= cn_today()
+            and phase != "canonical"
+            and not (phase == "auto" and _canonical_has_today(request, asset_type))
+        ):
+            rows = _maybe_inject_live_candle(request, symbol, rows, asset_type, phase=phase)
+        live_used = any(r.get("is_live") for r in rows)
+        resp = {
+            "symbol": symbol, "asset_type": asset_type, "name": stock_name,
+            "stock_info": stock_info, "rows": rows, "source": "live",
+            **_phase_metadata(phase, rows, live_used=live_used),
+        }
         return _gzip_payload(
             request,
             _attach_ext(resp, repo, symbol, ext_columns),
@@ -562,10 +582,20 @@ def get_daily(
     rows = df.to_dicts()
 
     # 追加/覆盖今日实时蜡烛
-    if end >= cn_today():
-        rows = _maybe_inject_live_candle(request, symbol, rows, asset_type)
+    if (
+        end >= cn_today()
+        and phase != "canonical"
+        and not (phase == "auto" and _canonical_has_today(request, asset_type))
+    ):
+        rows = _maybe_inject_live_candle(request, symbol, rows, asset_type, phase=phase)
 
-    resp = {"symbol": symbol, "asset_type": asset_type, "name": stock_name, "stock_info": stock_info, "rows": rows, "source": "enriched"}
+    live_used = any(r.get("is_live") for r in rows)
+    resp = {
+        "symbol": symbol, "asset_type": asset_type, "name": stock_name,
+        "stock_info": stock_info, "rows": rows,
+        "source": "enriched+live" if live_used else "enriched",
+        **_phase_metadata(phase, rows, live_used=live_used),
+    }
     return _gzip_payload(
         request,
         _attach_ext(resp, repo, symbol, ext_columns),
@@ -619,18 +649,29 @@ def _latest_live_candle(
     asset_type: str = "stock",
     *,
     refresh_asset: bool = True,
+    phase: str = "auto",
 ) -> dict | None:
     """从内存缓存读取单只标的的当日实时 enriched 行。"""
 
+    import polars as pl
+
     if asset_type == "stock":
         qs = getattr(request.app.state, "quote_service", None)
-        if not qs:
-            return None
-        df_today, enriched_date = qs.get_enriched_today()
+        if qs:
+            df_today, enriched_date = qs.get_enriched_today()
+        else:
+            df_today, enriched_date = pl.DataFrame(), None
+        if df_today.is_empty():
+            # 进程刚重启、实时内存缓存尚未预热时，从 live 分区恢复当日行。
+            getter = getattr(request.app.state.repo, "get_live_enriched_day", None)
+            df_today, enriched_date = getter("stock") if getter else (pl.DataFrame(), None)
     elif asset_type in {"etf", "index"}:
-        df_today, enriched_date = request.app.state.repo.get_enriched_latest_asset(
-            asset_type, refresh=refresh_asset,
-        )
+        getter = getattr(request.app.state.repo, "get_live_enriched_day", None)
+        df_today, enriched_date = getter(asset_type) if getter else (pl.DataFrame(), None)
+        if df_today.is_empty() and phase != "live":
+            df_today, enriched_date = request.app.state.repo.get_enriched_latest_asset(
+                asset_type, refresh=refresh_asset,
+            )
     else:
         return None
     if df_today.is_empty():
@@ -644,7 +685,6 @@ def _latest_live_candle(
         return None
 
     # 查找该 symbol 的实时 enriched 行
-    import polars as pl
     try:
         q = df_today.filter(pl.col("symbol") == symbol).to_dicts()
         if not q:
@@ -690,9 +730,16 @@ def _latest_live_candle(
     return live_row
 
 
-def _maybe_inject_live_candle(request: Request, symbol: str, rows: list[dict], asset_type: str = "stock") -> list[dict]:
+def _maybe_inject_live_candle(
+    request: Request,
+    symbol: str,
+    rows: list[dict],
+    asset_type: str = "stock",
+    *,
+    phase: str = "auto",
+) -> list[dict]:
     """如果有当日实时 enriched 数据, 用实时数据生成今日蜡烛并追加/覆盖。"""
-    live_row = _latest_live_candle(request, symbol, asset_type)
+    live_row = _latest_live_candle(request, symbol, asset_type, phase=phase)
     if live_row is None:
         return rows
 
@@ -710,20 +757,56 @@ def _maybe_inject_live_candle(request: Request, symbol: str, rows: list[dict], a
     return rows
 
 
+def _canonical_has_today(request: Request, asset_type: str) -> bool:
+    """canonical 已发布当日分区时，auto 读不再注入 live 蜡烛。"""
+    getter = getattr(request.app.state.repo, "canonical_enriched_latest_date", None)
+    if getter is None:
+        return False
+    latest = getter(asset_type)
+    return latest is not None and latest >= cn_today()
+
+
+def _phase_metadata(phase: str, rows: list[dict], *, live_used: bool) -> dict:
+    """日K响应的数据阶段元信息；不改变既有 `source` 字段语义。"""
+    dates = [str(r.get("date")) for r in rows if r.get("date")]
+    as_of = max(dates) if dates else None
+    today = cn_today().isoformat()
+    is_final = phase == "canonical" or (
+        not live_used and as_of is not None and as_of < today
+    )
+    flags: list[str] = []
+    if live_used or (as_of is not None and as_of >= today):
+        flags.append("intraday_provisional")
+    if phase == "live" and not rows:
+        flags.append("live_empty")
+    return {
+        "phase": phase,
+        "as_of": as_of,
+        "is_final": is_final,
+        "quality_flags": flags,
+        "live_used": live_used,
+    }
+
+
 @router.get("/daily/latest")
 def get_daily_latest(
     request: Request,
     symbol: str = Query(..., description="标的代码,如 000001.SZ"),
+    phase: str = Query("auto", pattern="^(auto|canonical|live)$", description="auto/canonical/live"),
 ):
     """返回内存中的当日单行 K 线, 供详情页实时增量更新。"""
     repo = request.app.state.repo
     asset_type = repo.resolve_asset_type(symbol)
-    row = _latest_live_candle(request, symbol, asset_type, refresh_asset=False)
+    row = (
+        _latest_live_candle(request, symbol, asset_type, refresh_asset=False, phase=phase)
+        if phase != "canonical" else None
+    )
     return {
         "symbol": symbol,
         "asset_type": asset_type,
         "row": row,
         "source": "live" if row is not None else "none",
+        **_phase_metadata(phase, [row] if row else [], live_used=row is not None),
     }
 
 

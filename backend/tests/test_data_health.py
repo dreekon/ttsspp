@@ -144,3 +144,131 @@ def test_health_snapshot_flags_schema_drift(tmp_path):
     assert report["schema_ok"] is False
     assert "kline_daily" in report["schema_drift"]
     assert report["status"] == "red"
+
+
+def test_freshness_state_distinguishes_fresh_late_stale(monkeypatch, tmp_path):
+    from app.services import trading_calendar
+
+    monkeypatch.setattr(trading_calendar, "is_trading_day", lambda _day, _path: True)
+    monkeypatch.setattr(
+        trading_calendar,
+        "trading_days",
+        lambda start, end, _path: [
+            day for day in (date(2026, 11, 7), date(2026, 11, 8), date(2026, 11, 9))
+            if start <= day <= end
+        ],
+    )
+
+    fresh = data_health.freshness_state(DAY, DAY, data_dir=tmp_path)
+    late = data_health.freshness_state(DAY, date(2026, 11, 7), data_dir=tmp_path)
+    stale = data_health.freshness_state(DAY, date(2026, 11, 9), data_dir=tmp_path)
+
+    assert fresh["state"] == "fresh" and fresh["status"] == "green"
+    assert late["state"] == "late" and late["status"] == "yellow"
+    assert stale["state"] == "stale" and stale["status"] == "red"
+
+
+def test_freshness_state_skips_non_trading_target(monkeypatch, tmp_path):
+    from app.services import trading_calendar
+
+    monkeypatch.setattr(trading_calendar, "is_trading_day", lambda _day, _path: False)
+    monkeypatch.setattr(
+        trading_calendar,
+        "previous_trading_day",
+        lambda _day, _path, **_kwargs: DAY,
+    )
+
+    out = data_health.freshness_state(DAY, date(2026, 11, 7), data_dir=tmp_path)
+
+    assert out["state"] == "no_update_expected"
+    assert out["status"] == "green"
+
+
+def test_freshness_state_flags_stale_even_when_target_is_weekend(monkeypatch, tmp_path):
+    from app.services import trading_calendar
+
+    monkeypatch.setattr(trading_calendar, "is_trading_day", lambda _day, _path: False)
+    monkeypatch.setattr(
+        trading_calendar,
+        "previous_trading_day",
+        lambda _day, _path, **_kwargs: date(2026, 11, 6),
+    )
+    monkeypatch.setattr(
+        trading_calendar,
+        "trading_days",
+        lambda _start, _end, _path: [date(2026, 11, 6)],
+    )
+
+    out = data_health.freshness_state(
+        date(2026, 11, 5), date(2026, 11, 7), data_dir=tmp_path
+    )
+
+    assert out["state"] == "late"
+    assert out["status"] == "yellow"
+
+
+def test_freshness_state_falls_back_when_calendar_raises(monkeypatch, tmp_path):
+    from app.services import trading_calendar
+
+    def _boom(_day, _path):
+        raise RuntimeError("calendar unavailable")
+
+    monkeypatch.setattr(trading_calendar, "is_trading_day", _boom)
+
+    out = data_health.freshness_state(DAY, date(2026, 11, 8), data_dir=tmp_path)
+
+    assert out["state"] == "stale"
+    assert out["status"] == "red"
+
+
+def _minute(symbol: str, closes: list[float], volumes: list[float]) -> pl.DataFrame:
+    from datetime import datetime
+
+    return pl.DataFrame(
+        {
+            "symbol": [symbol] * len(closes),
+            "datetime": [
+                datetime(2026, 11, 6, 9, 30 + index) for index in range(len(closes))
+            ],
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": volumes,
+            "amount": [
+                close * volume for close, volume in zip(closes, volumes, strict=True)
+            ],
+            "source": ["gtimg"] * len(closes),
+        }
+    )
+
+
+def test_daily_minute_cross_check_passes_on_matching_aggregate():
+    daily = _daily(["600000.SH"]).with_columns(
+        pl.lit(1.1).alias("close"),
+        pl.lit(300.0).alias("volume"),
+        pl.lit(320.0).alias("amount"),
+    )
+    minute = _minute("600000.SH", [1.0, 1.1], [100.0, 200.0])
+
+    out = data_health.daily_minute_cross_check(daily, minute)
+
+    assert out["ok"] is True
+    assert out["checked"] == 1
+    assert out["mismatch_count"] == 0
+
+
+def test_daily_minute_cross_check_flags_unit_mismatch():
+    daily = _daily(["600000.SH"]).with_columns(
+        pl.lit(1.1).alias("close"),
+        pl.lit(300.0).alias("volume"),
+        pl.lit(320.0).alias("amount"),
+    )
+    minute = _minute("600000.SH", [1.0, 1.1], [10000.0, 20000.0])
+
+    out = data_health.daily_minute_cross_check(daily, minute)
+
+    assert out["ok"] is False
+    assert out["mismatch_count"] == 1
+    assert out["unit_suspect_count"] == 1
+    assert out["unit_suspects"][0]["symbol"] == "600000.SH"

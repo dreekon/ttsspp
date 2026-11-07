@@ -65,7 +65,7 @@ class _DetailRepo:
             }
         )
 
-    def get_daily_asset(self, asset_type, symbol, start, end, columns=None):
+    def get_daily_asset(self, asset_type, symbol, start, end, columns=None, phase="auto"):
         frame = pl.DataFrame(
             {
                 "symbol": [_SYMBOL] * 30,

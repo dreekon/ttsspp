@@ -130,7 +130,7 @@ def test_flush_live_rejects_shrunken_overwrite(tmp_path):
 
     from app.tickflow.repository import KlineRepository
 
-    table = "kline_etf_daily"
+    table = "kline_etf_daily_live"
     syms = [f"{510000 + i:06d}.SH" for i in range(50)]
     _write(tmp_path, table, D1, syms)
 
@@ -156,7 +156,7 @@ def test_flush_live_allows_complete_overwrite(tmp_path):
 
     from app.tickflow.repository import KlineRepository
 
-    table = "kline_etf_daily"
+    table = "kline_etf_daily_live"
     syms = [f"{510000 + i:06d}.SH" for i in range(50)]
     _write(tmp_path, table, D1, syms)
 

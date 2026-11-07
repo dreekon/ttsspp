@@ -146,7 +146,8 @@ def test_flush_live_enriched_asset_index_updates_cache(repo):
     cached, dt = repo.get_enriched_latest_asset("index", refresh=False)
     assert str(dt) == "2026-07-25"
     assert cached["close"].to_list() == [3005.0]
-    assert (repo.store.data_dir / "kline_index_enriched" / "date=2026-07-25" / "part.parquet").exists()
+    assert (repo.store.data_dir / "kline_index_enriched_live" / "date=2026-07-25" / "part.parquet").exists()
+    assert not (repo.store.data_dir / "kline_index_enriched" / "date=2026-07-25" / "part.parquet").exists()
 
 
 def _merge_row(symbol, close):
