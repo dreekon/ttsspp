@@ -181,24 +181,31 @@ def audit(manifest: dict, baseline: str) -> dict:
         if path not in new_modules:
             warnings.append(f"新增文件未登记 new_modules（不影响合并，但清单不完整）: {path}")
 
-    # baseline == HEAD 表示「刚记录完、还没有新改动」，此时每条登记项都必然
-    # 无差异。逐条报 WARN 会把 66 条噪音淹没真正的信号，改为一条汇总提示。
-    baseline_is_head = _git("rev-parse", baseline).strip() == _git("rev-parse", "HEAD").strip()
+    # 「条目与 baseline 无差异」只在对照**外部上游**时才是信号（说明上游把这个
+    # 分叉吸收了）。当 baseline 是我们自己的祖先提交时，每条登记项本来就该无
+    # 差异 —— 逐条报 WARN 只会用 66 条噪音淹没真正的 FAIL。
+    baseline_sha = _git("rev-parse", baseline).strip()
+    head_sha = _git("rev-parse", "HEAD").strip()
+    baseline_is_own_ancestor = baseline_sha == head_sha or subprocess.run(
+        ["git", "merge-base", "--is-ancestor", baseline_sha, head_sha],
+        cwd=ROOT,
+        capture_output=True,
+    ).returncode == 0
     stale_entries: list[str] = []
     for path in sorted(core):
         if not (ROOT / path).exists():
             failures.append(f"清单登记的官方文件不存在: {path}")
         elif path not in modified_core:
             stale_entries.append(path)
-    if stale_entries and not baseline_is_head:
+    if stale_entries and not baseline_is_own_ancestor:
         for path in stale_entries:
             warnings.append(
                 f"清单条目与 baseline 无差异（上游可能已吸收，或 baseline 已更新）: {path}"
             )
     elif stale_entries:
         warnings.append(
-            f"baseline 就是当前 HEAD，{len(stale_entries)} 条 core_patches 无差异属预期；"
-            "下次升级请用 --baseline <上游 commit> 对照"
+            f"baseline 是本仓库祖先提交，{len(stale_entries)} 条 core_patches 相对它无差异属预期；"
+            "对照上游请用 --baseline <上游 commit>"
         )
     for path in sorted(new_modules):
         if not (ROOT / path).exists():
@@ -217,7 +224,7 @@ def audit(manifest: dict, baseline: str) -> dict:
         "head": head,
         "modified_core": len(modified_core),
         "local_new_core": len(local_new_core),
-        "baseline_is_head": baseline_is_head,
+        "baseline_is_own_ancestor": baseline_is_own_ancestor,
         "declared_core": len(core),
         "new_modules": len(new_modules),
         "failures": failures,
