@@ -1382,3 +1382,59 @@ def test_preferences_parallel_saves_do_not_lose_each_other(tmp_path, monkeypatch
     final = prefs.load()
     assert final["minute_batch_compress"] is False
     assert final["daily_batch_compress"] is False
+
+
+def _run_minute_sync_with_window(monkeypatch, tmp_path, *, intraday: bool):
+    expected_df = _mock_minute_df()
+    mock_provider = MagicMock()
+    mock_provider.get_minute.return_value = expected_df
+    _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
+
+    monkeypatch.setattr(kline_sync, "_cleanup_null_datetime_minute", lambda repo: None)
+    monkeypatch.setattr(kline_sync, "_migrate_symbol_to_date_partition", lambda repo: None)
+    monkeypatch.setattr(kline_sync, "_latest_minute_datetime", lambda repo, asset_type="stock": None)
+    monkeypatch.setattr(kline_sync, "resolve_limit", lambda *a, **kw: MagicMock(batch=100, rpm=30))
+    monkeypatch.setattr(kline_sync.preferences, "get_minute_sync_segment_days", lambda: 20)
+    monkeypatch.setattr(kline_sync, "in_intraday_write_window", lambda: intraday)
+    monkeypatch.setattr(kline_sync, "cn_today", lambda: datetime(2026, 1, 15).date())
+
+    calls: list[tuple[int, str]] = []
+
+    def write_spy(df, minute_dir):
+        calls.append((df.height, Path(minute_dir).name))
+        return df.height
+
+    monkeypatch.setattr(kline_sync, "_write_minute_partition", write_spy)
+
+    mock_repo = MagicMock()
+    mock_repo.store.data_dir = tmp_path
+    mock_repo.db.execute = MagicMock()
+    written = kline_sync.sync_and_persist_minute(["600519.SH"], mock_repo, MagicMock())
+    return written, calls
+
+
+def test_minute_sync_intraday_today_goes_to_live(monkeypatch, tmp_path):
+    written, calls = _run_minute_sync_with_window(monkeypatch, tmp_path, intraday=True)
+
+    assert written == 1
+    assert calls == [(1, "kline_minute_live")]
+    assert not (tmp_path / "kline_minute").exists()
+
+
+def test_minute_sync_after_close_goes_to_canonical(monkeypatch, tmp_path):
+    written, calls = _run_minute_sync_with_window(monkeypatch, tmp_path, intraday=False)
+
+    assert written == 1
+    assert calls == [(1, "kline_minute")]
+    assert not (tmp_path / "kline_minute_live").exists()
+
+
+def test_write_minute_partition_drops_null_datetime(tmp_path):
+    from app.services.kline_sync import _write_minute_partition
+
+    df = _mock_minute_df().with_columns(pl.lit(None, dtype=pl.Datetime).alias("datetime"))
+
+    written = _write_minute_partition(df, tmp_path / "kline_minute")
+
+    assert written == 0
+    assert not (tmp_path / "kline_minute" / "date=None").exists()

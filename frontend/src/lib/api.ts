@@ -325,13 +325,23 @@ export interface KlineDailyResponse {
   stock_info?: { name?: string; total_shares?: number; float_shares?: number; ext?: Record<string, unknown> }
   rows: KlineRow[]
   source?: string
+  phase?: 'auto' | 'canonical' | 'live'
+  as_of?: string | null
+  is_final?: boolean
+  quality_flags?: string[]
+  live_used?: boolean
 }
 
 export interface KlineDailyLatestResponse {
   symbol: string
   asset_type?: 'stock' | 'etf' | 'index'
   row: KlineRow | null
-  source: 'live' | 'none'
+  source: 'live' | 'enriched' | 'none'
+  phase?: 'auto' | 'canonical' | 'live'
+  as_of?: string | null
+  is_final?: boolean
+  quality_flags?: string[]
+  live_used?: boolean
 }
 
 // ===== Watchlist =====

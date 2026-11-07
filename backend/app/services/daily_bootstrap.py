@@ -7,7 +7,7 @@ from datetime import date, datetime, time, timedelta
 import polars as pl
 
 from app.indicators.pipeline import compute_enriched
-from app.market_time import CN_TZ
+from app.market_time import CN_TZ, cn_today, in_intraday_write_window
 from app.services import kline_sync
 from app.services.data_integrity import invalid_daily_rows
 from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError, shared_heavy_job_limiter
@@ -18,7 +18,10 @@ _work = SharedWork("daily.prepare", max_pending=32, max_entries=128,
                    max_bytes=32 * 1024 * 1024, size_of=lambda frame: frame.estimated_size())
 
 
-def ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end: date, *, on_updated=None) -> pl.DataFrame:
+def ensure_history(
+    repo, capset, symbol: str, asset_type: str, start: date, end: date, *,
+    on_updated=None, phase: str = "auto",
+) -> pl.DataFrame:
     # 默认详情与自选共用至少一年窗口，指标有足够预热且不会各自重复补同一标的。
     fetch_start = min(start, end - timedelta(days=365))
     source = kline_sync.preferences.data_source_stamp()
@@ -28,7 +31,9 @@ def ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end:
 
     def run():
         with shared_heavy_job_limiter.slot("normal", timeout=30):
-            frame = _ensure_history(repo, capset, symbol, asset_type, fetch_start, end, source)
+            frame = _ensure_history(
+                repo, capset, symbol, asset_type, fetch_start, end, source, phase=phase,
+            )
             if not frame.is_empty() and on_updated:
                 on_updated("daily")
             return frame
@@ -39,9 +44,12 @@ def ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end:
     return frame.filter(pl.col("date").is_between(start, end)) if not frame.is_empty() else frame
 
 
-def _ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end: date, source: tuple) -> pl.DataFrame:
+def _ensure_history(
+    repo, capset, symbol: str, asset_type: str, start: date, end: date,
+    source: tuple, *, phase: str = "auto",
+) -> pl.DataFrame:
     """先读本地；缺数才取源，完整取数且校验成功后写入原有资产目录。"""
-    local = repo.get_daily_asset(asset_type, symbol, start, end)
+    local = repo.get_daily_asset(asset_type, symbol, start, end, phase=phase)
     if not local.is_empty():
         repo.remember_prepared_daily(asset_type, local)
         return local
@@ -60,7 +68,7 @@ def _ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end
     if raw.is_empty():
         return raw
     # 网络请求期间实时行情或其他同步可能已补上该标的，优先复用最新本地结果。
-    current = repo.get_daily_asset(asset_type, symbol, start, end)
+    current = repo.get_daily_asset(asset_type, symbol, start, end, phase=phase)
     if not current.is_empty():
         repo.remember_prepared_daily(asset_type, current)
         return current
@@ -73,8 +81,23 @@ def _ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end
         return enriched
     if source != kline_sync.preferences.data_source_stamp():
         raise WorkBusyError("数据源配置已变化，请重新补齐")
-    repo.append_daily_asset(asset_type, raw)
-    repo.append_enriched_asset(asset_type, enriched)
+    # 盘中取到的当日行只能落 live；canonical 只接收已收盘定版的历史日期。
+    # 读接口触发的补齐同样遵守这条边界，避免半截当日 K 线污染 canonical。
+    today = cn_today()
+    if in_intraday_write_window():
+        canonical_raw = raw.filter(pl.col("date") < today)
+        canonical_enriched = enriched.filter(pl.col("date") < today)
+        live_raw = raw.filter(pl.col("date") == today)
+        live_enriched = enriched.filter(pl.col("date") == today)
+    else:
+        canonical_raw, canonical_enriched = raw, enriched
+        live_raw = live_enriched = pl.DataFrame()
+    if not canonical_raw.is_empty():
+        repo.append_daily_asset(asset_type, canonical_raw)
+        repo.append_enriched_asset(asset_type, canonical_enriched)
+    if not live_raw.is_empty():
+        repo.append_live_daily_asset(asset_type, live_raw)
+        repo.append_live_enriched_asset(asset_type, live_enriched)
     daily_table = {"stock": "kline_daily", "etf": "kline_etf_daily", "index": "kline_index_daily"}[asset_type]
     enriched_table = {"stock": "kline_enriched", "etf": "kline_etf_enriched", "index": "kline_index_enriched"}[asset_type]
     enriched_folder = "kline_daily_enriched" if asset_type == "stock" else enriched_table

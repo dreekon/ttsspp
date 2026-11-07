@@ -41,6 +41,19 @@ def _mk_instruments(root: Path, rows: list[tuple[str, str]]) -> None:
     }).write_parquet(p / "instruments.parquet")
 
 
+def _mk_live_daily(root: Path, day: date, rows: list[tuple[str, float, float, float]]) -> None:
+    """写一个 kline_daily_live 分区（盘中 quote_service 的唯一写入目标）。"""
+    p = root / "kline_daily_live" / f"date={day.isoformat()}"
+    p.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": [r[0] for r in rows],
+        "open": [r[1] for r in rows],
+        "close": [r[2] for r in rows],
+        "volume": [r[3] for r in rows],
+        "date": [day] * len(rows),
+    }).write_parquet(p / "part.parquet")
+
+
 @pytest.fixture
 def data_dir(tmp_path: Path) -> Path:
     """昨收 10.0 / 今日开盘 11.0 → 高开 +10%; 另一只平开。"""
@@ -135,6 +148,29 @@ def test_gap_pct_calculation(data_dir: Path) -> None:
     """昨收 10.0 → 今开 11.0 = +10%。"""
     now = datetime(2026, 11, 3, 9, 26, tzinfo=TZ)
     r = a.build_snapshot(data_dir, now=now, force=True)
+    assert r["state"] == "ok"
+    rows = {x["symbol"]: x for x in r["top"]}
+    assert rows["600000.SH"]["gap_pct"] == 10.0
+
+
+def test_reads_live_partition_when_canonical_not_yet_published(tmp_path: Path) -> None:
+    """盘中 canonical 尚未发布当日分区时，必须回退读 kline_daily_live。"""
+    prev = date(2026, 11, 2)
+    today = date(2026, 11, 3)
+    _mk_daily(tmp_path, prev, [
+        ("600000.SH", 9.8, 10.0, 1000.0),
+        ("600001.SH", 5.0, 5.0, 2000.0),
+    ])
+    _mk_live_daily(tmp_path, today, [
+        ("600000.SH", 11.0, 11.0, 5000.0),
+        ("600001.SH", 5.0, 5.0, 100.0),
+    ])
+    _mk_instruments(tmp_path, [("600000.SH", "浦发银行"), ("600001.SH", "邯郸钢铁")])
+
+    r = a.build_snapshot(
+        tmp_path, now=datetime(2026, 11, 3, 9, 26, tzinfo=TZ), force=True,
+    )
+
     assert r["state"] == "ok"
     rows = {x["symbol"]: x for x in r["top"]}
     assert rows["600000.SH"]["gap_pct"] == 10.0

@@ -22,7 +22,7 @@ import polars as pl
 
 from app.data_providers.base import AssetType, ProviderRequestError
 from app.indicators.pipeline import filter_halt_days
-from app.market_time import CN_TZ, cn_now, cn_today
+from app.market_time import CN_TZ, cn_now, cn_today, in_intraday_write_window
 from app.services import minute_adjust, preferences
 from app.services.shared_work import SharedWork, WorkBusyError
 from app.tickflow.capabilities import Cap, CapabilitySet
@@ -1128,6 +1128,12 @@ def _write_minute_partition(df: pl.DataFrame, minute_dir) -> int:
     """
     if df.is_empty():
         return 0
+    if "datetime" not in df.columns:
+        return 0
+    # 无 datetime 的降级帧不能落盘：partition_by 会产生 date=None 垃圾分区。
+    df = df.filter(pl.col("datetime").is_not_null())
+    if df.is_empty():
+        return 0
     df = _align_minute_columns(df)
     df = df.with_columns(pl.col("datetime").dt.date().alias("_trade_date"))
     written = 0
@@ -2003,6 +2009,7 @@ def sync_and_persist_minute(
         raise ValueError("分钟落库同步仅支持股票和 ETF")
 
     minute_table = "kline_etf_minute" if asset_type == "etf" else "kline_minute"
+    live_minute_table = "kline_etf_minute_live" if asset_type == "etf" else "kline_minute_live"
     source_stamp = preferences.data_source_stamp()
     minute_provider = _selected_minute_provider_name()
     # 自定义源的能力和请求失败时都 fail-closed；共享能力集可能包含第三方源增补。
@@ -2065,15 +2072,34 @@ def sync_and_persist_minute(
     # 流式落盘: 每段拉完立即写盘, 内存峰值 = 单段 (而非全量)。
     # 全量攒内存曾导致 1 年全市场分钟 K OOM 卡死 (3 亿行 / 数十 GB)。
     minute_dir = repo.store.data_dir / minute_table
+    live_minute_dir = repo.store.data_dir / live_minute_table
     written_box = [0]  # list 闭包, 绕过 Python 闭包外层赋值
 
     def _persist(seg_df: pl.DataFrame) -> None:
         if source_stamp != preferences.data_source_stamp():
             raise WorkBusyError("分钟数据源配置已变化，请重新补齐")
+        # 无 datetime 的降级帧不能落盘：partition_by(date=None) 会写出
+        # date=None 垃圾分区，读侧和保留任务都不会再碰它。
+        if "datetime" not in seg_df.columns:
+            return
+        seg_df = seg_df.filter(pl.col("datetime").is_not_null())
+        if seg_df.is_empty():
+            return
+        today = cn_today()
+        if in_intraday_write_window():
+            trade_date = pl.col("datetime").dt.date()
+            today_df = seg_df.filter(trade_date == today)
+            hist_df = seg_df.filter(trade_date < today)
+        else:
+            today_df = pl.DataFrame()
+            hist_df = seg_df
         # 单股自动补齐可能与另一个补齐请求同时写同一日期分区。Windows 不允许
         # 替换仍被另一写入占用的临时文件,因此读-改-写必须复用仓库写锁。
         with repo._write_lock:
-            written_box[0] += _write_minute_partition(seg_df, minute_dir)
+            if not hist_df.is_empty():
+                written_box[0] += _write_minute_partition(hist_df, minute_dir)
+            if not today_df.is_empty():
+                written_box[0] += _write_minute_partition(today_df, live_minute_dir)
 
     segment_days = preferences.get_minute_sync_segment_days()
     try:

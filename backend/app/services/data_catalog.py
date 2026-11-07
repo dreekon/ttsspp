@@ -125,10 +125,12 @@ def read_tables(key: str, phase: str = "auto") -> tuple[str, ...]:
 
 
 def writer_allowed(table: str, writer: str) -> bool:
-    """canonical 表只允许登记的 owner 写；live 表只允许 live owner 写。"""
+    """canonical 表只允许登记的 owner 写；live 表不设单写者限制。"""
     schema = TABLES.get(table)
     if schema is None:
         return False
+    if schema.layer != "canonical":
+        return True
     if not schema.owner:
         return True
     return schema.owner == writer
@@ -184,9 +186,11 @@ def describe() -> list[dict]:
     ]
 
 
-def schema_for(key: str, phase: str = "canonical") -> TableSchema:
-    table = read_tables(key, phase)[0]
-    return get_schema(table)
+def schema_for(key: str, phase: str = "canonical") -> TableSchema | None:
+    tables = read_tables(key, phase)
+    if not tables:
+        return None
+    return get_schema(tables[0])
 
 
 __all__ = [

@@ -70,7 +70,7 @@ def test_repository_roundtrip_writes_only_date_dirs(tmp_path: Path) -> None:
         "volume": [100.0], "amount": [1000.0],
     })
     # 仓库真实日线分区写入路径 (merge-upsert, 按 date 分区)
-    repo._write_daily_partition(daily, "kline_daily")
+    repo._write_daily_partition(daily, "kline_daily", writer="daily_pipeline")
 
     minute = pl.DataFrame({
         "symbol": ["600000.SH"],

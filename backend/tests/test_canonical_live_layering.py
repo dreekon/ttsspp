@@ -115,3 +115,39 @@ def test_minute_read_falls_back_to_live_and_prefers_canonical(tmp_path):
     _minute(day, 10.5).write_parquet(canonical_dir / "part.parquet")
 
     assert repo.get_minute("600000.SH", day)["close"].to_list() == [10.5]
+
+
+def test_canonical_writer_guard_rejects_anonymous_writer(tmp_path):
+    """匿名写入不能被当成 owner，否则新增写入口忘传 writer 就绕过守卫。"""
+    repo = KlineRepository(DataStore(tmp_path))
+    frame = _daily(date(2026, 11, 6), 10.0)
+
+    with pytest.raises(CanonicalWriteDeniedError):
+        repo._write_daily_partition(frame, "kline_daily")
+
+
+def test_canonical_latest_ignores_empty_publish_directory(tmp_path):
+    """只有 date= 目录、没有 part.parquet 时不算已发布。"""
+    repo = KlineRepository(DataStore(tmp_path))
+    day = date(2026, 11, 6)
+    (tmp_path / "kline_daily_enriched" / f"date={day}").mkdir(parents=True)
+
+    assert repo.canonical_enriched_latest_date("stock") is None
+
+
+def test_canonical_refresh_never_merges_live_rows(tmp_path):
+    """canonical 已发布日期不得混入 live 行（按日期整体排除）。"""
+    repo = KlineRepository(DataStore(tmp_path))
+    published = date(2026, 11, 6)
+
+    repo.append_enriched(_daily(published, 10.0))
+    live_extra = _daily(published, 20.0).with_columns(pl.lit("600001.SH").alias("symbol"))
+    repo.flush_live_enriched_asset(
+        "stock", pl.concat([_daily(published, 99.0), live_extra]),
+    )
+
+    repo._refresh_enriched(include_live=True)
+    cache = repo._enriched_cache
+    assert cache is not None
+    assert cache.filter(pl.col("symbol") == "600000.SH")["close"].to_list() == [10.0]
+    assert cache.filter(pl.col("symbol") == "600001.SH").is_empty()

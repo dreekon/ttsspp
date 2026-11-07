@@ -534,6 +534,18 @@ def get_daily(
                 },
                 pref_key="daily_batch_compress",
             )
+        if phase == "canonical":
+            # canonical 缺失时明确返回空，不允许经 bootstrap 的 auto 读把 live
+            # 行伪装成 canonical，也不允许读请求触发 canonical 写入。
+            return _gzip_payload(
+                request,
+                {
+                    "symbol": symbol, "asset_type": asset_type, "name": stock_name,
+                    "stock_info": stock_info, "rows": [], "source": "none",
+                    **_phase_metadata(phase, [], live_used=False),
+                },
+                pref_key="daily_batch_compress",
+            )
         from app.services import daily_bootstrap
         from app.tickflow.capabilities import CapabilitySet
 
@@ -543,6 +555,7 @@ def get_daily(
             enriched = daily_bootstrap.ensure_history(
                 repo, capset, symbol, asset_type, start, end,
                 on_updated=qs.notify_data_updated if qs else None,
+                phase=phase,
             )
         except Exception as e:
             from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError
@@ -554,7 +567,11 @@ def get_daily(
         if enriched.is_empty():
             return _gzip_payload(
                 request,
-                {"symbol": symbol, "asset_type": asset_type, "name": stock_name, "stock_info": stock_info, "rows": []},
+                {
+                    "symbol": symbol, "asset_type": asset_type, "name": stock_name,
+                    "stock_info": stock_info, "rows": [], "source": "none",
+                    **_phase_metadata(phase, [], live_used=False),
+                },
                 pref_key="daily_batch_compress",
             )
         rows = enriched.filter(
@@ -567,10 +584,11 @@ def get_daily(
             and not (phase == "auto" and _canonical_has_today(request, asset_type))
         ):
             rows = _maybe_inject_live_candle(request, symbol, rows, asset_type, phase=phase)
-        live_used = any(r.get("is_live") for r in rows)
+        live_used = _resolve_live_used(phase, rows, _canonical_latest_date(repo, asset_type))
         resp = {
             "symbol": symbol, "asset_type": asset_type, "name": stock_name,
-            "stock_info": stock_info, "rows": rows, "source": "live",
+            "stock_info": stock_info, "rows": rows,
+            "source": "live" if live_used else "enriched",
             **_phase_metadata(phase, rows, live_used=live_used),
         }
         return _gzip_payload(
@@ -589,11 +607,11 @@ def get_daily(
     ):
         rows = _maybe_inject_live_candle(request, symbol, rows, asset_type, phase=phase)
 
-    live_used = any(r.get("is_live") for r in rows)
+    live_used = _resolve_live_used(phase, rows, _canonical_latest_date(repo, asset_type))
     resp = {
         "symbol": symbol, "asset_type": asset_type, "name": stock_name,
         "stock_info": stock_info, "rows": rows,
-        "source": "enriched+live" if live_used else "enriched",
+        "source": "enriched",
         **_phase_metadata(phase, rows, live_used=live_used),
     }
     return _gzip_payload(
@@ -767,18 +785,28 @@ def _canonical_has_today(request: Request, asset_type: str) -> bool:
 
 
 def _phase_metadata(phase: str, rows: list[dict], *, live_used: bool) -> dict:
-    """日K响应的数据阶段元信息；不改变既有 `source` 字段语义。"""
+    """日K响应的数据阶段元信息。
+
+    `is_final` 只在“确实是 canonical 行”或“非当日的历史行”时为 True；
+    空结果不再默认 final，避免把“没有数据”当成“已定版”。
+    """
     dates = [str(r.get("date")) for r in rows if r.get("date")]
     as_of = max(dates) if dates else None
-    today = cn_today().isoformat()
-    is_final = phase == "canonical" or (
-        not live_used and as_of is not None and as_of < today
-    )
     flags: list[str] = []
-    if live_used or (as_of is not None and as_of >= today):
+    if not rows:
+        is_final = False
+        if phase == "live":
+            flags.append("live_empty")
+        elif phase == "canonical":
+            flags.append("canonical_empty")
+    elif phase == "canonical" and not live_used:
+        is_final = True
+    elif live_used or phase == "live":
+        is_final = False
         flags.append("intraday_provisional")
-    if phase == "live" and not rows:
-        flags.append("live_empty")
+    else:
+        # auto 且没有 live 行：说明当日 canonical 已发布（或全是历史行），已定版。
+        is_final = True
     return {
         "phase": phase,
         "as_of": as_of,
@@ -788,25 +816,109 @@ def _phase_metadata(phase: str, rows: list[dict], *, live_used: bool) -> dict:
     }
 
 
+def _canonical_latest_row(request: Request, symbol: str, asset_type: str) -> dict | None:
+    """读取 canonical 最新一日的单只标的行；无 canonical 数据返回 None。"""
+    import polars as pl
+
+    repo = request.app.state.repo
+    try:
+        if asset_type == "stock":
+            df, day = repo.get_enriched_latest(symbols=[symbol], phase="canonical")
+        else:
+            df, day = repo.get_enriched_latest_asset(asset_type, refresh=False, phase="canonical")
+    except Exception as e:  # noqa: BLE001 — 元数据读取失败不应让接口 500
+        logger.warning("canonical latest 读取失败 (%s): %s", symbol, e)
+        return None
+    if df is None or df.is_empty() or day is None:
+        return None
+    rows = df.filter(pl.col("symbol") == symbol).to_dicts()
+    if not rows:
+        return None
+    row = rows[0]
+    row.pop("is_live", None)
+    return row
+
+
+def _canonical_latest_date(repo, asset_type: str) -> date | None:
+    getter = getattr(repo, "canonical_enriched_latest_date", None)
+    if getter is None:
+        return None
+    try:
+        return getter(asset_type)
+    except Exception as e:  # noqa: BLE001 — 判定失败按未知处理，不影响读
+        logger.warning("canonical latest date 读取失败 (%s): %s", asset_type, e)
+        return None
+
+
+def _resolve_live_used(phase: str, rows: list[dict], canonical_latest: date | None) -> bool:
+    """按来源判定 live_used；不依赖 live 落盘里并不存在的 is_live 列。"""
+    if not rows:
+        return False
+    if phase == "live":
+        return True
+    if phase == "canonical":
+        return False
+    if any(r.get("is_live") for r in rows):
+        return True
+    dates = [str(r.get("date")) for r in rows if r.get("date")]
+    if not dates:
+        return False
+    if canonical_latest is None:
+        return True
+    return max(dates) > canonical_latest.isoformat()
+
+
 @router.get("/daily/latest")
 def get_daily_latest(
     request: Request,
     symbol: str = Query(..., description="标的代码,如 000001.SZ"),
     phase: str = Query("auto", pattern="^(auto|canonical|live)$", description="auto/canonical/live"),
 ):
-    """返回内存中的当日单行 K 线, 供详情页实时增量更新。"""
+    """返回当日单行 K 线, 供详情页实时增量更新。
+
+    - canonical: 只返回 canonical 当日行；未发布则空 + canonical_empty
+    - live:      只返回 live 当日行
+    - auto:      canonical 已发布当日则 canonical 优先，否则 live
+    """
     repo = request.app.state.repo
     asset_type = repo.resolve_asset_type(symbol)
-    row = (
-        _latest_live_candle(request, symbol, asset_type, refresh_asset=False, phase=phase)
-        if phase != "canonical" else None
-    )
+    today = cn_today()
+    canonical_latest = None
+    getter = getattr(repo, "canonical_enriched_latest_date", None)
+    if getter is not None:
+        try:
+            canonical_latest = getter(asset_type)
+        except Exception as e:  # noqa: BLE001 — 判定失败按未发布处理
+            logger.warning("canonical latest date 读取失败 (%s): %s", symbol, e)
+    canonical_today = canonical_latest is not None and canonical_latest >= today
+
+    row: dict | None = None
+    source = "none"
+    live_used = False
+
+    if phase == "canonical":
+        if canonical_today:
+            row = _canonical_latest_row(request, symbol, asset_type)
+            source = "enriched" if row is not None else "none"
+    elif phase == "live":
+        row = _latest_live_candle(request, symbol, asset_type, refresh_asset=False, phase="live")
+        source = "live" if row is not None else "none"
+        live_used = row is not None
+    else:
+        if canonical_today:
+            row = _canonical_latest_row(request, symbol, asset_type)
+            source = "enriched" if row is not None else "none"
+        if row is None:
+            row = _latest_live_candle(request, symbol, asset_type, refresh_asset=False, phase="auto")
+            source = "live" if row is not None else "none"
+            live_used = row is not None
+
     return {
         "symbol": symbol,
         "asset_type": asset_type,
         "row": row,
-        "source": "live" if row is not None else "none",
-        **_phase_metadata(phase, [row] if row else [], live_used=row is not None),
+        "source": source,
+        **_phase_metadata(phase, [row] if row else [], live_used=live_used),
     }
 
 

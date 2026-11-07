@@ -316,13 +316,14 @@ data/
   只由盘后 owner 发布（`daily_pipeline` / `etf_daily_pipeline` / `index_pipeline` /
   `minute_pipeline` / LGDB 回补）。研究、回测、因子、历史接口默认只认这一层。
 - **live**（`*_live`）：盘中实时/分钟聚合写入，`point_in_time=intraday_provisional`。
-  canonical 一旦有同一 `(symbol, date)` 分区，live 对 auto 读取立即失效，**不自动 merge**。
+  canonical 一旦发布同一**日期分区**（`date=YYYY-MM-DD/part.parquet`），live 对 auto 读取立即失效，
+  **不自动 merge**；live 只补 canonical 完全没有的日期。
 - **读取 phase**：`auto` = canonical 优先、live 只补 canonical 缺的日期；
   `canonical` = 只读 canonical；`live` = 只读 live。
   `/api/kline/daily`、`/api/kline/daily/latest` 已支持 `phase`，响应带
   `phase/as_of/is_final/quality_flags/live_used`。
-- **单写者**：`repository._assert_writer()` 拒绝非 owner 写 canonical；
-  该守卫目前覆盖 `_write_daily_partition`，分钟/直写脚本仍需逐路径审查。
+- **单写者**：`_write_daily_partition` 对 canonical 要求显式 `writer`，匿名写入直接拒绝；
+  该守卫只覆盖日/日 enriched 分区写入口，分钟/直写 parquet 脚本仍需逐路径审查。
 - **生命周期**：live 热保留 5 个交易日，之后归档到 `data/archive/live/`，
   超过 30 天删除；canonical 永久保留。任务每天 03:30 跑
   `app/services/live_retention.py`，CLI 默认 dry-run：

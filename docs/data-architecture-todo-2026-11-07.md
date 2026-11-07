@@ -17,23 +17,42 @@
 
 | ID | 状态 | 实测证据 / 落点 | 剩余风险 |
 |---|---|---|---|
-| D01 | 完成 | `cat VERSION` → `v0.3.31`；`git status --short` 只有本轮数据架构文件；开工时 `curl :8888/health` 无响应（服务未启动，未把该状态当作健康） | 收尾未重启服务，`/health` 未复验 |
-| D02 | 完成 | `schema_registry.py` 增加 `layer/owner/point_in_time/coverage_denominator/known_gaps/canonical_table`；`test_repository_schema_contract.py` 通过 | 历史表仍有 `owner=None`，只能逐表补 |
-| D03 | 部分 | `repository._assert_writer()` 拒绝非 owner 写 canonical；`test_canonical_live_layering.py::test_canonical_writer_guard_rejects_non_owner` 通过 | 守卫只覆盖 `_write_daily_partition`；分钟/直写 parquet 路径仍未统一收口 |
-| D04 | 完成 | 新增 `backend/app/services/data_catalog.py`；`test_data_catalog.py` 通过 | catalog 只登记主行情/净值，ext/financials 仍是 canonical_only 描述 |
+| D01 | 完成 | `cat VERSION` → `v0.3.31`；2026-11-07 已重启（pid 35753，25s 后 `/health` ok） | 无 |
+| D02 | 完成 | `schema_registry.py` 增加 `layer/owner/primary_key/point_in_time/coverage_denominator/known_gaps/canonical_table`；`test_repository_schema_contract.py` 通过 | 15 张 canonical registry 表均已有 owner；新增表仍需逐表补 |
+| D03 | 部分 | `_write_daily_partition` 已 fail-closed：`writer=None` 写 canonical 直接拒绝（`test_canonical_writer_guard_rejects_anonymous_writer`） | `append_*` 仍是"仓库即 owner"的 facade，调用方身份不可验证；分钟/直写 parquet 路径未统一收口 |
+| D04 | 完成 | 新增 `backend/app/services/data_catalog.py`；`test_data_catalog.py` 通过 | catalog 只登记主行情/净值/ext，**financials 未登记** |
 | D05 | 完成 | 8 张 `*_live` 表由 registry 从 canonical 复制列；DataStore 注册 DuckDB 视图；layering 测试覆盖空表/写入 | live 与 canonical 列严格对齐，canonical 改列时必须同步 |
-| D06 | 完成 | `quote_service`/`intraday_persist`/`minute_refresh`/`minute_shared_pull` 盘中写 live；`test_canonical_live_layering.py`、`test_intraday_persist_etf.py` 通过 | `minute_shared_pull` 对无 `datetime` 的降级帧按 live 落盘 |
-| D07 | 部分 | `sync_daily_by_quotes` 改 `append_daily`；ETF 当日聚合改 live；canonical owner 已在 registry 登记 | LGDB 回补/指数同步等脚本仍直接写 canonical，未统一走 repository 守卫 |
-| D08 | 完成 | 盘中 enriched 写 `kline_*_enriched_live`；`_refresh_*_enriched` 支持 canonical 优先、live 补缺；canonical 同日发布后 live 缓存让位 | live 磁盘只存窄表列，重启后需重算指标才能恢复完整展示列 |
-| D09 | 完成 | `/api/kline/daily`、`/daily/latest` 支持 `phase=auto/canonical/live`，响应带 `phase/as_of/is_final/quality_flags/live_used`；`test_kline_daily_latest.py`、`test_kline_daily_provider_route.py` 通过 | `is_final` 对 live 历史分区按“非最终”处理，调用方需显式读 `phase` |
-| D10 | 完成 | 回测面板走 `get_enriched_range()`（canonical 历史缓存）；盘中共用接口显式注入 live 只在 API 层 | 研究脚本若直接读 `*_live` 仍可绕过，需代码审查约束 |
-| D11–D15 | 未开工（前置已清） | 2026-11-07 复核：`.15` 用 `administrator` 免密 SSH 可达；`sync_ready.json` 只有整清单 `manifest_lines/sha256`，`genman.py` 与 stockdb 自带 `.sync_manifest.json` 都是文件级、无表语义 → **每表水位必须查库，放 NAS 同步后用 `stockdb.service:7899` 自算**。`.15` 镜像已加看门狗并实测自愈（杀进程 10s 拉起） | 仍是下一阶段主工作；D14 切读窗口待定 |
-| D16 | 完成 | 新增 `live_retention.py` + `scripts/ops/live_retention.py` + 03:30 调度；`test_live_retention.py` 通过 | 归档/删除只按分区目录，异常时 fail-closed |
+| D06 | 完成 | `quote_service`/`intraday_persist`/`minute_refresh`/`minute_shared_pull` 盘中写 live；手动分钟同步盘中落 live、盘后落 canonical；无 `datetime` 帧直接丢弃（`test_minute_sync_*`） | `minute_shared_pull` 的降级帧不再产生 `date=None` 垃圾分区 |
+| D07 | 部分 | `sync_daily_by_quotes` 改 `append_daily`；ETF 当日聚合改 live；canonical owner 已在 registry 登记 | LGDB 回补/指数同步等脚本仍直接写 canonical；`scripts/ops/repair_etf_daily_missing.py:178` 仍把 `gtimg_agg` 写进 canonical ETF 日K |
+| D08 | 完成 | 盘中 enriched 写 `kline_*_enriched_live`；`_refresh_*_enriched` 只把 live 补到 canonical **完全没有**的日期（`test_canonical_refresh_never_merges_live_rows`）；空目录不算已发布 | live 磁盘只存窄表列，重启后需重算指标才能恢复完整展示列 |
+| D09 | 完成 | `/api/kline/daily`、`/daily/latest` 支持 `phase=auto/canonical/live`；canonical 优先、空结果带 `canonical_empty`、live 历史行不再标 final（`test_kline_daily_latest.py`） | `source` 仍保留 `enriched/live/none` 三值，不再输出 `enriched+live` |
+| D10 | 部分 | 回测 stock 全列路径走 `get_enriched_range()`（canonical 历史缓存） | ETF/指数/指定列路径仍直接 `scan_enriched_parquet`；研究脚本直读 `*_live` 仍可绕过 |
+| D11–D15 | 未开工（前置已清） | 2026-11-07 复核：`.15` 用 `administrator` 免密 SSH 可达；`sync_ready.json` 只有整清单 `manifest_lines/sha256`，`genman.py` 与 stockdb 自带 `.sync_manifest.json` 都是文件级、无表语义 → **每表水位必须查库，放 NAS 同步后用 `stockdb.service:7899` 自算**。镜像看门狗已加并实测自愈；事故根因是任务默认 `PT72H`，两个任务已改 `PT0S` | 仍是下一阶段主工作；D14 切读窗口待定 |
+| D16 | 完成 | 新增 `live_retention.py` + `scripts/ops/live_retention.py` + 03:30 调度；同日 canonical 未发布时跳过归档/删除（`test_retention_skips_live_without_canonical_copy`） | 已执行的部分动作不会回滚；无告警 |
 | D17 | 完成 | `data_health.freshness_state()` 区分 `fresh/late/stale/no_update_expected`；`test_data_health.py` 覆盖四态与日历异常 | `cadence` 目前只区分 daily，盘中频率未单独建模 |
 | D18 | 部分 | 新增 `data_health.daily_minute_cross_check()`（日K vs 分钟末根/汇总、单位疑似 100 倍）；跨表 symbol 已有 `symbol_boundary_health` | 尚未接入 `/api/data/status` 定时快照；ETF 日K vs 分钟聚合未单独跑真实分区 |
 | D19 | 未开工 | ext 快照已有 `as_of` 字段，但缺少版本目录、失败保留旧版本与 stale 标记 | 源失败时仍可能静默覆盖 |
-| D20 | 部分 | 本轮测试与文档已提交（`d319ece8`，后端 4778 passed）；`.15` 镜像自愈修复见 `scripts/ops/stockdb_mirror_deploy.md` | D11–D15/D19 完成后才能整体收口 |
+| D20 | 部分 | 2026-11-07 复审后全量：`4790 passed, 8 skipped, 1 xfailed`（命令见 AGENTS.md）；提交 `d319ece8` + 复审修复提交；`.15` 镜像自愈见 `scripts/ops/stockdb_mirror_deploy.md` | D11–D15/D19 完成后才能整体收口 |
 | D21 | 未开工 | 无明确消费方，按边界不做 | 保持不做 |
+
+### 2026-11-07 复审修复（4 名独立审查员）
+
+复审结论：数据分层、API 语义、健康/文档三个方向 block；运维方向 merge-with-fixes。
+以下问题已修复并补回归测试：
+
+| 问题 | 修复 | 回归测试 |
+|---|---|---|
+| 竞价快照只读 canonical，盘中恒为空 | `auction_snapshot` 回退读 `kline_daily_live` | `test_auction_snapshot.py::test_reads_live_partition_when_canonical_not_yet_published` |
+| `/daily/latest` canonical 已发布仍返回 live | canonical 优先；`phase=canonical` 空结果带 `canonical_empty` | `test_kline_daily_latest.py::test_daily_latest_prefers_canonical_after_publish` 等 3 项 |
+| `phase=canonical` 经 bootstrap 的 auto 读返回 live 且标 final | `phase=canonical` 禁止 bootstrap；`_phase_metadata` 按来源判定 | `test_kline_daily_provider_route.py::test_detail_canonical_phase_never_bootstraps_or_writes` |
+| 读接口触发的补齐会把盘中当日行写进 canonical | 盘中当日行落 live，canonical 只收已收盘日期 | `daily_bootstrap` 分支 + 全量测试 |
+| `_assert_writer` 匿名写入被当成 owner | `writer=None` 写 canonical 直接拒绝 | `test_canonical_writer_guard_rejects_anonymous_writer` |
+| live 行混入已发布日期的 enriched 缓存；空目录算已发布 | live 只补 canonical 完全没有的日期；`part.parquet` 必须存在 | `test_canonical_refresh_never_merges_live_rows`、`test_canonical_latest_ignores_empty_publish_directory` |
+| 手动分钟同步盘中写 canonical；无 datetime 帧生成 `date=None` | 盘中落 `*_minute_live`；null datetime 直接丢弃 | `test_minute_sync_intraday_today_goes_to_live` 等 3 项 |
+| 保留任务会归档/删除 canonical 缺失时的唯一 live 副本 | 同日 canonical 未发布则跳过 | `test_retention_skips_live_without_canonical_copy` |
+| `.15` 镜像 72h 被 Task Scheduler 终止且无告警 | 两任务 `ExecutionTimeLimit=PT0S`；看门狗探 `/health` 并清理僵死进程 | 实测 kill 后 10s 拉起、三端 `/health` 200 |
+| 健康检查把 8 张 live 表报成未登记 | `unregistered` 排除 `*_live` | 代码级核对 |
+| catalog 对 live 表误用单写者规则；`schema_for` 空表抛 `IndexError` | live 不设单写者；空表返回 `None` | `test_data_catalog.py` |
 
 ### 已知限制（必须随代码一起看）
 
@@ -115,7 +134,7 @@
 | ID | 任务 | 落点 | 验收 |
 |---|---|---|---|
 | D01 | 开工基线核验 | `git status`、`VERSION`、`/health`、`/api/data/status`、目标模块测试 | 记录实际版本/测试结果；工作区改动不被覆盖 |
-| D02 | 扩展 schema registry 元数据 | `schema_registry.py` | 每表有 `layer/owner/write_semantics/dedup_key/coverage_denominator/known_gaps/point_in_time` |
+| D02 | 扩展 schema registry 元数据 | `schema_registry.py` | 每表有 `layer/owner/write_semantics/primary_key/coverage_denominator/known_gaps/point_in_time` |
 | D03 | Repository 写者守卫 | `tickflow/repository.py`、写入口测试 | 非 owner 写 canonical 直接拒绝；并发写同一分区有锁/租约 |
 | D04 | 建立 DataCatalog | 新服务模块（放在 `backend/app/services/`） | 逻辑数据集 → canonical/live/owner/phase 策略可查询；不复制 schema 定义 |
 
@@ -127,8 +146,8 @@
 | D06 | 盘中写入改道 | `quote_service.py`、`intraday_persist.py` | 盘中不再写 `kline_daily`/`kline_etf_daily`/`kline_minute` canonical |
 | D07 | canonical writer 收口 | `daily_pipeline`、LGDB 回补脚本、指数管道 | 每张 canonical 表只有一个 owner；`gtimg_agg` 不再进 canonical ETF 日K |
 | D08 | enriched 只从 canonical 派生 | `daily_pipeline`、ETF 派生、读侧 | 盘中不写 enriched canonical；页面需要实时指标时从 live 计算或显式读 live |
-| D09 | 读接口 phase 解析 | `api/kline.py`、`DataGateway` | 支持 `auto/canonical/live`；响应含 `source/as_of/phase/is_final/quality_flags` |
-| D10 | 研究/回测强制 canonical | 策略、回测、因子服务 | live 数据不能被当作收盘事实；缺失时返回明确不可用 |
+| D09 | 读接口 phase 解析 | `api/kline.py`、`tickflow/repository.py` | 支持 `auto/canonical/live`；响应含 `source/as_of/phase/is_final/quality_flags/live_used`；`phase=canonical` 不得回退 live |
+| D10 | 研究/回测强制 canonical | 策略、回测、因子服务 | live 数据不能被当作收盘事实；缺失时返回明确不可用（当前 stock 全列路径已强制，ETF/指数/指定列路径待收口） |
 
 ### P1 — 15/10 快照读模型
 
@@ -213,7 +232,7 @@ pnpm build
 cd backend
 env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV uv run --quiet \
   --with pytest --with pytest-asyncio python -m pytest tests -q
-# 4778 passed, 8 skipped, 1 xfailed in 205.81s
+# 4790 passed, 8 skipped, 1 xfailed in 266.18s（复审修复后）
 ```
 
 - `git diff --check`：通过（无空白错误）。

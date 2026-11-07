@@ -64,10 +64,15 @@ schtasks /create /tn "stockdb-http-mirror" /tr "C:\Users\administrator\run_http_
   /sc onstart /ru SYSTEM /rl HIGHEST /f
 
 # 1b. 镜像看门狗（每 5 分钟幂等检查一次，补 onstart 任务被杀后不自愈的洞）
-#     2026-11-07 事故：镜像 python 在 11-06 18:39 被 Ctrl+C 后无人拉起，
-#     8000 静默停摆到次日 10:25；onstart 任务上次结果仍是「正在运行」。
+#     2026-11-07 事故：Task Scheduler 默认 ExecutionTimeLimit=PT72H，开机触发
+#     的 onstart 任务在 +72h 被终止（11-03 18:39:39 → 11-06 18:39:39），
+#     8000 静默停摆到次日 10:25，且没有任何告警。
+#     ⚠️ 两个镜像任务都必须显式设 PT0S（不限时），否则 72h 后必被杀。
 schtasks /create /tn "stockdb-http-watchdog" /tr "C:\Users\administrator\run_http_mirror.bat" `
   /sc minute /mo 5 /ru SYSTEM /rl HIGHEST /f
+
+# 1c. 去掉默认 72h 执行时限（schtasks 不支持，必须用 PowerShell）
+powershell -NoProfile -Command "foreach ($n in 'stockdb-http-mirror','stockdb-http-watchdog') { $s=(Get-ScheduledTask -TaskName $n).Settings; $s.ExecutionTimeLimit='PT0S'; Set-ScheduledTask -TaskName $n -Settings $s }"
 
 # 2. 每日数据更新（交易日闸门 → 编排器 → manifest → ready），带守护重试
 #    入口是 _daily_sync_loop.py 而不是 .bat：失败会每 30 分钟重试，
@@ -91,7 +96,7 @@ schtasks /change /tn "stockdb-service" /disable
 | `daily_sync.bat` | `D:\stockdb\_daily_sync.bat` | 跑一轮完整流程 |
 | `daily_sync_loop.py` | `D:\stockdb\_daily_sync_loop.py` | 守护重试，直到今天有 ready |
 | `make_ready.py` | `C:\Users\administrator\make_ready.py` | **按 manifest 指纹**决定写不写 ready |
-| `run_http_mirror.bat` | `C:\Users\administrator\run_http_mirror.bat` | 镜像启动器：幂等（8000 已在听就退出）+ 退出后 10s 重启 |
+| `run_http_mirror.bat` | `C:\Users\administrator\run_http_mirror.bat` | 镜像启动器：幂等（`/health` 已 ok 就退出）+ 清理僵死进程 + 退出后 10s 重启 |
 
 **`make_ready.py` 的指纹校验不能省。** 原版无条件写 ready，而编排器
 rc=0 也包含「重试 6 次后放弃、零字节增长」这种情况 —— 照写就会让 NAS
@@ -140,7 +145,8 @@ ssh fnos "systemctl start stockdb-sync.service"
 ```bash
 ssh fnos "rm /etc/systemd/system/lgdb-tsp-bridge.service.d/20-lgdb-local.conf \
   && systemctl daemon-reload && systemctl restart lgdb-tsp-bridge"
-# 然后把 .15 的 7899 重新启用：schtasks /change /tn "stockdb-service" /enable && schtasks /run /tn "stockdb-service"
+# ⚠️ .15 的 stockdb-service 任务与 7899 读服务已在 2026-11-01 下线（实测不存在），
+#    此回滚路径不可用；NAS 读服务故障时只能修复 NAS，不能切回 .15。
 ```
 
 ## 已知限制

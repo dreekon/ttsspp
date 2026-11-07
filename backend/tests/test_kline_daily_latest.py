@@ -25,9 +25,13 @@ class _FakeRepo:
         self,
         asset_type: str = "stock",
         latest_asset: tuple[pl.DataFrame, date | None] | None = None,
+        canonical_latest: date | None = None,
+        canonical_frame: pl.DataFrame | None = None,
     ) -> None:
         self.asset_type = asset_type
         self.latest_asset = latest_asset
+        self.canonical_latest = canonical_latest
+        self.canonical_frame = canonical_frame
         self.latest_asset_calls = 0
         self.latest_asset_refresh: bool | None = None
 
@@ -44,6 +48,16 @@ class _FakeRepo:
     def get_live_enriched_day(self, asset_type: str, day=None, symbols=None):
         return pl.DataFrame(), None
 
+    def canonical_enriched_latest_date(self, asset_type: str = "stock"):
+        return self.canonical_latest
+
+    def get_enriched_latest(self, *, symbols=None, end=None, phase: str = "auto"):
+        assert phase == "canonical"
+        frame = self.canonical_frame
+        if frame is None or frame.is_empty():
+            return pl.DataFrame(), None
+        return frame, self.canonical_latest
+
 
 def _client(
     frame: pl.DataFrame,
@@ -51,8 +65,10 @@ def _client(
     *,
     asset_type: str = "stock",
     latest_asset: tuple[pl.DataFrame, date | None] | None = None,
+    canonical_latest: date | None = None,
+    canonical_frame: pl.DataFrame | None = None,
 ) -> tuple[TestClient, _FakeRepo]:
-    repo = _FakeRepo(asset_type, latest_asset)
+    repo = _FakeRepo(asset_type, latest_asset, canonical_latest, canonical_frame)
     app = FastAPI()
     app.include_router(router)
     app.state.repo = repo
@@ -333,3 +349,74 @@ def test_get_daily_default_end_is_beijing_today(monkeypatch) -> None:
     assert captured, "应查询日K"
     _start, end = captured[0]
     assert end == BJ, f"窗口右端必须是北京日期 {BJ}, 实际 {end} (服务器本地 {date.today()})"
+
+
+def _canonical_frame() -> pl.DataFrame:
+    return pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "date": [date.today()],
+        "open": [10.0],
+        "high": [10.9],
+        "low": [9.9],
+        "close": [10.8],
+        "volume": [999_999.0],
+        "amount": [9_999_990.0],
+        "ma5": [10.3],
+    })
+
+
+def test_daily_latest_prefers_canonical_after_publish(monkeypatch) -> None:
+    from app.api import kline as kline_api
+
+    monkeypatch.setattr(kline_api, "cn_today", lambda: date.today())
+    client, _ = _client(
+        _live_frame(), date.today(),
+        canonical_latest=date.today(), canonical_frame=_canonical_frame(),
+    )
+
+    body = client.get("/api/kline/daily/latest", params={"symbol": "600000.SH"}).json()
+
+    assert body["source"] == "enriched"
+    assert body["row"]["close"] == 10.8
+    assert body["is_final"] is True
+    assert body["live_used"] is False
+
+
+def test_daily_latest_live_phase_ignores_published_canonical(monkeypatch) -> None:
+    from app.api import kline as kline_api
+
+    monkeypatch.setattr(kline_api, "cn_today", lambda: date.today())
+    client, _ = _client(
+        _live_frame(), date.today(),
+        canonical_latest=date.today(), canonical_frame=_canonical_frame(),
+    )
+
+    body = client.get(
+        "/api/kline/daily/latest", params={"symbol": "600000.SH", "phase": "live"},
+    ).json()
+
+    assert body["source"] == "live"
+    assert body["row"]["close"] == 10.6
+    assert body["live_used"] is True
+    assert body["is_final"] is False
+    assert "intraday_provisional" in body["quality_flags"]
+
+
+def test_daily_latest_canonical_phase_is_empty_before_publish(monkeypatch) -> None:
+    from app.api import kline as kline_api
+
+    monkeypatch.setattr(kline_api, "cn_today", lambda: date.today())
+    client, _ = _client(
+        _live_frame(), date.today(),
+        canonical_latest=date.today() - timedelta(days=1), canonical_frame=None,
+    )
+
+    body = client.get(
+        "/api/kline/daily/latest", params={"symbol": "600000.SH", "phase": "canonical"},
+    ).json()
+
+    assert body["source"] == "none"
+    assert body["row"] is None
+    assert body["is_final"] is False
+    assert body["live_used"] is False
+    assert body["quality_flags"] == ["canonical_empty"]

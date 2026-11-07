@@ -112,3 +112,30 @@ def test_adjustment_failure_cannot_be_published_as_unadjusted_history(monkeypatc
     ))
     with pytest.raises(kline_sync.ProviderRequestError, match="复权因子"):
         kline_sync.fetch_adj_factor_single(ETF, capset=capset, strict=True)
+
+
+def test_detail_canonical_phase_never_bootstraps_or_writes(monkeypatch):
+    """phase=canonical 缺数时必须返回空 + canonical_empty，不能触发补齐写盘。"""
+    from app.services import daily_bootstrap
+
+    repo = SimpleNamespace(
+        resolve_asset_type=lambda symbol: "stock",
+        get_daily_asset=lambda *_args, **_kwargs: pl.DataFrame(),
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)), headers={})
+    monkeypatch.setattr(api, "_get_stock_info", lambda *args: {})
+    monkeypatch.setattr(api, "_compress_on", lambda *args: False)
+    calls: list[int] = []
+    monkeypatch.setattr(
+        daily_bootstrap, "ensure_history",
+        lambda *args, **kwargs: calls.append(1) or pl.DataFrame(),
+    )
+
+    result = api.get_daily(
+        request, "600000.SH", 120, str(DAY), str(DAY), None, phase="canonical",
+    )
+
+    assert result["rows"] == []
+    assert result["quality_flags"] == ["canonical_empty"]
+    assert result["is_final"] is False
+    assert calls == []

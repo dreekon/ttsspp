@@ -48,6 +48,23 @@ def in_continuous_session(now: datetime | None = None) -> bool:
     )
 
 
+def in_intraday_write_window(now: datetime | None = None) -> bool:
+    """当日数据是否仍可能变化：集合竞价 9:15 到收盘后 5 分钟。
+
+    窗口内当日行只能写 live；窗口外（收盘定版后）当日行可写 canonical。
+    周末/节假日直接返回 False。
+    """
+    now = now or cn_now()
+    if now.weekday() >= 5:
+        return False
+    from app.services import trading_calendar
+
+    verdict = trading_calendar.is_trading_day(now.date(), _DATA_DIR)
+    if verdict is False:
+        return False
+    return dt_time(9, 15) <= now.time() < dt_time(15, 5)
+
+
 def trading_minutes_elapsed_from_dt(dt: datetime) -> float:
     """根据北京时间 datetime 计算当日已交易分钟数。
 

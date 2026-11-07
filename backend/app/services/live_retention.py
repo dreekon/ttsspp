@@ -19,6 +19,7 @@ from pathlib import Path
 
 from app.market_time import cn_today
 from app.services import trading_calendar
+from app.services.data_catalog import dataset_for_table
 from app.services.schema_registry import live_tables
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,16 @@ def hot_cutoff(
     return today - timedelta(days=max(7, hot_days * 2))
 
 
+def _canonical_published(data_dir: Path, live_table: str, day: date) -> bool:
+    """同日 canonical 分区是否已落盘；未发布时 live 是唯一副本，不能动。"""
+    spec = dataset_for_table(live_table)
+    if spec is None or not spec.canonical:
+        return False
+    return (
+        data_dir / spec.canonical / f"date={day.isoformat()}" / "part.parquet"
+    ).exists()
+
+
 def plan_retention(
     data_dir: Path,
     *,
@@ -81,6 +92,11 @@ def plan_retention(
             day = _partition_day(entry)
             if day is None or day >= cutoff:
                 continue
+            if not _canonical_published(data_dir, table, day):
+                logger.warning(
+                    "跳过 live 生命周期动作: %s date=%s 尚无 canonical 副本", table, day,
+                )
+                continue
             if day < delete_before:
                 actions.append(RetentionAction("delete", table, day, entry))
             else:
@@ -91,10 +107,17 @@ def plan_retention(
         for table_dir in sorted(p for p in archive_root.iterdir() if p.is_dir()):
             for entry in sorted(table_dir.glob("date=*")):
                 day = _partition_day(entry)
-                if day is not None and day < delete_before:
-                    actions.append(
-                        RetentionAction("delete", table_dir.name, day, entry)
+                if day is None or day >= delete_before:
+                    continue
+                if not _canonical_published(data_dir, table_dir.name, day):
+                    logger.warning(
+                        "跳过归档副本删除: %s date=%s 尚无 canonical 副本",
+                        table_dir.name, day,
                     )
+                    continue
+                actions.append(
+                    RetentionAction("delete", table_dir.name, day, entry)
+                )
     return actions
 
 

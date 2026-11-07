@@ -12,13 +12,15 @@ set ROOT=D:\stockdb
 set SCRIPT=C:\Users\administrator\stockdb_http.py
 set PORT=8000
 
-powershell -NoProfile -Command "if ((Get-NetTCPConnection -State Listen -LocalPort %PORT% -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0) { exit 0 } else { exit 1 }"
+powershell -NoProfile -Command "try { $r = Invoke-WebRequest -Uri http://127.0.0.1:%PORT%/health -TimeoutSec 4 -UseBasicParsing; exit ([int]($r.StatusCode -ne 200)) } catch { exit 1 }"
 if not errorlevel 1 (
-  echo [%date% %time%] already listening on %PORT%, nothing to do>>"%ROOT%\_http_watchdog.log"
+  echo [%date% %time%] health ok on %PORT%, nothing to do>>"%ROOT%\_http_watchdog.log"
   exit /b 0
 )
 
 :loop
+if exist "%ROOT%\_http_watchdog.log" for %%A in ("%ROOT%\_http_watchdog.log") do if %%~zA GTR 52428800 del /q "%ROOT%\_http_watchdog.log"
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*stockdb_http.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 if exist "%ROOT%\_http.err" for %%A in ("%ROOT%\_http.err") do if %%~zA GTR 52428800 del /q "%ROOT%\_http.err"
 if exist "%ROOT%\_http.out" for %%A in ("%ROOT%\_http.out") do if %%~zA GTR 52428800 del /q "%ROOT%\_http.out"
 echo [%date% %time%] starting mirror on %PORT%>>"%ROOT%\_http_watchdog.log"

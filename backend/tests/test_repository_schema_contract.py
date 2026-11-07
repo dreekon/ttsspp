@@ -34,7 +34,7 @@ def _daily(symbol: str = "600000.SH") -> pl.DataFrame:
 def test_daily_write_fills_contract_columns_and_order(tmp_path):
     repo = KlineRepository(DataStore(tmp_path))
 
-    repo._write_daily_partition(_daily(), "kline_daily")
+    repo._write_daily_partition(_daily(), "kline_daily", writer="daily_pipeline")
 
     out = pl.read_parquet(tmp_path / "kline_daily" / "date=2026-11-06" / "part.parquet")
     assert out.columns == list(schema_registry.get_schema("kline_daily").names)
@@ -45,7 +45,7 @@ def test_daily_write_preserves_repair_audit_column(tmp_path):
     repo = KlineRepository(DataStore(tmp_path))
     frame = _daily().with_columns(pl.lit("manual").alias("repair_source"))
 
-    repo._write_daily_partition(frame, "kline_daily")
+    repo._write_daily_partition(frame, "kline_daily", writer="daily_pipeline")
 
     out = pl.read_parquet(tmp_path / "kline_daily" / "date=2026-11-06" / "part.parquet")
     assert out.columns[-1] == "repair_source"

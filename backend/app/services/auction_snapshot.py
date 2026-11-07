@@ -434,13 +434,15 @@ def build_snapshot(
         if not ok:
             return {"state": "not_ready", "date": today.isoformat(), "reason": reason}
 
-    # 读今日分区
+    # 读今日分区：canonical 优先；盘中 quote_service 只写 live，需回退 live。
     today_df = _read_partition(data_dir, "kline_daily", today, ["symbol", "open", "volume"])
+    if today_df is None or today_df.is_empty():
+        today_df = _read_partition(data_dir, "kline_daily_live", today, ["symbol", "open", "volume"])
     if today_df is None or today_df.is_empty():
         return {
             "state": "no_data",
             "date": today.isoformat(),
-            "reason": "今日 kline_daily 分区尚未写出 (quote_service 可能未运行)",
+            "reason": "今日 kline_daily / kline_daily_live 分区均未写出 (quote_service 可能未运行)",
         }
 
     # 上一交易日

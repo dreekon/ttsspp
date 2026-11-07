@@ -138,3 +138,4 @@ relicensing/
 
 # pytest 里 MagicMock 的 data_dir 会落地成该目录（测试垃圾，不入库）
 backend/MagicMock/
+MagicMock/

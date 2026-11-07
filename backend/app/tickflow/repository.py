@@ -111,7 +111,11 @@ class CanonicalWriteDeniedError(RuntimeError):
 
 
 def _assert_writer(table: str, writer: str | None) -> None:
-    """canonical 单写者守卫；live 表不受 canonical owner 限制。"""
+    """canonical 单写者守卫；live 表不受 canonical owner 限制。
+
+    匿名写入（writer=None）一律拒绝：不能把“没传 writer”当成 owner，
+    否则新增 canonical 写入口只要忘记声明身份就会绕过守卫。
+    """
     schema = TABLES.get(table)
     if schema is None or schema.layer != "canonical" or not schema.owner:
         return
@@ -119,6 +123,17 @@ def _assert_writer(table: str, writer: str | None) -> None:
         raise CanonicalWriteDeniedError(
             f"{table} 的 canonical owner 是 {schema.owner!r}，拒绝 {writer!r} 写入"
         )
+
+
+def _partition_dates(base: Path) -> list[str]:
+    """磁盘上真正可读的分区日期（目录存在且 part.parquet 已落盘）。"""
+    if not base.is_dir():
+        return []
+    dates: list[str] = []
+    for entry in base.glob("date=*"):
+        if entry.is_dir() and (entry / "part.parquet").exists():
+            dates.append(entry.name[5:])
+    return sorted(dates)
 
 
 def _partition_day(path: Path) -> date | None:
@@ -842,7 +857,7 @@ class KlineRepository:
             ds = latest.isoformat() if hasattr(latest, "isoformat") else str(latest)
             target_parquet = enriched_dir / f"date={ds}" / "part.parquet"
             latest_from_live = not target_parquet.exists()
-            if not target_parquet.exists():
+            if include_live and not target_parquet.exists():
                 # canonical 尚未发布该日 → 读 live；canonical 一旦发布，同一天
                 # 走上面的 canonical 路径，live 自动失效。
                 target_parquet = self.store.data_dir / "kline_daily_enriched_live" / f"date={ds}" / "part.parquet"
@@ -877,10 +892,23 @@ class KlineRepository:
                     lf = scan_enriched_parquet(self._live_enriched_glob).filter(
                         pl.col("date") >= start_full
                     )
-                if latest_canonical is not None and latest_live is not None:
+                if (
+                    include_live
+                    and latest_canonical is not None
+                    and latest_live is not None
+                    and latest_live > latest_canonical
+                ):
                     live_lf = scan_enriched_parquet(self._live_enriched_glob).filter(
                         pl.col("date") >= start_full
                     )
+                    # canonical 已发布的日期整体以 canonical 为准；live 只补
+                    # canonical 完全没有的日期，禁止同日 live 行混入缓存。
+                    published = [
+                        date.fromisoformat(d)
+                        for d in _partition_dates(self.store.data_dir / "kline_daily_enriched")
+                    ]
+                    if published:
+                        live_lf = live_lf.filter(~pl.col("date").is_in(published))
                     # canonical 在前：同 (symbol, date) 以 canonical 为准。
                     lf = pl.concat([lf, live_lf], how="diagonal_relaxed").unique(
                         subset=["symbol", "date"], keep="first"
@@ -1346,14 +1374,8 @@ class KlineRepository:
         try:
             enriched_dir = self.store.data_dir / "kline_etf_enriched"
             live_dir = self.store.data_dir / "kline_etf_enriched_live"
-            dates = sorted(
-                p.name[5:] for p in enriched_dir.glob("date=*")
-                if p.is_dir() and p.name.startswith("date=")
-            ) if enriched_dir.exists() else []
-            live_dates = sorted(
-                p.name[5:] for p in live_dir.glob("date=*")
-                if p.is_dir() and p.name.startswith("date=")
-            ) if include_live and live_dir.exists() else []
+            dates = _partition_dates(enriched_dir)
+            live_dates = _partition_dates(live_dir) if include_live else []
             canonical_latest = date.fromisoformat(dates[-1]) if dates else None
             live_latest = date.fromisoformat(live_dates[-1]) if live_dates else None
             latest = max(
@@ -1367,7 +1389,7 @@ class KlineRepository:
             ds = latest.isoformat()
             target_parquet = enriched_dir / f"date={ds}" / "part.parquet"
             latest_from_live = not target_parquet.exists()
-            if not target_parquet.exists():
+            if include_live and not target_parquet.exists():
                 target_parquet = live_dir / f"date={ds}" / "part.parquet"
             df_latest = pl.read_parquet(target_parquet)
             if df_latest.is_empty():
@@ -1390,11 +1412,19 @@ class KlineRepository:
                     self._live_etf_enriched_glob,
                     cast_options=pl.ScanCastOptions(integer_cast="allow-float"),
                 ).filter(pl.col("date") >= start_full)
-            if canonical_latest is not None and live_latest is not None:
+            if (
+                include_live
+                and canonical_latest is not None
+                and live_latest is not None
+                and live_latest > canonical_latest
+            ):
                 live_lf = scan_enriched_parquet(
                     self._live_etf_enriched_glob,
                     cast_options=pl.ScanCastOptions(integer_cast="allow-float"),
                 ).filter(pl.col("date") >= start_full)
+                published = [date.fromisoformat(d) for d in dates]
+                if published:
+                    live_lf = live_lf.filter(~pl.col("date").is_in(published))
                 lf = pl.concat([lf, live_lf], how="diagonal_relaxed").unique(
                     subset=["symbol", "date"], keep="first"
                 )
@@ -1422,14 +1452,8 @@ class KlineRepository:
         try:
             enriched_dir = self.store.data_dir / "kline_index_enriched"
             live_dir = self.store.data_dir / "kline_index_enriched_live"
-            dates = sorted(
-                p.name[5:] for p in enriched_dir.glob("date=*")
-                if p.is_dir() and p.name.startswith("date=")
-            ) if enriched_dir.exists() else []
-            live_dates = sorted(
-                p.name[5:] for p in live_dir.glob("date=*")
-                if p.is_dir() and p.name.startswith("date=")
-            ) if include_live and live_dir.exists() else []
+            dates = _partition_dates(enriched_dir)
+            live_dates = _partition_dates(live_dir) if include_live else []
             canonical_latest = date.fromisoformat(dates[-1]) if dates else None
             live_latest = date.fromisoformat(live_dates[-1]) if live_dates else None
             latest = max(
@@ -1443,7 +1467,7 @@ class KlineRepository:
             ds = latest.isoformat()
             target_parquet = enriched_dir / f"date={ds}" / "part.parquet"
             latest_from_live = not target_parquet.exists()
-            if not target_parquet.exists():
+            if include_live and not target_parquet.exists():
                 target_parquet = live_dir / f"date={ds}" / "part.parquet"
             df_latest = pl.read_parquet(target_parquet)
             if df_latest.is_empty():
@@ -1464,11 +1488,19 @@ class KlineRepository:
                     self._live_index_enriched_glob,
                     cast_options=pl.ScanCastOptions(integer_cast="allow-float"),
                 ).filter(pl.col("date") >= start_full)
-            if canonical_latest is not None and live_latest is not None:
+            if (
+                include_live
+                and canonical_latest is not None
+                and live_latest is not None
+                and live_latest > canonical_latest
+            ):
                 live_lf = scan_enriched_parquet(
                     self._live_index_enriched_glob,
                     cast_options=pl.ScanCastOptions(integer_cast="allow-float"),
                 ).filter(pl.col("date") >= start_full)
+                published = [date.fromisoformat(d) for d in dates]
+                if published:
+                    live_lf = live_lf.filter(~pl.col("date").is_in(published))
                 lf = pl.concat([lf, live_lf], how="diagonal_relaxed").unique(
                     subset=["symbol", "date"], keep="first"
                 )
@@ -1603,6 +1635,10 @@ class KlineRepository:
         if phase == "canonical":
             if canonical_latest is None:
                 return pl.DataFrame(), None
+            if self._enriched_cache_from_live:
+                # 刷新失败/预热中仍拿不到 canonical 缓存时 fail-closed，
+                # 绝不把 live 行当作 canonical 返回给研究/回测。
+                return pl.DataFrame(), None
             if cache_date is None or cache_date > canonical_latest:
                 frame = frame.filter(pl.col("date") <= canonical_latest)
                 cache_date = canonical_latest
@@ -1703,6 +1739,13 @@ class KlineRepository:
         if phase == "canonical":
             if canonical_latest is None:
                 return pl.DataFrame(), None
+            cache_from_live = (
+                self._etf_enriched_cache_from_live
+                if asset_type == "etf"
+                else self._index_enriched_cache_from_live
+            )
+            if cache_from_live:
+                return pl.DataFrame(), None
             if cache_date is None or cache_date > canonical_latest:
                 frame = frame.filter(pl.col("date") <= canonical_latest)
                 cache_date = canonical_latest
@@ -1715,37 +1758,13 @@ class KlineRepository:
         dirname = LIVE_ENRICHED_DIRNAME.get(asset_type)
         if not dirname:
             return None
-        base = self.store.data_dir / dirname
-        if not base.is_dir():
-            return None
-        latest: date | None = None
-        for entry in base.glob("date=*"):
-            if not entry.is_dir():
-                continue
-            try:
-                value = date.fromisoformat(entry.name[5:])
-            except ValueError:
-                continue
-            if latest is None or value > latest:
-                latest = value
-        return latest
+        dates = _partition_dates(self.store.data_dir / dirname)
+        return date.fromisoformat(dates[-1]) if dates else None
 
     def canonical_enriched_latest_date(self, asset_type: str = "stock") -> date | None:
         dirname = enriched_dirname(asset_type)
-        base = self.store.data_dir / dirname
-        if not base.is_dir():
-            return None
-        latest: date | None = None
-        for entry in base.glob("date=*"):
-            if not entry.is_dir():
-                continue
-            try:
-                value = date.fromisoformat(entry.name[5:])
-            except ValueError:
-                continue
-            if latest is None or value > latest:
-                latest = value
-        return latest
+        dates = _partition_dates(self.store.data_dir / dirname)
+        return date.fromisoformat(dates[-1]) if dates else None
 
     def get_live_enriched_day(
         self,
@@ -3001,7 +3020,10 @@ class KlineRepository:
         table = LIVE_ENRICHED_DIRNAME.get(asset_type)
         if not table:
             return
-        self._write_daily_partition(df, table)
+        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+
+        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
+        self._write_daily_partition(df.select(storage_cols), table)
 
     def replace_daily_rows(
         self, asset_type: str, day: date, incoming: pl.DataFrame, *,
@@ -3333,7 +3355,7 @@ class KlineRepository:
         `writer` 用于 canonical 单写者守卫；省略时按 registry owner 处理，
         仅为历史调用兼容，新增 canonical 写入口必须显式传入。
         """
-        _assert_writer(table, writer or owner_of(table))
+        _assert_writer(table, writer)
         if table in TABLES:
             df = normalize_frame(table, df)
         base = self.store.data_dir / table

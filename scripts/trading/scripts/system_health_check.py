@@ -187,7 +187,11 @@ def schema_contract():
         n for n in sorted(os.listdir(data))
         if not n.startswith(".") and n not in ignored and has_parquet(n)
     ]
-    unregistered = [t for t in disk_tables if t not in set(registry)]
+    # live 表由 canonical 派生、盘中才落盘，不参与「已登记 canonical 契约」比对。
+    unregistered = [
+        t for t in disk_tables
+        if t not in set(registry) and not t.endswith("_live")
+    ]
 
     # H2: 最近 5 个分区是否含契约必需列（顺序漂移只算告警）。
     audit = audit_tables(data_dir, registry, last=5, scan_all=False)
