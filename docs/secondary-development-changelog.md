@@ -2924,3 +2924,45 @@ v0.3.34 新增的 `test_minute_provider_stream.py` 与本仓既有的分钟落�
 > 升级复核提示：下次上游再改 `_write_minute_partition` 或分钟 canonical 列时，
 > 这两个适配点会再次触发。改完先跑 `test_minute_provider_stream.py` +
 > `test_canonical_writer_identity.py`，再跑全量。
+
+### 40. 上游 v0.3.34 升级（2026-11-09）
+
+**合并**：`git merge --no-ff v0.3.34` → 提交 `9f0531de`。上游 7 个提交，
+文本冲突 **3 个文件**（比 v0.3.33 的 5 个更少）：
+
+| 文件 | 冲突点 | 处理 |
+|---|---|---|
+| `data_providers/custom/provider.py` | 上游把 `get_minute` 改成生成器 `iter_minute` + `_fetch_minute_dataset` 收集器 | 采用上游结构；把本地「按 `_MINUTE_SCHEMA` 补 8 列」逻辑挪进收集器（新增 `_align_minute_columns`） |
+| `services/kline_sync.py` | 上游把分批/分段/限速下放数据源，删除核心内分批与 gtimg 前置源 | 采用上游 `sync_minute_batch`（交给源）；**保留** gtimg 实时前置源（在 `_fetch_minute_single`，未被冲突波及）、`_assert_writer`、`_MINUTE_CANONICAL_COLUMNS`、`_read_minute_partition_wide` |
+| `frontend/src/pages/Indices.tsx` | 上游把图表引擎统一为 `LightweightDaily`/`LightweightIntraday` | 采用上游组件；保留本地 `klineDateRange`（修过 UTC 时区问题） |
+
+**上游新增模块**（原样吸收）：`data_providers/minute_stream.py`（`RequestPacer`、
+`LegacyMinuteAdapter`、`iter_minute_frames`）、`data_providers/minute_normalizer.py`
+（`CANONICAL_MINUTE_COLS`、`_enforce_minute_beijing_wallclock` 等从 `kline_sync` 迁出）、
+`tickflow/request_guard.py`（`_sdk_call_with_deadline`）。
+
+**测试适配 3 处**（均为本地契约先于上游，不是绕过校验）：
+
+1. `test_minute_provider_stream.py`：写 canonical 补 `writer="minute_pipeline"`（D03 单写者守卫）
+2. `test_minute_provider_stream.py`：断言前按 8 列对齐（本地落盘多 `source` 列）
+3. `test_fuyao_historical_batch.py`：指数走 `get_index_daily` 的 historical 端点（本地二开补齐的扶摇指数能力），`single_calls` 不再为空
+
+**验证**：后端 `5171 passed, 8 skipped, 1 xfailed, 0 failed`；`tsc --noEmit` 通过；
+`pnpm test:indices` 通过；`pnpm build` 成功；升级面审计 66 个官方文件改动全部已登记；
+服务重启后 `/health` 返回 `version: 0.3.34`，7 个能力路由全部「可用」。
+
+### 41. 遗留待办（v0.3.34 升级后）
+
+按优先级排列，均为**已定位、未实施**：
+
+| # | 问题 | 位置 | 影响 | 建议 |
+|---|---|---|---|---|
+| T1 | `minute_refresh` 读 `kline_minute`（canonical）但写 `kline_minute_live`，盘中 canonical 不存在 → 判据恒为「需全天修复」 | `services/minute_refresh.py:265` vs `:360` | 2026-11-09 实测空转 190 轮，增量轮一次未跑 | 判据改读 live 表（与写入同表）；单独修只止血，不解决延迟 |
+| T2 | `minute_refresh` 的数据源 AxData `minute` 表盘中为空（盘后才 ingest） | `plugins/axdata/provider.py:737` `get_intraday_batch` | 即使修好 T1 仍无数据 | 需 AxData 侧提供盘中可读表，或改走 gtimg |
+| T3 | `intraday_persist` 全市场一轮 4.5~5.5 分钟（7330 只 × 单请求） | `services/intraday_persist.py`、`jobs/daily_pipeline.py:1773` | 列表页分钟K延迟 = 一轮耗时 + 5 分钟周期 | 股票段改读 AxData 批量，只保留 ETF/北交所走 gtimg |
+| T4 | TSP 分钟 live 表是否保留 | `schema_registry.py:508`、`data_catalog.py:76` | 决定 T1/T3 的改法 | 待用户决策：回退上游单表模型，还是保留分层 |
+| T5 | AxData `minute_live` 不含 ETF/LOF | `axdata/apps/api/intraday_routes.py:_stock_pool` | TSP 若改读 AxData 会缺 2173 只 ETF | 已确认「不拆表、ETF 应在同一张表」，需在 AxData 仓库实施（另开会话） |
+
+> T1~T3 的实测依据：2026-11-09 日志（`全量分钟[全天修复] 本轮返回空数据` 190 次）、
+> `kline_minute_live` 5573 只 × 241 根、`kline_etf_minute_live` 2173 只 × 241 根、
+> gtimg 单轮 4分48秒~4分55秒（14:01→14:06、14:31→14:36）。
