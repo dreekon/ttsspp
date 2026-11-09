@@ -6,8 +6,12 @@
 > - **LGDB** = 我们自建的 stockdb（NAS `10.10.10.10:7899`），TSP 的**事实库**，不是第三方包。
 > - **eltdx** = 第三方「通达信 7709 直连」客户端库（Mach-O 原生、Non-Commercial）。
 > - **AxData** = 第三方**开源数据平台框架**（`electkismet/AxData`，PyPI `axdata`），把一个接口层封在
->   9 个公开源之上共 **256 个接口**；它**既不是 LGDB，也不是 eltdx 的别名**，只是其中一个 source
+>   9 个公开源之上共 **277 个接口**；它**既不是 LGDB，也不是 eltdx 的别名**，只是其中一个 source
 >   （通达信）与 eltdx 共用同一条上游。
+>
+> ⚠️ **接口数量不要手抄**。AxData 是接口目录的唯一真相源，本项目通过
+> `scripts/ops/sync_axdata_catalog.py` 读取它导出的 `metadata/interface_catalog.json`。
+> 数量、字段、参数以那份 JSON 为准；本文出现的数字只是快照，会滞后。
 
 ---
 
@@ -17,7 +21,7 @@
 | :--- | :--- |
 | 谁的**历史最深** | 日K：eltdx / AxData（上市首日起，`000001` 1991-04-03）> LGDB（2000-01-04 起） |
 | 谁的**字段最宽** | LGDB 日K **21 列**（PE/PB/市值/换手/ST/量比），另两家只有 OHLCV+成交额 |
-| 谁的**面最广** | AxData（256 接口 / 8 个源，含财务、公告、研报、期货期权债券、港美股） |
+| 谁的**面最广** | AxData（277 接口 / 9 个源，含财务、公告、研报、期货期权债券、港美股） |
 | 谁的**吞吐最快** | LGDB（批量 K/V 前缀读）> AxData（全市场日K 约 8 分钟）> eltdx（逐只翻页） |
 | 谁**不可替代** | LGDB 的宽表日K；eltdx 的涨停原因/炸板明细；AxData 的跨源基本面与公告 |
 | 谁**互相重复** | eltdx 与 AxData 的「行情」部分**同源同窗口**（1m 都是 22,320 根、同起 2026-06-22），不要重复接 |
@@ -172,15 +176,15 @@ PY
 # AxData：广度 + 深度 + 吞吐（本轮部署目录）
 /Users/admin/projects/axdata/.venv/bin/python /Users/admin/projects/axdata/probe_depth.py
 
-# AxData：接口清单（256 个 / 8 个源）
-/Users/admin/projects/axdata/.venv/bin/python - <<'PY'
-import importlib, collections
-names = {}
-for s in ["tdx","tdx_ext","tencent","cninfo","eastmoney","sina","cls","kph","exchange"]:
-    m = importlib.import_module(f"axdata_core.sources.{s}.catalog")
-    names.update({k: v.source_name_zh for k, v in m.INTERFACES.items()})
-print(len(names), collections.Counter(names.values()))
-PY
+# AxData：接口清单（数量以 JSON 为准，不要手抄）
+cd /Users/admin/projects/axdata
+.venv/bin/python scripts/export_interface_catalog.py     # 刷新 metadata/interface_catalog.json
+
+# 在 TSP 侧读取（概况 / 结构校验 / 按关键词找接口）
+cd /Users/admin/projects/tsp
+python3 scripts/ops/sync_axdata_catalog.py
+python3 scripts/ops/sync_axdata_catalog.py --check
+python3 scripts/ops/sync_axdata_catalog.py --grep 净流入
 ```
 
 ---
