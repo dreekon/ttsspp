@@ -890,7 +890,15 @@ class QuoteService:
                     # 日K 只能等盘后聚合。走 LGDB 桥 (10.10.10.10:3021) 的 /realtime
                     # —— 桥自 v1.3.0 起实时主源就是腾讯 gtimg, 已处理科创板 688
                     # 股/手单位修正、500 只/批、60s 进程缓存, 不要另写一份直连。
-                    records = records + self._fetch_etf_realtime_via_bridge()
+                    #
+                    # 门控: 已经自带 ETF/LOF 覆盖的源 (如 axdata, 声明
+                    # covers_etf_realtime=True) 必须**跳过**桥补齐 —— 否则同一轮
+                    # 会同时出现「axdata 的 ETF」与「桥的 ETF」两份快照, 下游
+                    # _process_full_market_records 按 symbol 落盘时互相覆盖/重复计数。
+                    if getattr(provider, "covers_etf_realtime", False):
+                        logger.debug("数据源 %s 自带 ETF/LOF 实时覆盖, 跳过 3021 桥补齐", provider_name)
+                    else:
+                        records = records + self._fetch_etf_realtime_via_bridge()
                     # 订阅缺口补拉必须在桥补齐之后算 received, 否则桥已覆盖的
                     # ETF 会被再拉一遍, 并把 etf 误记为 partial 走 merge 路径。
                     partial_assets = set()

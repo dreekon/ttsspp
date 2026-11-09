@@ -1,0 +1,254 @@
+{
+  "success": true,
+  "data": {
+    "name": "daily",
+    "fields": [
+      {
+        "name": "ts_code",
+        "dtype": "string",
+        "nullable": false,
+        "description": "AxData stock identifier.",
+        "description_zh": "AxData 统一证券代码，例如 000001.SZ。",
+        "unit": null,
+        "aliases": [
+          "instrument_id"
+        ]
+      },
+      {
+        "name": "trade_date",
+        "dtype": "string",
+        "nullable": false,
+        "description": "Trading date in YYYYMMDD format.",
+        "description_zh": "交易日期，格式为 YYYYMMDD。",
+        "unit": null,
+        "aliases": [
+          "trade_time"
+        ]
+      },
+      {
+        "name": "open",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Open price.",
+        "description_zh": "开盘价。",
+        "unit": "CNY",
+        "aliases": []
+      },
+      {
+        "name": "high",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "High price.",
+        "description_zh": "最高价。",
+        "unit": "CNY",
+        "aliases": []
+      },
+      {
+        "name": "low",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Low price.",
+        "description_zh": "最低价。",
+        "unit": "CNY",
+        "aliases": []
+      },
+      {
+        "name": "close",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Close price.",
+        "description_zh": "收盘价。",
+        "unit": "CNY",
+        "aliases": []
+      },
+      {
+        "name": "pre_close",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Previous close as reported by the source (raw last close). On ex-rights days this differs from the exchange reference price; use `ref_close` for returns and price limits.",
+        "description_zh": "原始昨收价（数据源上报值）。除权日它与交易所除权参考价不同，算涨跌幅/涨跌停/振幅请用 `ref_close`，或直接用 `pct_chg`。",
+        "unit": "CNY",
+        "aliases": []
+      },
+      {
+        "name": "ref_close",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Exchange reference price (previous close adjusted for corporate actions). This is the denominator of `pct_chg`.",
+        "description_zh": "除权参考价，`pct_chg` 的分母。非除权日等于原始昨收，除权日由 `close / (1 + pct_chg/100)` 反推。",
+        "unit": "CNY",
+        "aliases": []
+      },
+      {
+        "name": "change",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Absolute price change.",
+        "description_zh": "涨跌额。",
+        "unit": "CNY",
+        "aliases": []
+      },
+      {
+        "name": "pct_chg",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Percentage price change.",
+        "description_zh": "涨跌幅。",
+        "unit": "percent",
+        "aliases": []
+      },
+      {
+        "name": "vol",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Trading volume in lots (1 lot = 100 shares for A-shares). This matches the downstream TSP `kline_daily.volume` contract; sources that report shares must divide by 100.",
+        "description_zh": "成交量，单位：手（A 股 1 手 = 100 股）。与下游 TSP `kline_daily.volume` 同口径；以「股」上报的源须除以 100 后再写入。",
+        "unit": "lot",
+        "aliases": [
+          "volume"
+        ]
+      },
+      {
+        "name": "amount",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Trading amount.",
+        "description_zh": "成交额，单位：千元。",
+        "unit": "thousand CNY",
+        "aliases": []
+      },
+      {
+        "name": "name",
+        "dtype": "string",
+        "nullable": true,
+        "description": "Security short name as reported by the source.",
+        "description_zh": "证券简称（源端上报值）。",
+        "unit": null,
+        "aliases": []
+      },
+      {
+        "name": "turnover",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Turnover rate in percent.",
+        "description_zh": "换手率，单位：百分比数值（0.85 表示 0.85%）。",
+        "unit": "percent",
+        "aliases": []
+      },
+      {
+        "name": "amplitude",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Intraday amplitude in percent: (high - low) / pre_close.",
+        "description_zh": "振幅，单位：百分比数值，(最高价 - 最低价) / 昨收。",
+        "unit": "percent",
+        "aliases": []
+      },
+      {
+        "name": "is_st",
+        "dtype": "boolean",
+        "nullable": true,
+        "description": "Whether the security carried an ST/ST* designation that day.",
+        "description_zh": "当日是否 ST/ST* 标记。",
+        "unit": null,
+        "aliases": []
+      },
+      {
+        "name": "vol_ratio",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Volume ratio versus recent average volume.",
+        "description_zh": "量比（相对近期均量的倍数）。",
+        "unit": null,
+        "aliases": []
+      },
+      {
+        "name": "total_share",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Total shares outstanding, unit: shares.",
+        "description_zh": "总股本，单位：股。",
+        "unit": "share",
+        "aliases": []
+      },
+      {
+        "name": "float_share",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Tradable shares outstanding, unit: shares.",
+        "description_zh": "流通股本，单位：股。",
+        "unit": "share",
+        "aliases": []
+      },
+      {
+        "name": "total_mv",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Total market value, unit: CNY.",
+        "description_zh": "总市值，单位：元。",
+        "unit": "CNY",
+        "aliases": []
+      },
+      {
+        "name": "float_mv",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Tradable market value, unit: CNY.",
+        "description_zh": "流通市值，单位：元。",
+        "unit": "CNY",
+        "aliases": []
+      },
+      {
+        "name": "pe_ttm",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Trailing twelve months price-to-earnings ratio.",
+        "description_zh": "市盈率 TTM。",
+        "unit": null,
+        "aliases": []
+      },
+      {
+        "name": "pb",
+        "dtype": "float64",
+        "nullable": true,
+        "description": "Price-to-book ratio.",
+        "description_zh": "市净率。",
+        "unit": null,
+        "aliases": []
+      },
+      {
+        "name": "vol_unit",
+        "dtype": "string",
+        "nullable": true,
+        "description": "Unit of the `vol` column for this row: `lot` (手) or `share` (股). A-shares conventionally use lots; sources reporting shares must say so here.",
+        "description_zh": "`vol` 列的单位：`lot`（手）或 `share`（股）。A 股约定用「手」；以「股」落盘的源必须在此标明。",
+        "unit": null,
+        "aliases": []
+      },
+      {
+        "name": "source",
+        "dtype": "string",
+        "nullable": true,
+        "description": "Upstream provider that produced this row, e.g. lgdb, tdx, exchange, tencent, eastmoney. Kept per row so mixed-source tables stay traceable.",
+        "description_zh": "该行数据的上游来源，例如 lgdb、tdx、exchange、tencent、eastmoney。按行记录，混源写入时可追溯每行来自哪个源。",
+        "unit": null,
+        "aliases": []
+      }
+    ],
+    "primary_key": [
+      "ts_code",
+      "trade_date"
+    ],
+    "date_field": "trade_date",
+    "datetime_field": null,
+    "description": "Daily OHLCV market data.",
+    "display_name_zh": "日线行情",
+    "interface_group": "本地数据/股票/行情数据",
+    "status": "ready",
+    "provider_field_mappings": {
+      "instrument_id": "ts_code",
+      "volume": "vol",
+      "trade_time": "trade_date"
+    }
+  }
+}

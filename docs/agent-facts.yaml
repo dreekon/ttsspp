@@ -100,6 +100,16 @@ facts:
     probe: path
     verified_at: "2026-11-01"
     note: "当前生效的数据源路由读自该文件: daily=fuyao, adj_factor=fuyao, realtime=fuyao, financial=fuyao, minute=lgdb, full_minute=lgdb。对应能力注册表见 backend/app/data_providers/capabilities.py 的 CAPABILITY_REGISTRY (7 项: daily/adj_factor/realtime/minute/depth5/financial/full_minute)。已知问题: full_minute 指向 lgdb 语义不匹配 (当日恒空)。"
+  data_source.axdata_api:
+    value: "http://127.0.0.1:8666/health"
+    probe: http
+    verified_at: "2026-11-08"
+    note: "AxData 本地常驻数据平台 (个人自用, 与 TSP 同机)。两条通道: `POST /v1/query` 只读**已入库**数据(永不请求第三方源) / `POST /v1/request/{interface}` 临时请求源端(不落库, 实时只能走这条)。`auth_enabled=false` 时回环免鉴权, 环境变量 AXDATA_API_BASE 可覆盖地址。已核实可查表: daily/adj_factor/minute/trade_cal/sector_member; 注意 `/v1/tables` 列出的 `stock_basic_exchange` **实际未 ingest**(查询报 parquet 不存在), 所以「表出现在清单里」不等于「有数据」。TSP 侧适配层: backend/app/plugins/axdata/ (插件, registry/capabilities 零改动)。"
+  data_source.axdata_facts:
+    value: "daily=7596 行/交易日; minute 起 2025-01-02; amount 单位=元"
+    probe: none
+    verified_at: "2026-11-08"
+    note: "接入前逐项实测的硬口径(改代码前先看这条): ①`daily.amount` 单位是**元**, `/v1/tables/daily` 的 `unit:thousand CNY` 是**错误元数据**, 绝不 ×1000 (510050.SH 20261106: vol 6,231,907 手×100×2.902≈18.05 亿 = amount 1,805,510,000); ②`pct_chg` 是百分数(1.46), `change` 是元(0.1699), 两个名字极易搞反; ③`pre_close` 是**交易所除权参考价**(= pct_chg 分母), 不是 TSP 的原始昨收 —— 除权日 688610.SH 20261019 AxData pre_close=80.57/ref_close=80.5717, 而 TSP 原始昨收是 113.00, 故**不得**把 AxData.pre_close 写进 TSP 的 pre_close 列; ④`ts_code` 后缀与 TSP symbol 同构但要过 symbol_codec(北交所 920xxx 在源端会被标成 .SH); ⑤`daily` **不含指数**(000001.SH 返 0 行), 指数日K仍需 fuyao; ⑥`minute` 只到 2025-01-02 起且当日依赖 AxData 自己 ingest; ⑦`/v1/query` 的 limit 上限 100000 且**无 offset**, 截断只能靠 `meta.count==limit` 判定后切日期窗口; ⑧`meta.count==0` 是合法空表, 未知表返回 404+`{detail}`, 两者必须分流。实时唯一可用接口是 `tencent_realtime_snapshot`(参数名是 `code` 不是 `codes`, 返回 meta.empty_codes); 已排除 stock_zh_a_spot_tx(茅台字段错位)/eastmoney_*(push2delay 延时+北交所后缀错)/etf_realtime_rank_tdx(榜单翻页漂移)。实测全市场实时 8105 条/13.7s, 日K 2000 只×1 年 14.1s。"
   data_source.etf_instruments_count:
     value: 2269
     probe: command

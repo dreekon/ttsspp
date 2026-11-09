@@ -1,0 +1,84 @@
+{
+  "success": true,
+  "data": [
+    {
+      "ts_code": "000001.SZ",
+      "trade_date": "20261102",
+      "open": 11.6,
+      "high": 11.74,
+      "low": 11.47,
+      "close": 11.54,
+      "pre_close": 11.64,
+      "ref_close": 11.640104902158564,
+      "change": -0.10010490215856471,
+      "pct_chg": -0.86,
+      "vol": 1594361.0,
+      "amount": 1850310000.0,
+      "vol_unit": "lot"
+    },
+    {
+      "ts_code": "000001.SZ",
+      "trade_date": "20261103",
+      "open": 11.56,
+      "high": 11.78,
+      "low": 11.42,
+      "close": 11.77,
+      "pre_close": 11.54,
+      "ref_close": 11.54034709285224,
+      "change": 0.22965290714775932,
+      "pct_chg": 1.99,
+      "vol": 2139674.0,
+      "amount": 2488700000.0,
+      "vol_unit": "lot"
+    },
+    {
+      "ts_code": "000001.SZ",
+      "trade_date": "20261104",
+      "open": 11.75,
+      "high": 11.86,
+      "low": 11.68,
+      "close": 11.74,
+      "pre_close": 11.77,
+      "ref_close": 11.769423558897243,
+      "change": -0.029423558897242685,
+      "pct_chg": -0.25,
+      "vol": 1437906.0,
+      "amount": 1689180000.0,
+      "vol_unit": "lot"
+    },
+    {
+      "ts_code": "000001.SZ",
+      "trade_date": "20261105",
+      "open": 11.71,
+      "high": 11.77,
+      "low": 11.56,
+      "close": 11.64,
+      "pre_close": 11.74,
+      "ref_close": 11.739788199697427,
+      "change": -0.0997881996974268,
+      "pct_chg": -0.85,
+      "vol": 1228997.0,
+      "amount": 1429430000.0,
+      "vol_unit": "lot"
+    },
+    {
+      "ts_code": "000001.SZ",
+      "trade_date": "20261106",
+      "open": 11.62,
+      "high": 11.85,
+      "low": 11.57,
+      "close": 11.81,
+      "pre_close": 11.64,
+      "ref_close": 11.640055194165189,
+      "change": 0.16994480583481142,
+      "pct_chg": 1.46,
+      "vol": 1640276.0,
+      "amount": 1927310000.0,
+      "vol_unit": "lot"
+    }
+  ],
+  "meta": {
+    "table": "daily",
+    "count": 5
+  }
+}

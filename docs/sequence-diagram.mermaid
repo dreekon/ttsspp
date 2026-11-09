@@ -1,0 +1,80 @@
+sequenceDiagram
+    autonumber
+    participant U as 用户/设置页
+    participant S as api/settings.py
+    participant P as services/preferences.py
+    participant L as data_providers/custom/loader.py
+    participant K as services/kline_sync.py
+    participant Q as services/quote_service.py
+    participant V as plugins/axdata/provider.py
+    participant M as plugins/axdata/mapping.py
+    participant C as plugins/axdata/client.py
+    participant A as AxData API :8666
+
+    Note over L,A: 启动期：探针决定「能否被切换」
+    L->>V: _call_check(availability)
+    V->>C: health() (2s 超时)
+    C->>A: GET /health
+    A-->>C: {status:ok, auth_enabled, core:{query:true}}
+    C-->>V: dict
+    V->>C: query("daily", limit=1)
+    C->>A: POST /v1/query
+    A-->>C: {success:true, data:[...], meta:{count}}
+    V-->>L: (True, "ok")  /  (False, "AxData API 未启动…")
+    L->>L: 可用→注册 _PROVIDERS[axdata]；不可用→仅记录 _PLUGIN_STATUS
+
+    Note over U,A: 切换路由（R-04，无需重启）
+    U->>S: 选择 daily ← axdata
+    S->>P: save daily_data_provider=axdata
+    P->>P: _validated_provider(白名单=custom.names())
+    S-->>U: capability-matrix.usable=true
+
+    Note over K,A: 日K 同步（P0 主链路）
+    K->>P: get_daily_data_provider() → "axdata"
+    K->>V: iter_daily(symbols, start, end)
+    V->>C: query_paged("daily", fields=[ts_code,trade_date,open,high,low,close,vol,amount,vol_unit], window)
+    C->>A: POST /v1/query (start_date/end_date, limit=100000)
+    A-->>C: rows + meta.count
+    alt meta.count == limit
+        C->>C: 窗口减半，继续翻页（页数上限 500）
+    end
+    C-->>V: list[dict]
+    V->>M: daily_from_rows(rows)
+    M->>M: to_symbol(ts_code) / norm_vol(vol,vol_unit) / norm_amount(amount) / to_date()
+    M-->>V: pl.DataFrame[8 列 canonical]
+    V->>V: filter_halt_days()
+    V-->>K: yield 每帧 ≤100k 行 (on_chunk_done 覆盖空批)
+    K->>K: 写 .daily_sync_staging → 提交 kline_daily/date=YYYY-MM-DD/part.parquet
+
+    Note over Q,A: 实时（D-2 节流）
+    Q->>V: get_realtime()
+    alt 距上一轮 < 15s 或缓存未过期(10s)
+        V-->>Q: 缓存帧（0 次上游请求）
+    else 需要新一轮
+        loop 每 500 码一批（≈21 批/全市场）
+            V->>C: request_interface("tencent_realtime_snapshot", {code:[...]})
+            C->>A: POST /v1/request/tencent_realtime_snapshot
+            A-->>C: rows(+meta.empty_codes)
+        end
+        V->>M: realtime_from_rows(rows)
+        M->>M: norm_pct(change_pct, percent) → /100 ; to_symbol()
+        M-->>V: list[dict] (change_pct 小数制)
+        V->>V: 写缓存 (rt:round, ts)
+        V-->>Q: records
+    end
+    Q->>Q: covers_etf_realtime=True → 跳过 _fetch_etf_realtime_via_bridge()
+
+    Note over K,A: 降级（R-05 / AC-8）
+    alt AxData 不可达（日K/分钟）
+        C-->>V: ProviderRequestError("AxData 请求失败: …")
+        V-->>K: raise
+        K->>K: stage_errors += "daily: AxData …"，本 stage 中止（绝不返回成功空表）
+    else AxData 不可达（实时）
+        V-->>Q: [] + WARNING（保留上一轮缓存）
+        Q->>Q: quote_freshness.state=stale，不 500、不白屏
+    end
+
+    Note over U,A: 回滚（<60s）
+    U->>P: daily_data_provider=fuyao / realtime_data_provider=fuyao
+    P-->>Q: data_source_stamp() 变化 → 本轮结果作废
+    Q->>Q: 下一轮走 fuyao 插件（原路径未删除）

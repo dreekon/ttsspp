@@ -1,0 +1,248 @@
+{
+ "success": true,
+ "data": [
+  {
+   "instrument_id": "600519.SH",
+   "symbol": "600519",
+   "exchange": "SSE",
+   "ex_date": "20240619",
+   "dividend_per_share": 30.876,
+   "per_share_bonus": 0.0,
+   "allotment_ratio": 0.0,
+   "allotment_price": 0.0,
+   "currency": "CNY"
+  },
+  {
+   "instrument_id": "600519.SH",
+   "symbol": "600519",
+   "exchange": "SSE",
+   "ex_date": "20241220",
+   "dividend_per_share": 23.882,
+   "per_share_bonus": 0.0,
+   "allotment_ratio": 0.0,
+   "allotment_price": 0.0,
+   "currency": "CNY"
+  },
+  {
+   "instrument_id": "600519.SH",
+   "symbol": "600519",
+   "exchange": "SSE",
+   "ex_date": "20250626",
+   "dividend_per_share": 27.673,
+   "per_share_bonus": 0.0,
+   "allotment_ratio": 0.0,
+   "allotment_price": 0.0,
+   "currency": "CNY"
+  },
+  {
+   "instrument_id": "600519.SH",
+   "symbol": "600519",
+   "exchange": "SSE",
+   "ex_date": "20251219",
+   "dividend_per_share": 23.957,
+   "per_share_bonus": 0.0,
+   "allotment_ratio": 0.0,
+   "allotment_price": 0.0,
+   "currency": "CNY"
+  },
+  {
+   "instrument_id": "600519.SH",
+   "symbol": "600519",
+   "exchange": "SSE",
+   "ex_date": "20260626",
+   "dividend_per_share": 28.02423,
+   "per_share_bonus": 0.0,
+   "allotment_ratio": 0.0,
+   "allotment_price": 0.0,
+   "currency": "CNY"
+  }
+ ],
+ "meta": {
+  "interface_name": "stock_adj_factor_fuyao",
+  "source": "fuyao",
+  "requested_fields": [
+   "instrument_id",
+   "symbol",
+   "exchange",
+   "ex_date",
+   "dividend_per_share",
+   "per_share_bonus",
+   "allotment_ratio",
+   "allotment_price",
+   "currency"
+  ],
+  "persisted": false,
+  "source_name": "同花顺",
+  "source_url": "https://fuyao.aicubes.cn/api/dump/market-dumps/adjustment-factors/download-url",
+  "dump": "adjustment-factors",
+  "rows": 5,
+  "requested_codes": 1,
+  "request_mode": "source_request",
+  "catalog_source": "axdata_core.provider_registry",
+  "interface": {
+   "name": "stock_adj_factor_fuyao",
+   "display_name_zh": "A股除权除息事件（同花顺）",
+   "source_code": "fuyao",
+   "source_name_zh": "同花顺",
+   "category": "历史行情",
+   "request_mode": "source_request",
+   "first_stage_strategy": "临时读取同花顺全市场除权除息事件 dump，返回每股口径明细，默认不入库。",
+   "source_ability": "Fuyao adjustment event dump",
+   "description": "字段为 dividend_per_share（每股派息，元）、per_share_bonus（每股送转股）、allotment_ratio（每股配股）、allotment_price（配股价，元/股）；同日拆行已合并，全零事件已丢弃。**AxData 不在这里推导复权因子** ——交易所参考价需要除权日前收盘，由调用方用自己的原始日K计算。",
+   "summary_zh": "临时读取同花顺全市场除权除息事件，返回每股口径明细。",
+   "description_zh": "字段为 dividend_per_share（每股派息，元）、per_share_bonus（每股送转股）、allotment_ratio（每股配股）、allotment_price（配股价，元/股）；同日拆行已合并，全零事件已丢弃。**AxData 不在这里推导复权因子** ——交易所参考价需要除权日前收盘，由调用方用自己的原始日K计算。",
+   "params_note_zh": "同花顺需要 FUYAO_API_KEY；dump 只含股票（无 ETF/LOF），按 release 缓存到本地，重复调用不重复下载。",
+   "params_example_zh": "client.call(\"stock_adj_factor_fuyao\", code=\"600519.SH\", start_date=\"20240101\")",
+   "parameters": [
+    {
+     "name": "code",
+     "dtype": "string",
+     "required": false,
+     "description": "证券代码，支持 000001.SZ 或逗号分隔多个；不传表示全市场。",
+     "description_zh": "证券代码，支持 000001.SZ 或逗号分隔多个；不传表示全市场。"
+    },
+    {
+     "name": "start_date",
+     "dtype": "string",
+     "required": false,
+     "description": "除权除息日起，YYYYMMDD；不传表示不设下限。",
+     "description_zh": "除权除息日起，YYYYMMDD；不传表示不设下限。"
+    },
+    {
+     "name": "end_date",
+     "dtype": "string",
+     "required": false,
+     "description": "除权除息日止，YYYYMMDD；不传表示不设上限。",
+     "description_zh": "除权除息日止，YYYYMMDD；不传表示不设上限。"
+    },
+    {
+     "name": "include_future",
+     "dtype": "boolean",
+     "required": false,
+     "description": "是否保留已公告但尚未实施的未来事件，默认 false。",
+     "description_zh": "是否保留已公告但尚未实施的未来事件，默认 false。",
+     "default": false
+    }
+   ],
+   "fields": [
+    {
+     "name": "instrument_id",
+     "dtype": "string",
+     "description": "AxData 统一证券代码。",
+     "description_zh": "AxData 统一证券代码。"
+    },
+    {
+     "name": "symbol",
+     "dtype": "string",
+     "description": "六位证券代码。",
+     "description_zh": "六位证券代码。"
+    },
+    {
+     "name": "exchange",
+     "dtype": "string",
+     "description": "交易所代码：SSE、SZSE 或 BSE。",
+     "description_zh": "交易所代码：SSE、SZSE 或 BSE。"
+    },
+    {
+     "name": "ex_date",
+     "dtype": "date",
+     "description": "除权除息日，格式 YYYYMMDD。",
+     "description_zh": "除权除息日，格式 YYYYMMDD。"
+    },
+    {
+     "name": "dividend_per_share",
+     "dtype": "number",
+     "description": "每股派息，单位：元。",
+     "description_zh": "每股派息，单位：元。"
+    },
+    {
+     "name": "per_share_bonus",
+     "dtype": "number",
+     "description": "每股送转股数。",
+     "description_zh": "每股送转股数。"
+    },
+    {
+     "name": "allotment_ratio",
+     "dtype": "number",
+     "description": "每股配股数。",
+     "description_zh": "每股配股数。"
+    },
+    {
+     "name": "allotment_price",
+     "dtype": "number",
+     "description": "配股价，单位：元/股。",
+     "description_zh": "配股价，单位：元/股。"
+    },
+    {
+     "name": "currency",
+     "dtype": "string",
+     "description": "币种。",
+     "description_zh": "币种。"
+    }
+   ],
+   "example": {
+    "request": {
+     "code": "600519.SH",
+     "start_date": "20240101"
+    },
+    "response": [
+     {
+      "instrument_id": "600519.SH",
+      "symbol": "600519",
+      "exchange": "SSE",
+      "ex_date": "20240619",
+      "dividend_per_share": 30.876,
+      "per_share_bonus": 0.0,
+      "allotment_ratio": 0.0,
+      "allotment_price": 0.0,
+      "currency": "CNY"
+     }
+    ]
+   },
+   "interface_name": "stock_adj_factor_fuyao",
+   "reference_sections": [],
+   "provider_id": "axdata.source.fuyao",
+   "asset_class": "stock",
+   "menu_path": [
+    "同花顺",
+    "历史行情"
+   ],
+   "collection": {
+    "supported": false,
+    "default_profile": null
+   },
+   "declared_trust_level": "official",
+   "effective_trust_level": "official",
+   "plugin_status": "enabled",
+   "enabled": true,
+   "built_in": true,
+   "required_config": [
+    {
+     "name": "FUYAO_API_KEY",
+     "kind": "credential",
+     "required": true,
+     "description": "同花顺 API key。可在 AxData 设置页「数据源凭据」中保存到本机，也可用环境变量 FUYAO_API_KEY 提供。"
+    }
+   ],
+   "config_schema": {
+    "required_config": [
+     {
+      "name": "FUYAO_API_KEY",
+      "kind": "credential",
+      "required": true,
+      "description": "同花顺 API key。可在 AxData 设置页「数据源凭据」中保存到本机，也可用环境变量 FUYAO_API_KEY 提供。"
+     }
+    ]
+   },
+   "collector_count": 0,
+   "dependency_count": 0,
+   "persisted": false
+  },
+  "params": {
+   "code": "600519.SH",
+   "start_date": "20240101"
+  },
+  "options": {},
+  "count": 5
+ }
+}

@@ -1,0 +1,127 @@
+classDiagram
+    direction LR
+
+    class MarketDataProvider {
+        <<Protocol>>
+        +str name
+        +ProviderCapabilities capabilities
+        +get_instruments(asset_type) pl.DataFrame
+        +get_daily(symbols, start_time, end_time, asset_type) pl.DataFrame
+        +get_adj_factors(symbols, start_time, end_time, asset_type) pl.DataFrame
+        +get_minute(symbols, start_time, end_time, asset_type, freq, on_chunk_done) pl.DataFrame
+        +get_realtime(universes, symbols) pl.DataFrame
+        +get_depth_batch(symbols) dict
+    }
+
+    class ProviderRequestError {
+        <<exception>>
+        +str message
+    }
+
+    class AxDataProvider {
+        +str name = "axdata"
+        +bool builtin = True
+        +bool covers_etf_realtime = True
+        +int minute_history_days = 5
+        +AxDataConfig config
+        +dict _rt_cache
+        +float _last_round_ts
+        +Lock _lock
+        +__init__(config)
+        +close()
+        +get_daily(symbols, start_time, end_time, asset_type, on_chunk_done) pl.DataFrame
+        +iter_daily(symbols, start_time, end_time, asset_type, on_chunk_done) Iterator~pl.DataFrame~
+        +get_minute(symbols, start_time, end_time, asset_type, freq, on_chunk_done) pl.DataFrame
+        +get_intraday_batch(symbols, count, asset_type) pl.DataFrame
+        +get_realtime() list~dict~
+        +get_realtime_symbols(symbols, asset_type) list~dict~
+        +get_realtime_indices(symbols) list~dict~
+        +test_dataset(dataset, symbols) dict
+        +_cached_round() list~dict~
+        +_fetch_round_batched(codes) list~dict~
+    }
+
+    class AxDataConfig {
+        +str base_url = "http://127.0.0.1:8666"
+        +dict datasets
+        +float timeout = 10.0
+        +int page_limit = 100000
+        +int rt_batch = 500
+        +float rt_round_ttl = 10.0
+        +float rt_min_interval = 15.0
+        +float rt_symbol_ttl = 5.0
+    }
+
+    class AxDataClient {
+        +str base_url
+        +str token
+        +float timeout
+        +httpx.Client _client
+        +health() dict
+        +query(table, fields, filters, start_date, end_date, limit) tuple
+        +query_paged(table, fields, filters, start_date, end_date, page_limit) Iterator~list~
+        +request_interface(name, params, fields) list~dict~
+        +close()
+    }
+
+    class mapping {
+        <<module: 唯一口径出口>>
+        +to_symbol(vendor_code) str
+        +to_date(trade_date) date
+        +to_datetime(trade_date, minute_time) datetime
+        +norm_vol(vol, vol_unit) float
+        +norm_pct(pct, source_unit) float
+        +norm_amount(amount) float
+        +check_amount_scale(df) None
+        +daily_from_rows(rows, asset_type, source) pl.DataFrame
+        +minute_from_rows(rows, asset_type, source) pl.DataFrame
+        +realtime_from_rows(rows) list~dict~
+    }
+
+    class SymbolCodec {
+        <<app/services/symbol_codec.py>>
+        +resolve(code) str
+        +require(code) str
+        +asset_type(code) str
+    }
+
+    class QuoteService {
+        +_fetch_full_market_quotes(final_boundary_ms) tuple
+        +_fetch_etf_realtime_via_bridge() list~dict~
+    }
+
+    class KlineSync {
+        +iter_daily_frames(symbols, capset, start_time, end_time, asset_type) Iterator
+        +sync_and_persist_daily_batch(symbols, repo, capset, ...) int
+        +_persist_daily_chunks(chunks, repo) int
+    }
+
+    class PluginLoader {
+        +_register_one_plugin(manifest) None
+        +_call_check(check_ref) tuple
+        +list_plugins() list~dict~
+    }
+
+    class CapabilityMatrix {
+        +build_capability_matrix(current, tickflow_tier) dict
+    }
+
+    class Preferences {
+        +get_daily_data_provider() str
+        +get_realtime_data_provider() str
+        +data_source_stamp() tuple
+    }
+
+    MarketDataProvider <|.. AxDataProvider : 结构实现(鸭子类型)
+    AxDataProvider *-- AxDataConfig
+    AxDataProvider --> AxDataClient : 唯一 HTTP 出口
+    AxDataProvider ..> mapping : 全部换算必须经此
+    AxDataProvider ..> ProviderRequestError : 明确失败时抛出
+    AxDataClient ..> ProviderRequestError : 4xx/5xx/超时归一
+    mapping ..> SymbolCodec : 复用裸码→symbol 唯一入口
+    PluginLoader ..> AxDataProvider : check/availability → 动态 import(entry)
+    CapabilityMatrix ..> PluginLoader : 读 plugin.yaml 的 datasets
+    KlineSync ..> AxDataProvider : iter_daily / get_daily / get_minute
+    QuoteService ..> AxDataProvider : get_realtime / _symbols / _indices
+    QuoteService ..> Preferences : 读取生效源
+    Preferences ..> PluginLoader : 白名单=custom.names()

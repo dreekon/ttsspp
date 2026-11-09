@@ -1,0 +1,640 @@
+{
+  "success": true,
+  "data": [
+    {
+      "instrument_id": "600519.SH",
+      "symbol": "600519",
+      "asset_type": "stock",
+      "name": "贵州茅台",
+      "quote_time": "20261106161458",
+      "last_price": 1453.0,
+      "pre_close": 1452.0,
+      "open": 1450.0,
+      "high": 1457.72,
+      "low": 1436.0,
+      "change": 1.0,
+      "change_pct": 0.07,
+      "amplitude_pct": 1.5,
+      "volume": 42848.0,
+      "amount": 6199528289.0
+    },
+    {
+      "instrument_id": "000001.SZ",
+      "symbol": "000001",
+      "asset_type": "stock",
+      "name": "平安银行",
+      "quote_time": "20261106161500",
+      "last_price": 11.81,
+      "pre_close": 11.64,
+      "open": 11.62,
+      "high": 11.85,
+      "low": 11.57,
+      "change": 0.17,
+      "change_pct": 1.46,
+      "amplitude_pct": 2.41,
+      "volume": 1640276.0,
+      "amount": 1927307591.0
+    },
+    {
+      "instrument_id": "510050.SH",
+      "symbol": "510050",
+      "asset_type": "etf",
+      "name": "上证50ETF华夏",
+      "quote_time": "20261106161451",
+      "last_price": 2.902,
+      "pre_close": 2.93,
+      "open": 2.891,
+      "high": 2.906,
+      "low": 2.886,
+      "change": -0.028,
+      "change_pct": -0.96,
+      "amplitude_pct": 0.68,
+      "volume": 6231907.0,
+      "amount": 1805505643.0
+    },
+    {
+      "instrument_id": "159915.SZ",
+      "symbol": "159915",
+      "asset_type": "etf",
+      "name": "创业板ETF易方达",
+      "quote_time": "20261106161448",
+      "last_price": 2.48,
+      "pre_close": 2.584,
+      "open": 2.485,
+      "high": 2.524,
+      "low": 2.465,
+      "change": -0.104,
+      "change_pct": -4.02,
+      "amplitude_pct": 2.28,
+      "volume": 55565896.0,
+      "amount": 13843109695.0
+    },
+    {
+      "instrument_id": "161725.SZ",
+      "symbol": "161725",
+      "asset_type": "etf",
+      "name": "白酒基金LOF",
+      "quote_time": "20261106161457",
+      "last_price": 0.585,
+      "pre_close": 0.589,
+      "open": 0.591,
+      "high": 0.592,
+      "low": 0.576,
+      "change": -0.004,
+      "change_pct": -0.68,
+      "amplitude_pct": 2.72,
+      "volume": 947964.0,
+      "amount": 55298284.0
+    },
+    {
+      "instrument_id": "920000.BJ",
+      "symbol": "920000",
+      "asset_type": "stock",
+      "name": "安徽凤凰",
+      "quote_time": "20261106153238",
+      "last_price": 11.24,
+      "pre_close": 11.48,
+      "open": 11.24,
+      "high": 11.45,
+      "low": 11.04,
+      "change": -0.24,
+      "change_pct": -2.09,
+      "amplitude_pct": 3.57,
+      "volume": 5819.0,
+      "amount": 6563914.0
+    },
+    {
+      "instrument_id": "000001.SH",
+      "symbol": "000001",
+      "asset_type": "index",
+      "name": "上证指数",
+      "quote_time": "20261106161401",
+      "last_price": 3649.18,
+      "pre_close": 3689.91,
+      "open": 3612.15,
+      "high": 3660.49,
+      "low": 3610.2,
+      "change": -40.73,
+      "change_pct": -1.1,
+      "amplitude_pct": 1.36,
+      "volume": 477042561.0,
+      "amount": 772634566231.0
+    },
+    {
+      "instrument_id": "399001.SZ",
+      "symbol": "399001",
+      "asset_type": "index",
+      "name": "深证成指",
+      "quote_time": "20261106161442",
+      "last_price": 11175.78,
+      "pre_close": 11471.09,
+      "open": 11044.56,
+      "high": 11303.22,
+      "low": 11044.56,
+      "change": -295.31,
+      "change_pct": -2.57,
+      "amplitude_pct": 2.25,
+      "volume": 569400962.0,
+      "amount": 885159900792.0
+    },
+    {
+      "instrument_id": "399006.SZ",
+      "symbol": "399006",
+      "asset_type": "index",
+      "name": "创业板指",
+      "quote_time": "20261106161457",
+      "last_price": 2465.23,
+      "pre_close": 2566.8,
+      "open": 2438.72,
+      "high": 2506.97,
+      "low": 2438.72,
+      "change": -101.57,
+      "change_pct": -3.96,
+      "amplitude_pct": 2.66,
+      "volume": 181680656.0,
+      "amount": 441068346895.0
+    },
+    {
+      "instrument_id": "000688.SH",
+      "symbol": "000688",
+      "asset_type": "index",
+      "name": "科创50",
+      "quote_time": "20261106161413",
+      "last_price": 1253.2,
+      "pre_close": 1286.68,
+      "open": 1221.67,
+      "high": 1288.38,
+      "low": 1219.53,
+      "change": -33.48,
+      "change_pct": -2.6,
+      "amplitude_pct": 5.35,
+      "volume": 11262095.0,
+      "amount": 89626587141.0
+    },
+    {
+      "instrument_id": "899050.BJ",
+      "symbol": "899050",
+      "asset_type": "index",
+      "name": "北证50",
+      "quote_time": "20261106153238",
+      "last_price": 888.48,
+      "pre_close": 910.07,
+      "open": 871.47,
+      "high": 899.76,
+      "low": 870.74,
+      "change": -21.59,
+      "change_pct": -2.37,
+      "amplitude_pct": 3.19,
+      "volume": 7692264.0,
+      "amount": 14000444057.0
+    }
+  ],
+  "meta": {
+    "interface_name": "tencent_realtime_snapshot",
+    "source": "tencent",
+    "requested_fields": [
+      "instrument_id",
+      "symbol",
+      "asset_type",
+      "name",
+      "quote_time",
+      "last_price",
+      "pre_close",
+      "open",
+      "high",
+      "low",
+      "change",
+      "change_pct",
+      "amplitude_pct",
+      "volume",
+      "amount"
+    ],
+    "persisted": false,
+    "source_name": "腾讯财经",
+    "source_url": "https://qt.gtimg.cn/q=sh600519,sz000001,sh510050,sz159915,sz161725,bj920000,sh000001,sz399001,sz399006,sh000688,bj899050",
+    "requested_codes": [
+      "600519.SH",
+      "000001.SZ",
+      "510050.SH",
+      "159915.SZ",
+      "161725.SZ",
+      "920000.BJ",
+      "000001.SH",
+      "399001.SZ",
+      "399006.SZ",
+      "000688.SH",
+      "899050.BJ"
+    ],
+    "empty_codes": [],
+    "request_mode": "source_request",
+    "catalog_source": "axdata_core.provider_registry",
+    "interface": {
+      "name": "tencent_realtime_snapshot",
+      "display_name_zh": "实时快照",
+      "source_code": "tencent",
+      "source_name_zh": "腾讯财经",
+      "category": "行情数据",
+      "request_mode": "source_request",
+      "first_stage_strategy": "临时请求腾讯财经快照，返回确认过的行情和估值字段，默认不入库。",
+      "source_ability": "Tencent realtime quote snapshot",
+      "description": "这个接口返回源端快照时间；价格单位为元或指数点，比例字段是百分比数值。",
+      "summary_zh": "临时获取腾讯财经快照，覆盖 A 股、指数和 ETF 的确认字段。",
+      "description_zh": "这个接口返回源端快照时间；价格单位为元或指数点，比例字段是百分比数值。",
+      "params_note_zh": "不传 fields 时返回上方全部字段；临时调用只查一次。",
+      "params_example_zh": "client.call(\"tencent_realtime_snapshot\", code=[\"000001.SZ\", \"600000.SH\"])",
+      "parameters": [
+        {
+          "name": "code",
+          "dtype": "string",
+          "required": true,
+          "description": "证券代码，支持 000001.SZ、600000.SH、920000.BJ、000001.SH、510050.SH 或列表。",
+          "description_zh": "证券代码，支持 000001.SZ、600000.SH、920000.BJ、000001.SH、510050.SH 或列表。"
+        }
+      ],
+      "fields": [
+        {
+          "name": "instrument_id",
+          "dtype": "string",
+          "description": "AxData 统一证券代码。",
+          "description_zh": "AxData 统一证券代码。"
+        },
+        {
+          "name": "symbol",
+          "dtype": "string",
+          "description": "六位证券代码。",
+          "description_zh": "六位证券代码。"
+        },
+        {
+          "name": "exchange",
+          "dtype": "string",
+          "description": "交易所代码：SSE、SZSE、BSE。",
+          "description_zh": "交易所代码：SSE、SZSE、BSE。"
+        },
+        {
+          "name": "asset_type",
+          "dtype": "string",
+          "description": "资产类型：stock、index、etf。",
+          "description_zh": "资产类型：stock、index、etf。"
+        },
+        {
+          "name": "name",
+          "dtype": "string",
+          "description": "证券简称。",
+          "description_zh": "证券简称。"
+        },
+        {
+          "name": "quote_time",
+          "dtype": "datetime",
+          "description": "源端行情时间，格式 YYYYMMDDHHMMSS。",
+          "description_zh": "源端行情时间，格式 YYYYMMDDHHMMSS。"
+        },
+        {
+          "name": "last_price",
+          "dtype": "number",
+          "description": "最新价，单位：元或指数点。",
+          "description_zh": "最新价，单位：元或指数点。"
+        },
+        {
+          "name": "pre_close",
+          "dtype": "number",
+          "description": "昨收价，单位：元或指数点。",
+          "description_zh": "昨收价，单位：元或指数点。"
+        },
+        {
+          "name": "open",
+          "dtype": "number",
+          "description": "开盘价，单位：元或指数点。",
+          "description_zh": "开盘价，单位：元或指数点。"
+        },
+        {
+          "name": "high",
+          "dtype": "number",
+          "description": "最高价，单位：元或指数点。",
+          "description_zh": "最高价，单位：元或指数点。"
+        },
+        {
+          "name": "low",
+          "dtype": "number",
+          "description": "最低价，单位：元或指数点。",
+          "description_zh": "最低价，单位：元或指数点。"
+        },
+        {
+          "name": "change",
+          "dtype": "number",
+          "description": "涨跌额，单位：元或指数点。",
+          "description_zh": "涨跌额，单位：元或指数点。"
+        },
+        {
+          "name": "change_pct",
+          "dtype": "number",
+          "description": "涨跌幅，百分比数值。",
+          "description_zh": "涨跌幅，百分比数值。"
+        },
+        {
+          "name": "volume",
+          "dtype": "number",
+          "description": "成交量，单位：手。腾讯对科创板（688/689）按「股」上报，适配器已除以 100 归一为「手」。",
+          "description_zh": "成交量，单位：手。腾讯对科创板（688/689）按「股」上报，适配器已除以 100 归一为「手」。"
+        },
+        {
+          "name": "amount",
+          "dtype": "number",
+          "description": "成交额，单位：元。",
+          "description_zh": "成交额，单位：元。"
+        },
+        {
+          "name": "amplitude_pct",
+          "dtype": "number",
+          "description": "振幅，百分比数值，(最高价 - 最低价) / 昨收 * 100。",
+          "description_zh": "振幅，百分比数值，(最高价 - 最低价) / 昨收 * 100。"
+        },
+        {
+          "name": "average_price",
+          "dtype": "number",
+          "description": "均价，单位：元；源端直接给出。",
+          "description_zh": "均价，单位：元；源端直接给出。"
+        },
+        {
+          "name": "vol_ratio",
+          "dtype": "number",
+          "description": "量比，源端直接给出。",
+          "description_zh": "量比，源端直接给出。"
+        },
+        {
+          "name": "inside_volume",
+          "dtype": "number",
+          "description": "内盘成交量，单位：手；科创板已归一。",
+          "description_zh": "内盘成交量，单位：手；科创板已归一。"
+        },
+        {
+          "name": "outside_volume",
+          "dtype": "number",
+          "description": "外盘成交量，单位：手；科创板已归一。",
+          "description_zh": "外盘成交量，单位：手；科创板已归一。"
+        },
+        {
+          "name": "entrust_ratio",
+          "dtype": "number",
+          "description": "委比，百分比数值；由五档委托量计算。",
+          "description_zh": "委比，百分比数值；由五档委托量计算。"
+        },
+        {
+          "name": "bid1_price",
+          "dtype": "number",
+          "description": "买一价，单位：元。",
+          "description_zh": "买一价，单位：元。"
+        },
+        {
+          "name": "bid1_volume",
+          "dtype": "number",
+          "description": "买一量，单位：手。",
+          "description_zh": "买一量，单位：手。"
+        },
+        {
+          "name": "bid2_price",
+          "dtype": "number",
+          "description": "买二价，单位：元。",
+          "description_zh": "买二价，单位：元。"
+        },
+        {
+          "name": "bid2_volume",
+          "dtype": "number",
+          "description": "买二量，单位：手。",
+          "description_zh": "买二量，单位：手。"
+        },
+        {
+          "name": "bid3_price",
+          "dtype": "number",
+          "description": "买三价，单位：元。",
+          "description_zh": "买三价，单位：元。"
+        },
+        {
+          "name": "bid3_volume",
+          "dtype": "number",
+          "description": "买三量，单位：手。",
+          "description_zh": "买三量，单位：手。"
+        },
+        {
+          "name": "bid4_price",
+          "dtype": "number",
+          "description": "买四价，单位：元。",
+          "description_zh": "买四价，单位：元。"
+        },
+        {
+          "name": "bid4_volume",
+          "dtype": "number",
+          "description": "买四量，单位：手。",
+          "description_zh": "买四量，单位：手。"
+        },
+        {
+          "name": "bid5_price",
+          "dtype": "number",
+          "description": "买五价，单位：元。",
+          "description_zh": "买五价，单位：元。"
+        },
+        {
+          "name": "bid5_volume",
+          "dtype": "number",
+          "description": "买五量，单位：手。",
+          "description_zh": "买五量，单位：手。"
+        },
+        {
+          "name": "ask1_price",
+          "dtype": "number",
+          "description": "卖一价，单位：元。",
+          "description_zh": "卖一价，单位：元。"
+        },
+        {
+          "name": "ask1_volume",
+          "dtype": "number",
+          "description": "卖一量，单位：手。",
+          "description_zh": "卖一量，单位：手。"
+        },
+        {
+          "name": "ask2_price",
+          "dtype": "number",
+          "description": "卖二价，单位：元。",
+          "description_zh": "卖二价，单位：元。"
+        },
+        {
+          "name": "ask2_volume",
+          "dtype": "number",
+          "description": "卖二量，单位：手。",
+          "description_zh": "卖二量，单位：手。"
+        },
+        {
+          "name": "ask3_price",
+          "dtype": "number",
+          "description": "卖三价，单位：元。",
+          "description_zh": "卖三价，单位：元。"
+        },
+        {
+          "name": "ask3_volume",
+          "dtype": "number",
+          "description": "卖三量，单位：手。",
+          "description_zh": "卖三量，单位：手。"
+        },
+        {
+          "name": "ask4_price",
+          "dtype": "number",
+          "description": "卖四价，单位：元。",
+          "description_zh": "卖四价，单位：元。"
+        },
+        {
+          "name": "ask4_volume",
+          "dtype": "number",
+          "description": "卖四量，单位：手。",
+          "description_zh": "卖四量，单位：手。"
+        },
+        {
+          "name": "ask5_price",
+          "dtype": "number",
+          "description": "卖五价，单位：元。",
+          "description_zh": "卖五价，单位：元。"
+        },
+        {
+          "name": "ask5_volume",
+          "dtype": "number",
+          "description": "卖五量，单位：手。",
+          "description_zh": "卖五量，单位：手。"
+        },
+        {
+          "name": "turnover_rate",
+          "dtype": "number",
+          "description": "换手率，百分比数值；指数可能为空。",
+          "description_zh": "换手率，百分比数值；指数可能为空。"
+        },
+        {
+          "name": "pe_dynamic",
+          "dtype": "number",
+          "description": "动态市盈率；不适用时为空。",
+          "description_zh": "动态市盈率；不适用时为空。"
+        },
+        {
+          "name": "pb",
+          "dtype": "number",
+          "description": "市净率；不适用时为空。",
+          "description_zh": "市净率；不适用时为空。"
+        },
+        {
+          "name": "total_market_value",
+          "dtype": "number",
+          "description": "总市值，源端确认口径为亿元。",
+          "description_zh": "总市值，源端确认口径为亿元。"
+        },
+        {
+          "name": "float_market_value",
+          "dtype": "number",
+          "description": "流通市值，源端确认口径为亿元。",
+          "description_zh": "流通市值，源端确认口径为亿元。"
+        },
+        {
+          "name": "total_share",
+          "dtype": "number",
+          "description": "总股本，单位：股。",
+          "description_zh": "总股本，单位：股。"
+        },
+        {
+          "name": "float_share",
+          "dtype": "number",
+          "description": "流通股本，单位：股。",
+          "description_zh": "流通股本，单位：股。"
+        },
+        {
+          "name": "limit_up_price",
+          "dtype": "number",
+          "description": "涨停价；不适用时为空。",
+          "description_zh": "涨停价；不适用时为空。"
+        },
+        {
+          "name": "limit_down_price",
+          "dtype": "number",
+          "description": "跌停价；不适用时为空。",
+          "description_zh": "跌停价；不适用时为空。"
+        },
+        {
+          "name": "currency",
+          "dtype": "string",
+          "description": "币种。",
+          "description_zh": "币种。"
+        }
+      ],
+      "example": {
+        "request": {
+          "code": [
+            "000001.SZ",
+            "600000.SH"
+          ]
+        },
+        "response": [
+          {
+            "instrument_id": "000001.SZ",
+            "symbol": "000001",
+            "exchange": "SZSE",
+            "asset_type": "stock",
+            "name": "平安银行",
+            "quote_time": "20260622144633",
+            "last_price": 10.64,
+            "pre_close": 10.52,
+            "open": 10.52,
+            "high": 10.67,
+            "low": 10.42,
+            "change": 0.12,
+            "change_pct": 1.14,
+            "volume": 1208120.0,
+            "amount": 1273923383.0,
+            "turnover_rate": 0.62,
+            "pe_dynamic": 4.8,
+            "pb": 0.45,
+            "total_market_value": 2064.79,
+            "float_market_value": 2064.76,
+            "limit_up_price": 11.57,
+            "limit_down_price": 9.47,
+            "currency": "CNY"
+          }
+        ]
+      },
+      "interface_name": "tencent_realtime_snapshot",
+      "reference_sections": [],
+      "provider_id": "axdata.source.tencent",
+      "asset_class": "stock",
+      "menu_path": [
+        "腾讯财经",
+        "行情数据"
+      ],
+      "collection": {
+        "supported": false,
+        "default_profile": null
+      },
+      "declared_trust_level": "official",
+      "effective_trust_level": "official",
+      "plugin_status": "enabled",
+      "enabled": true,
+      "built_in": true,
+      "required_config": [],
+      "config_schema": {
+        "required_config": []
+      },
+      "collector_count": 0,
+      "dependency_count": 0,
+      "persisted": false
+    },
+    "params": {
+      "code": [
+        "600519.SH",
+        "000001.SZ",
+        "510050.SH",
+        "159915.SZ",
+        "161725.SZ",
+        "920000.BJ",
+        "000001.SH",
+        "399001.SZ",
+        "399006.SZ",
+        "000688.SH",
+        "899050.BJ"
+      ]
+    },
+    "options": {},
+    "count": 11
+  }
+}

@@ -9,7 +9,11 @@
              无 OHLC, 但累计额差分 = 每分钟成交额 (mkline 缺 amount, 由此处补)
 
 单位契约 (2026-10-16 实测锁定, 与桥 v1.3.2 同规则):
-- mkline volume: 全板块「手」(实测 688698 收盘根 1766 手 × 100 × close = minute/query 额差)
+- mkline volume: 688/689 科创板「股」, 其余股票与 ETF 全板块「手」
+  (2026-11-08 对账: 688001/688698/689009 mkline 全天量 = 日K量 × 100;
+   600519/000001/300750/301097/603629/605128 及 510300/159915/588000 等 ETF 均为 × 1)
+  注意 688698 收盘根 1766 手 × 100 × close ≈ minute/query 额差 这一条旧实测
+  不能用来推「全板块手」——它只证明该根的量级, 不证明板块口径。
 - minute/query 累计量: 科创板 688/689 = 股, 其余 = 手 (qt 快照同源同规则)
 - TSP 契约 = 手; amount = 元
 
@@ -87,7 +91,11 @@ def _get_json(url: str, params: dict | None = None) -> Optional[dict]:
 
 
 def _minute_qt_vol_to_hand(cum_vol: float, bare_code: str) -> float:
-    """minute/query 累计量 → 手 (688/689 科创板=股, 其余=手; 与 qt 快照同源同规则)。"""
+    """gtimg 成交量 → 手 (688/689 科创板=股, 其余=手; 与 qt 快照同源同规则)。
+
+    mkline 与 minute/query 对科创板同为「股」口径 (2026-11-08 对账确认),
+    两条链共用本函数; 其余板块两个接口都已是「手」, 原样返回。
+    """
     if bare_code[:3] in ("688", "689"):
         return cum_vol / 100.0
     return cum_vol
@@ -96,6 +104,11 @@ def _minute_qt_vol_to_hand(cum_vol: float, bare_code: str) -> float:
 def _mkline_date_to_dt(d: str) -> str:
     """mkline datetime 'YYYYMMDDHHMM' → 'YYYY-MM-DD HH:MM:00' (kline_minute 契约)。"""
     return f"{d[0:4]}-{d[4:6]}-{d[6:8]} {d[8:10]}:{d[10:12]}:00"
+
+
+def _bare_code(gt: str) -> str:
+    """gtimg 代码 (sh688001) → 6 位裸码。"""
+    return gt[2:] if len(gt) == 8 and gt[:2] in ("sh", "sz", "bj") else gt
 
 
 def fetch_mkline_ohlc(symbol: str, bars: int = _MKLINE_MAX_BARS) -> Optional[list[dict]]:
@@ -112,6 +125,7 @@ def fetch_mkline_ohlc(symbol: str, bars: int = _MKLINE_MAX_BARS) -> Optional[lis
         return None
     node = (data.get("data") or {}).get(gt) or {}
     rows = node.get("m1") or node.get("mkline") or []
+    bare = _bare_code(gt)
     out: list[dict[str, Any]] = []
     for bar in rows:
         # bar: [datetime, open, close, high, low, volume, {}, chg]
@@ -123,7 +137,7 @@ def fetch_mkline_ohlc(symbol: str, bars: int = _MKLINE_MAX_BARS) -> Optional[lis
                 "close": float(bar[2]),
                 "high": float(bar[3]),
                 "low": float(bar[4]),
-                "volume": float(bar[5]),
+                "volume": _minute_qt_vol_to_hand(float(bar[5]), bare),
                 "amount": 0.0,  # mkline 无分钟额, 由 fetch_minute_amounts 差分补
                 "source": "gtimg",
             })

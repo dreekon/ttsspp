@@ -1,0 +1,42 @@
+# AxData — 本地常驻数据平台插件 (http://127.0.0.1:8666)
+# 纯 HTTP REST 源, 无额外 Python 依赖 (runtime: none)。
+# 与 TSP 同机常驻: 历史数据走 /v1/query (只读已入库), 实时走 /v1/request/* (不落库)。
+# AxData 默认 auth_enabled=false (回环免鉴权), 无 Token 也可用; 若开启鉴权则在设置页填写。
+
+name: axdata
+display_name: "AxData"
+runtime: none
+entry: app.plugins.axdata.provider:AxDataProvider
+check: app.plugins.axdata.provider:availability
+datasets: [daily, adj_factor, realtime, minute, depth5, financial, full_minute]
+api_key_env: AXDATA_API_TOKEN   # 声明后设置页提供 Token 输入框(先探后存, secrets.json 优先)
+description: |
+  ## 接入说明
+  本地常驻的 **AxData** 数据平台（默认 `127.0.0.1:8666`），两条通道物理分离：
+  **历史** 走 `/v1/query` 只读已入库数据；**实时** 走 `/v1/request/*` 临时请求源端（不落库）。
+
+  - `daily`：股票 + ETF/LOF 全覆盖（不复权原始价，`amount` 单位为**元**）。**不含指数**，指数日K自动回退原源。
+  - `realtime`：股票 + ETF/LOF + 指数一并覆盖（本源是唯一能补齐 ETF/LOF 的实时源，盘中不再依赖页面私有旁路）。
+  - `minute` / `full_minute`：分钟K，覆盖起点 **2025-01-02**；当日数据依赖 AxData 侧 ingest，未 ingest 时如实返回空。
+    本插件只读 `minute`（盘后正式表）。AxData 另有 `minute_live`（盘中快照聚合），
+    但其股票池**刻意排除 ETF/LOF**、且缺 `13:00:00` 一根（241 vs 242），故不消费；
+    当日分钟的真实来源是 TSP 本地 `kline_minute_live` / `kline_etf_minute_live`。
+  - `adj_factor`：**与 fuyao 同一口径**（除权除息事件 + 除权日前收盘 + 交易所参考价公式，单事件比值）。
+    事件取自 `stock_adj_factor_fuyao`（同花顺 dump，每股口径、含配股），前收盘取**本地
+    `kline_daily` 原始收盘**（AxData `daily` 有停牌期空洞 + 代码复用错配，会算错）。
+    全量对拍 41,181 条 fuyao 计算行，**41,161 条（99.95%）逐位一致**。
+    **不用** AxData 现成的两个因子接口：LGDB 那条只有 3 位小数且漏掉 98/99 条配股事件；
+    TDX 那条是日频前复权因子，反推倍数差 1e-4~1e-2，会误触发全市场 enriched 重算。
+  - `depth5`：五档盘口，量单位**手**（与 tdxquant 一致，直接透传）。批量 200 码/请求。
+  - `financial`：`metrics` / `income` / `balance_sheet` / `cash_flow` / `shares` 五表，
+    字段映射与 fuyao 插件同一 canonical（前端财务页与回测因子按此消费）。
+install_hint: "AxData 需在本机常驻（`uvicorn apps.api.main:app --port 8666`），未启动时插件灰显不可切换"
+homepage: "http://127.0.0.1:8666/docs"
+homepage_label: "AxData 接口文档"
+usage_notes:
+  - "`/v1/query` 单次上限 **10 万行**，本插件按 ≤12 交易日窗口自动切分，触顶自动切半，不丢行"
+  - "实时全市场一轮约 **17 批**（500 码/批），整轮缓存 10s + 最小轮间隔 15s，60s 轮询不会打爆上游"
+  - "分钟历史上游只到 **2025-01-02**，更早恒空（已知硬限制，不填补）"
+  - "`adj_factor` 的事件源不含 ETF/LOF（实测 510050.SH 返 0 行），该能力对 ETF 回退原源"
+  - "`financial` 为逐标的同步（源端无批量语义），全市场一轮耗时较长，与 fuyao 同量级"
+  - "停服时：实时软失败保留上一轮行情；日K/分钟同步任务 `failed` 并给出原因，绝不产出「成功的空表」"

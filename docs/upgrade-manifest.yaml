@@ -11,10 +11,10 @@
 #   - 纯新增测试/文档不需要登记，避免清单变成流水账。
 version: 1
 baseline:
-  commit: f60c2e5a3c3bf9eb910cc975fd58faa68c595cb6
-  describe: v0.3.33-110-gf60c2e5a
-  version: v0.3.33
-  recorded_at: "2026-11-07"
+  commit: 78def8bcabda6cef29e6bf8b580930eede85d5b3
+  describe: v0.3.34
+  version: v0.3.34
+  recorded_at: "2026-11-09"
 core_patches:
 - path: backend/app/api/abnormal.py
   level: L3
@@ -789,6 +789,37 @@ new_modules:
   kind: runtime
   purpose: stock-sdk provider 实现。
   wired_into: []
+- path: backend/app/plugins/axdata/provider.py
+  kind: runtime
+  purpose: AxData 内置数据源插件（daily/minute/full_minute/adj_factor/realtime/depth5/financial）。
+  wired_into: []
+  upgrade_note: |
+    v0.3.34 起分钟请求的分批由数据源负责（StreamingMinuteProvider.iter_minute）。
+    本文件的 iter_minute 是主实现、get_minute 仅作收集封装；升级时若上游改动
+    minute_stream 协议（如新增 iter_minute 参数、改动空帧语义），先改这里再跑
+    backend/tests/test_axdata_provider_minute.py。
+- path: backend/app/plugins/axdata/__init__.py
+  kind: runtime
+  purpose: AxData 插件包入口。
+  wired_into: []
+- path: backend/app/plugins/axdata/client.py
+  kind: runtime
+  purpose: AxData HTTP 客户端（分页 query_paged、行数上限、错误归一）。
+  wired_into:
+  - backend/app/plugins/axdata/provider.py
+- path: backend/app/plugins/axdata/mapping.py
+  kind: runtime
+  purpose: AxData 原始行 → TSP canonical 列（日K/分钟/因子/财务/盘口口径转换）。
+  wired_into:
+  - backend/app/plugins/axdata/provider.py
+- path: backend/app/plugins/axdata/plugin.yaml
+  kind: runtime
+  purpose: AxData 插件能力声明（声明 minute/full_minute，不声明累积因子）。
+  wired_into: []
+- path: backend/app/plugins/axdata/README.md
+  kind: runtime
+  purpose: AxData 插件口径与实测结论说明。
+  wired_into: []
 - path: backend/app/services/auction_snapshot.py
   kind: runtime
   purpose: 09:25 竞价快照采集与核验（全市场竞价异动扫描）。
@@ -797,6 +828,14 @@ new_modules:
 - path: backend/app/services/backfill_minute_from_lgdb.py
   kind: runtime
   purpose: 历史分钟K回补：LGDB → TSP kline_minute 分区（股→手 ÷100）。
+  wired_into: []
+- path: scripts/ops/audit_index_source_parity.py
+  kind: ops
+  purpose: 指数日K多源对拍（fuyao / LGDB / 本地分区）。
+  wired_into: []
+- path: scripts/ops/repair_minute_volume_unit.py
+  kind: ops
+  purpose: 分钟K 成交量单位修复（股→手 ÷100），复用 _write_minute_partition 单写者守卫。
   wired_into: []
 - path: backend/app/services/daily_partition_audit.py
   kind: runtime

@@ -2728,3 +2728,199 @@ git revert bb8f9f95
   根治需后端给 ETF 补时间戳，记录为后续待办。
 - **剩余观察项**：`MiniIntraday` 未复用 `intradayScale`，迷你分时与详情分时轴
   语义不一致（本次不修）。
+
+## §36 分钟K 成交量单位：LGDB 配置漏转 + gtimg 科创板漏转（2026-11-08）
+
+### 36.1 问题
+
+`kline_minute.volume` 契约是「手」。2026-11-08 全表对账（逐分区 `sum(volume)`
+与同日 `kline_daily.volume` 相比）发现两类分区写成了「股」，量级整体放大 100 倍：
+
+| 分区特征 | 分区数 | 行数 | 根因 |
+|---|---|---|---|
+| `source IS NULL` | 48 | 24,695,132 | `lgdb.yaml` 的 `minute`/`full_minute` 漏了 `volume: value / 100` |
+| `source='gtimg'` 且 688/689 | 16 | 1,051,095 | `gtimg_minute.fetch_mkline_ohlc` 直接取 `bar[5]` 当手 |
+
+受影响区间比最初报告的更广：除 `20260910–20260923`、`20261027–20261106`，
+还包括 `20260824–20260929`（每日 1~3 只）与 `20261016–20261026`（科创板 617 只）。
+
+### 36.2 根因
+
+1. **`data/data_sources/lgdb.yaml`**：`daily` / `realtime` 都写了
+   `transforms.volume: "value / 100"`，唯独 `minute` / `full_minute` 只转 `datetime`。
+   LGDB 分钟K 原始 `volume` 是「股」（实测 600519 2026-11-06 全天 4,282,700），
+   直接落库就放大了 100 倍。
+2. **`services/gtimg_minute.py`**：模块注释曾断言「mkline volume 全板块手」，
+   依据是 688698 单根收盘量的推算。2026-11-08 用「全天 mkline 量 vs 日K量」重测
+   后发现只有 688/689 是「股」（×100），其余股票与 ETF 都是「手」（×1）。
+   同模块的 `_minute_qt_vol_to_hand()` 早已写好科创板 ÷100，但**从未被调用**——
+   `fetch_mkline_ohlc` 直接取了 `bar[5]`。
+
+### 36.3 修复
+
+- `lgdb.yaml`：`minute` / `full_minute` 补 `volume: "value / 100"`。
+- `gtimg_minute.py`：`fetch_mkline_ohlc` 改为经 `_minute_qt_vol_to_hand(bar[5], bare)`
+  归一；同步更正模块注释里「全板块手」的错误结论与实测依据。
+- 新增 `scripts/ops/repair_minute_volume_unit.py`：按
+  `(分区, source, 板块)` 用日K交叉验证 `ratio = Σminute / daily`，
+  `ratio∈[50,200]` 才整组 ÷100（不做数值启发式）；`--audit` / `--dry-run` /
+  `--apply`（自动 tar 备份）三档，写入复用 `_write_minute_partition` 的
+  单写者守卫与原子替换，幂等。
+
+### 36.4 第二道闸：为什么不能只看「与日K 差 100 倍」
+
+`ratio ≈ 100` 有两种成因，只有第一种该修：
+
+| 成因 | `Σamount / Σvolume` 是否落在当日 `[low, high]` | 处理 |
+|---|---|---|
+| 分钟量是「股」 | 是 | ÷100 |
+| **日K 的 amount 被放大 100 倍** | 否（`≈100×股价`） | **不动**，错在日K |
+
+实测反例（若不加这道闸就会被改错）：`600010.SH` 2025-10-14 分钟
+`Σamount/Σvolume = 3.00`，落在当日 2.88~3.07 内 → 分钟数据本来就对；
+而日K `amount/volume/100 = 300.33`，是日K 的 amount 错了 100 倍。
+同理 `601868.SH` 2026-03-12、`000725.SZ` 2026-05-22/05-26/05-27/06-05/06-08。
+
+脚本因此同时统计 `shares_confirmed`（`amount/volume` 在区间内）与
+`lots_confirmed`（`amount/(volume×100)` 在区间内），前者过半才修；
+后者过半单独列为「错在日K」，只报告不改。
+
+### 36.5 验证与执行结果
+
+- 新增 `tests/test_gtimg_minute_volume_unit.py`（科创板 ÷100、非科创板不变、
+  额差分合并不改口径）与 `tests/test_custom_minute_config.py` 两个 LGDB 契约测试；
+  回滚修复后 5 条测试转红，恢复后转绿。
+- `pytest -k "minute or gtimg or custom"`：**659 passed, 1 skipped**。
+- 临时副本演练：`2026-11-06` / `2026-10-16` / `2026-09-10` 三区修复后，
+  分钟 VWAP 命中率由 0~87.8% 升到 **99.6~100%**，`amount` 0 行变化。
+- **2026-11-08 13:47 已对真实数据执行**（周日，无盘中写入窗口）：
+  `--apply` 修复 **49 个分区 / 25,746,227 行**，
+  备份 `data/backup/minute_volume_unit-20261108-134703.tar.gz`；
+  复跑 `--audit` 待修 **0 组**（幂等）。
+- 修复后全表复检：`source` 为空的分区 `amount/volume/100 ≈ close` **100.0%**
+  （102,022/102,022 标的），与日K 成交量比值全部落在 ~1，`still_100x = 0`。
+- 服务已于 13:50 重启，进程内实测 `minute`/`full_minute` 转换生效
+  （156,100 股 → 1,561 手）。
+
+### 36.6 不在本次范围（已确认是别的缺陷）
+
+- **日K `amount` 被放大 100 倍**：全表 6504 个日K分区中 12 个分区共 35 行
+  （`600010` 2025-10-14、`601868` 2026-03-12、`000725` 5 天等）。这些行
+  分钟数据正确、日K amount 错，属 fuyao/LGDB 日K 写入侧问题，需另开单。
+- **LGDB 分钟原始量自身放大**：`605128` 2026-03-03 等 22 个 (分区, 标的) 组，
+  LGDB 原始 `volume` 就是 `amount/close` 的 100 倍，分钟 VWAP 因此落在
+  当日区间外。脚本归入「需人工确认」，不动 —— 修了反而会错。
+- `kline_etf_minute` 已核对无此问题（`source` 无 null，ETF mkline 为「手」，
+  与日K 比值 100% 落在 ~1）。
+
+## §37 AxData 插件补齐 `adj_factor` / `depth5` / `financial`（2026-11-09）
+
+### 37.1 问题
+
+AxData 插件的 `plugin.yaml` 只声明了 `daily` / `realtime` / `minute` / `full_minute`，
+设置页的「除权因子 / 五档盘口 / 财务数据」三项看不到 AxData 候选 —— 与
+「AxData 是 lgdb + fuyao 的合体版」这个定位不符。原因是早期结论
+（`adj_factor` 一律不可用）基于 AxData 现成的两个因子接口，没有继续找第三条路。
+
+### 37.2 复权因子：三个通道实测，只有第三条能用
+
+| 通道 | 实测结论 |
+| :--- | :--- |
+| `stock_adj_factor_lgdb` | `event_multiplier` 只有 **3 位小数**；且**漏配股** —— 99 条配股事件里 **98 条** `mult=1.0`，会让 92 只股票复权价错 |
+| `stock_adj_factor_tdx` | 日频前复权因子反推单事件倍数差 **1e-4 ~ 1e-2**，远超 `_merge_adj_factor_store` 的 `1e-9` 阈值 → 每次同步都误判「因子变了」，触发全市场 enriched 重算 |
+| **事件 dump + 交易所公式** | ✅ 与 fuyao 同一口径 |
+
+第三条路需要在 AxData 侧新增 `stock_adj_factor_fuyao`（同花顺
+`adjustment-factors` 全市场 dump 的透传接口）：只输出**每股口径事件明细**
+（`dividend_per_share` / `per_share_bonus` / `allotment_ratio` / `allotment_price`），
+**不在 AxData 里推导因子** —— 交易所参考价需要除权日前收盘，AxData 没有与调用方
+同源的原始日K。因子推导留在 TSP。
+
+### 37.3 TSP 侧：前收盘必须用本地 `kline_daily`
+
+先按「AxData `daily` 取前收盘」实现，全量对拍 41,223 条 fuyao 计算行只到
+**98.7%**（40,626/41,153）。定位到两条 `daily` 的硬缺陷：
+
+1. **停牌期空洞**：`000825.SZ` 2018-04-16 ~ 2018-09-14 整段缺失，除权日
+   2018-07-10 只能回看到 2017-06-30 的收盘 → 因子 1.0584，正确值 1.0417；
+2. **代码复用错配**：`302132.SZ` 2014 年收盘是重组前旧标的的 5.6 元档，
+   TSP 本地是 17.22 元。
+
+改成读本地 `data/kline_daily`（一次 `scan_parquet` 投影 3 列 + 标的下推，
+1,570 万行 2.6s）后：**41,161/41,181 逐位一致（99.95%）**，余 42 条是本地无该
+标的 K 线，另有 20 条是 **fuyao 自身配价缺陷**（存的 `prev_close` 不是前一交易日
+收盘，如 `600704.SH` 2020-06-11）。
+
+### 37.4 性能与精度取舍
+
+- 逐事件版本 `adj_factor_from_events` 对每个事件重排整条序列（O(n²)），全市场
+  要 66s → 改成 `bisect` 定位（35s）；
+- 再改成 `join_asof` 定位 + 逐事件标量精算（`mapping.adj_factor_from_frame`）→
+  **14.7s**。**参考价与比值刻意不整体向量化**：polars 的向量化除法与 Python 标量
+  在 1 ULP 上会差（实测 9/118 行差 2e-16），而下游 `_merge_adj_factor_store`
+  拿 1e-9 做阈值，1 ULP 会让这些标的被误判「因子变了」并触发 enriched 重算。
+
+### 37.5 其余两项
+
+- `depth5` 走 `stock_order_book_tdx`（200 码/批），量单位**手**直接透传；
+- `financial` 五表映射到与 fuyao 相同的 canonical 列（`metrics` 走
+  `stock_financial_indicators_fuyao`，`cash_flow` 走新浪长表，`shares` 走巨潮）。
+
+### 37.6 验证
+
+- TSP 全量 `5,088 passed`；AxData 全量 `1,678 passed`；
+- 设置页 `/api/settings/capability-matrix` 七项能力全部出现 `axdata` 候选；
+- `test_dataset` 五项试拉均有数据（`adj_factor` 17 行 / `depth5` 2 行 /
+  `financial` 2 行 / `daily` 42 行 / `realtime` 2 行）。
+
+## §38 AxData 分钟流式入口 `iter_minute`：对齐 v0.3.34 源内分批契约（2026-11-09）
+
+### 38.1 问题
+
+v0.3.34 把分钟请求的「分批 / 分页 / 限频 / 有界输出」从 `kline_sync` 移到数据源
+（`StreamingMinuteProvider.iter_minute`，见 `data_providers/minute_stream.py`）。
+宿主只消费有界帧，边拉边落盘；缺 `iter_minute` 的源由 `LegacyMinuteAdapter`
+兜底成「一次性整帧」。
+
+AxData 原先只有 `get_minute`，升级后会自动落进适配器分支 —— **不报错但退化**：
+全市场分钟同步重新变成整表攒内存，中途重启丢掉整轮进度（正是 v0.3.34 要修的
+`2026-09-30 4h 进度归零` 场景）。
+
+### 38.2 改法：照上游 tdxquant 的范式，`iter_minute` 作主实现
+
+`get_minute` 不再自己写循环，改为收集 `iter_minute` 的帧后 `concat`。这样只有
+一份分批逻辑，不会出现「流式与非流式口径漂移」的技术债：
+
+- 分批口径仍由源决定：`MINUTE_SYMBOL_CHUNK = 300` × 单日窗口，宿主不二次拆批；
+- 空日 / 空块**不产帧**（宿主无需判空即可落盘），与 tdxquant 一致；
+- 请求失败**上抛** `ProviderRequestError`：历史同步要把该轮标记失败，不能当
+  「无数据」静默跳过全市场（与 `get_intraday_batch` 的如实返空语义区分开）。
+
+`asset_type` / `freq` 的非 1m 分支保持原样：告警后返回空，不伪造聚合。
+
+### 38.3 验证
+
+- `test_axdata_provider_minute.py` 15 passed（新增 3 条：逐帧产出、去重后分块、
+  失败上抛）；
+- 合并 v0.3.34 后实测 `with_minute_stream(AxDataProvider)` 返回**原对象**
+  （`is` 同一实例），确认走原生 `iter_minute` 而非 `LegacyMinuteAdapter`；
+- 端到端（真实 provider + 宿主 `sync_minute_batch`）：两日窗口 → 2 次请求、
+  `on_segment` 收到 1 帧 242 行并立即落盘，流式路径按契约返回空帧。
+
+### 38.4 与上游测试的两处适配（不是绕过校验）
+
+v0.3.34 新增的 `test_minute_provider_stream.py` 与本仓既有的分钟落盘契约有
+两处不一致，升级时按**本仓契约**适配该测试，而不是放宽生产代码：
+
+| 上游测试写法 | 本仓契约 | 适配 |
+|---|---|---|
+| `_write_minute_partition(frame, dir)` 不传 `writer` | 写 canonical 表必须显式声明 writer（D03 单写者守卫，`_assert_writer`） | 补 `writer="minute_pipeline"` |
+| 按 8 列断言 `repo.get_minute()` 结果 | 落盘统一补第 9 列 `source`（`_MINUTE_CANONICAL_COLUMNS`） | 断言前 `.select(frame([]).columns)` |
+
+两处差异都源自**本地先于上游引入的约束**（v0.3.33 及更早即已存在，上游 v0.3.34
+仍是 8 列、无 writer）。因此 `writer` 参数与 9 列契约都保留，不向上游回退 ——
+回退会拆掉单写者守卫和残缺分区补列，属于实打实的功能退化。
+
+> 升级复核提示：下次上游再改 `_write_minute_partition` 或分钟 canonical 列时，
+> 这两个适配点会再次触发。改完先跑 `test_minute_provider_stream.py` +
+> `test_canonical_writer_identity.py`，再跑全量。

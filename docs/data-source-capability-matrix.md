@@ -228,3 +228,35 @@ TSP 对 eltdx 的实际依赖只有三块：`ext_limit_board`（涨停/跌停/�
 **若确实要摆脱 eltdx（例如迁 Linux/ARM）**，可行路径是：涨停/跌停用东财池，炸板用
 「最高价 == 涨停价 且 收盘 < 涨停价」自算（权威价已有 D5 结论：理论价与权威价 0 差异），
 原因字段降级为 `sector`，并接受「历史分区只能按新口径往下写、不能等价回补」。
+
+---
+
+## 10. 专项：AxData 作为 TSP 插件接入后的口径（2026-11-08 新增实测）
+
+本节记录**插件落地后**的口径，供后来者改代码前核对。适配层在
+`backend/app/plugins/axdata/`（`plugin.yaml` + `client.py` + `mapping.py` + `provider.py`），
+`registry.py` / `capabilities.py` 零改动，新增 Python 依赖 0（纯 HTTP）。
+
+| 项 | 实测结论 | 对 TSP 的影响 |
+| :--- | :--- | :--- |
+| 声明数据集 | `daily` / `adj_factor` / `realtime` / `minute` / `depth5` / `financial` / `full_minute` | 设置页七项能力都可切到 axdata |
+| `adj_factor` 走事件自算 | `stock_adj_factor_fuyao`（同花顺 dump，**每股**口径、含配股）+ **本地 `kline_daily` 前收盘** + 交易所参考价公式 | 与现有 fuyao 因子 **41,161/41,181 逐位一致（99.95%）**；**不声明**用 AxData 现成的两个因子接口（LGDB 那条 3 位小数且漏 98/99 条配股，TDX 那条反推差 1e-4~1e-2，都会污染数据） |
+| `adj_factor` 前收盘来源 | 本地 `kline_daily`（1,570 万行投影 2.6s），**不用 AxData `daily`** | `daily` 实测有停牌期空洞（`000825.SZ` 2018-04-16~09-14 全缺）+ 代码复用错配（`302132.SZ` 2014 年收盘是旧标的 5.6 元档），只用它会把一致率拉到 98.7% |
+| `daily` 单位 | `vol`=手、`amount`=**元**、`pct_chg`=百分数、`change`=元 | `/v1/tables/daily` 的 `thousand CNY` 是错误元数据，绝不 ×1000 |
+| `daily.pre_close` | 实为**交易所除权参考价**（= `pct_chg` 分母），不是原始昨收 | `688610.SH` 20261019: AxData 80.57 / TSP 原始昨收 113.00 → **不透传** |
+| `daily` 覆盖面 | 股票 + ETF/LOF/REIT，**7,596 行/交易日**；**不含指数** | 指数日K（`000001.SH` 等）返 0 行，自动回退 fuyao |
+| `minute` 覆盖面 | 起点 **2025-01-02**，`000001.SZ` 20261106 = **242 根** | 与既有 `kline_minute` 分区行数逐位一致（同源） |
+| `full_minute` | 当日依赖 AxData 自己 ingest；未 ingest → 空 | 空即空，不伪造；覆盖起点处标注 |
+| 实时接口 | 唯一可用 `tencent_realtime_snapshot`（参数名 `code`） | 覆盖股票/ETF/**LOF**/指数（含北证50 `899050.BJ`） |
+| 实时吞吐 | 全市场 8,160 码 → **8,105 条 / 13.7s**（17 批 × 500 码） | 60s 轮询 + 10s 整轮缓存 + 15s 最小间隔，不打爆上游 |
+| 日K吞吐 | 单标的 36 年 **7.0s**；2,000 只 × 1 年 **14.1s**（37.99 万行） | 窗口按标的数自动放大，每帧 ≤10 万行 |
+| 分页 | `/v1/query` limit 上限 100000，**无 offset** | `meta.count==limit` 即视为截断 → 切半日期窗口；单日仍截断则**抛错** |
+
+**已排除的接口**（看似可用实则有毒，勿再试）：`stock_zh_a_spot_tx`（茅台返
+`last_price=6.7`，字段错位）、`eastmoney_stock_realtime_snapshot`（打 `push2delay`
+延时源，且把 `920xxx` 标成 `.SH`）、`etf_realtime_rank_tdx` 做全量（榜单按涨跌幅排序，
+翻页期间漂移 → 重复/漏行）。
+
+**ETF 实时去重门**：`quote_service._fetch_full_market_quotes` 原本无条件追加
+`_fetch_etf_realtime_via_bridge()`（3021 桥）。axdata 声明 `covers_etf_realtime=True`
+后必须跳过桥补齐，否则同一轮里 ETF 会有两份快照。
