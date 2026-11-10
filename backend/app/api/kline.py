@@ -1824,6 +1824,7 @@ def get_minute_gaps(
         symbols=[s.strip() for s in symbols.split(",") if s.strip()] if symbols else None,
         dates=[d.strip() for d in dates.split(",") if d.strip()] if dates else None,
         limit=limit,
+        include_live=True,
     )
 
 

@@ -14,7 +14,7 @@ monkeypatch 替换; 自定义源侧用内存 fake provider 走真实边界包装
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import polars as pl
 
@@ -270,6 +270,53 @@ def test_consecutive_empty_rounds_escalate_to_full(tmp_path, monkeypatch):
     svc._run_round()
     assert calls["modes"] == ["increment", "increment", "full"]
     assert svc.status()["last_mode"] == "full"
+
+
+# ── 覆盖度判据读取路径: live 优先, canonical 回退 ───────────────────
+
+
+def _write_today_minute(root, table: str, *, lag_minutes: float) -> None:
+    from app.market_time import cn_now, cn_today
+
+    day = cn_today()
+    latest = cn_now().replace(tzinfo=None) - timedelta(minutes=lag_minutes)
+    target = root / table / f"date={day.isoformat()}"
+    target.mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "datetime": [latest],
+        "open": [10.0], "high": [10.5], "low": [9.9], "close": [10.2],
+        "volume": [1000.0], "amount": [10200.0],
+    }).write_parquet(target / "part.parquet")
+
+
+def test_coverage_reads_live_partition_when_canonical_absent(tmp_path, monkeypatch):
+    """盘中 canonical 无当日分区、live 有 → 判据读 live, 走增量而非全天修复。"""
+    svc = _svc(tmp_path, monkeypatch)
+    svc._repo.store.data_dir = tmp_path
+    _write_today_minute(tmp_path, "kline_minute_live", lag_minutes=0.5)
+
+    assert svc._today_coverage_lag_minutes() is not None
+    assert svc._select_mode() == "increment"
+
+
+def test_coverage_prefers_live_over_stale_canonical(tmp_path, monkeypatch):
+    """live 比 canonical 新鲜时以 live 为准 (canonical 可能是旧快照)。"""
+    svc = _svc(tmp_path, monkeypatch)
+    svc._repo.store.data_dir = tmp_path
+    _write_today_minute(tmp_path, "kline_minute", lag_minutes=30)
+    _write_today_minute(tmp_path, "kline_minute_live", lag_minutes=0.5)
+
+    assert svc._select_mode() == "increment"
+
+
+def test_coverage_falls_back_to_canonical_when_live_absent(tmp_path, monkeypatch):
+    """live 无当日分区时仍回退 canonical, 不因改读取路径丢判据。"""
+    svc = _svc(tmp_path, monkeypatch)
+    svc._repo.store.data_dir = tmp_path
+    _write_today_minute(tmp_path, "kline_minute", lag_minutes=0.5)
+
+    assert svc._select_mode() == "increment"
 
 
 # ── 自定义源 (full_minute 路由) 轮次 ────────────────────────────────

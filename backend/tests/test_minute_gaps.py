@@ -54,6 +54,28 @@ def test_complete_day_reports_no_gap(tmp_path):
     assert r["complete_dates"] == ["2026-10-22"]
 
 
+def test_live_partition_scanned_when_include_live(tmp_path):
+    """盘中当日只落 live 表: include_live 时体检必须覆盖当日, 同日 canonical 优先。"""
+    minute_dir = tmp_path / "kline_minute"
+    live_dir = tmp_path / "kline_minute_live"
+    _write_partition(minute_dir, "2026-10-22", _full_day("600519.SH"))
+    _write_partition(live_dir, "2026-10-23", _full_day("600519.SH")[:100])
+
+    without = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0))
+    assert without["complete_dates"] == ["2026-10-22"]  # 未开 include_live 不看当日
+
+    with_live = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0), include_live=True)
+    assert with_live["scanned_dates"] == 2
+    assert with_live["complete_dates"] == ["2026-10-22"]
+    assert any(g["date"] == "2026-10-23" for g in with_live["gaps"])
+
+    # canonical 已发布同日 → live 同日不再重复统计
+    _write_partition(minute_dir, "2026-10-23", _full_day("600519.SH"))
+    published = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0), include_live=True)
+    assert published["scanned_dates"] == 2
+    assert published["complete_dates"] == ["2026-10-22", "2026-10-23"]
+
+
 def test_partial_day_reported_with_time_range(tmp_path):
     minute_dir = tmp_path / "kline_minute"
     # 171 根, 截到 13:49 (复现 2026-10-20 的真实缺口形态: 午后中断)

@@ -19,7 +19,13 @@ from pydantic import BaseModel, Field
 
 from app.market_time import CN_TZ, cn_today
 from app.services import ext_config_transfer
-from app.tickflow.repository import partition_day_files, partition_has_data, partition_parquets
+from app.tickflow.repository import (
+    minute_partition_dates,
+    minute_partition_files,
+    partition_day_files,
+    partition_has_data,
+    partition_parquets,
+)
 from app.services.ext_data import (
     ExtConfig,
     ExtConfigStore,
@@ -877,14 +883,7 @@ def _dimension_intraday_compute(
     日K缺失的标的退化为当日首根分钟close (混合基准)。
     停牌/无成交分钟按成分股 forward-fill 后再平均, 全市场线取逐时间戳可得均值。
     """
-    minute_dir = data_dir / "kline_minute"
-    partitions: list[str] = []
-    if minute_dir.exists():
-        partitions = sorted(
-            d.name[5:]
-            for d in minute_dir.iterdir()
-            if d.is_dir() and d.name.startswith("date=") and partition_has_data(d)
-        )
+    partitions = minute_partition_dates(data_dir)
     if snapshot_date:
         target = snapshot_date if snapshot_date in partitions else None
     else:
@@ -901,7 +900,7 @@ def _dimension_intraday_compute(
 
     try:
         bars = pl.read_parquet(
-            [str(p) for p in partition_parquets(minute_dir / f"date={target}")],
+            [str(p) for p in minute_partition_files(data_dir, target)],
             columns=["symbol", "datetime", "close"],
         )
     except Exception as exc:  # noqa: BLE001

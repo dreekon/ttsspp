@@ -39,9 +39,17 @@ def source_version(repo, asset_type: str, timeframe: str, as_of: date) -> object
         getter = getattr(repo, "get_enriched_generation_snapshot", None)
         if callable(getter):
             return getter(asset_type).through(as_of)
-    folder = {"stock": "kline_minute", "etf": "kline_etf_minute", "index": "kline_index_minute"}[asset_type]
-    partition = Path(repo.store.data_dir) / folder / f"date={as_of}"
-    return tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in sorted(partition.glob("*.parquet")))
+    # 分钟周期: 与读取路径同口径 (canonical 优先、live 补缺)。盘中 live 分区
+    # 持续滚动, 签名必须随之变化, 否则缓存键不变会一直返回上一轮结果。
+    # 指数无本地分钟存储 (分钟K只落股票/ETF 表), 保持空签名。
+    if asset_type == "index":
+        return ()
+    from app.tickflow.repository import minute_partition_files
+
+    return tuple(
+        (p.name, p.stat().st_mtime_ns, p.stat().st_size)
+        for p in sorted(minute_partition_files(repo.store.data_dir, as_of, asset_type))
+    )
 
 
 def assert_current(repo, engine, asset_type: str, expected: tuple) -> None:

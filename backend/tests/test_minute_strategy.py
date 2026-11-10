@@ -434,7 +434,7 @@ class _FakeMinuteRepo:
     def __init__(self, partitions: dict[date, pl.DataFrame]):
         self.partitions = partitions
 
-    def get_minute_by_dates(self, symbols, dates, asset_type="stock"):
+    def get_minute_by_dates(self, symbols, dates, asset_type="stock", include_live=False):
         frames = [self.partitions[d] for d in dates if d in self.partitions]
         if not frames:
             return pl.DataFrame()

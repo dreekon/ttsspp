@@ -105,6 +105,45 @@ def test_dimension_intraday_no_minute_store(tmp_path: Path) -> None:
     assert payload["reason"] == "minute_missing"
 
 
+def test_dimension_intraday_reads_live_partition_when_canonical_absent(tmp_path: Path) -> None:
+    """盘中当日分钟只落 live 表 → 板块分时取当日 live 分区, 不退回昨天。"""
+    data_dir = tmp_path / "data"
+    _write_ext(data_dir, {"000001.SZ": "人工智能"})
+    _write_daily(data_dir, "2026-08-27", {"000001.SZ": 10.0})
+    _write_minute(data_dir, "2026-08-27", [("000001.SZ", "2026-08-27T09:31:00", 10.0)])
+    live = data_dir / "kline_minute_live" / "date=2026-08-28"
+    live.mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": ["000001.SZ"],
+        "datetime": [datetime.fromisoformat("2026-08-28T09:31:00")],
+        "close": [10.5],
+    }).write_parquet(live / "part.parquet")
+
+    payload = _dimension_intraday_compute(_mk_config(), data_dir, "所属概念", "人工智能", None)
+    assert payload["status"] == "ok"
+    assert payload["date"] == "2026-08-28"
+    assert payload["points"][0]["sector"] == 0.05
+
+
+def test_dimension_intraday_canonical_wins_for_same_day(tmp_path: Path) -> None:
+    """canonical 已发布同日 → 同日 live 不参与 (与分钟K分层契约一致)。"""
+    data_dir = tmp_path / "data"
+    _write_ext(data_dir, {"000001.SZ": "人工智能"})
+    _write_daily(data_dir, "2026-08-27", {"000001.SZ": 10.0})
+    _write_minute(data_dir, "2026-08-28", [("000001.SZ", "2026-08-28T09:31:00", 10.5)])
+    live = data_dir / "kline_minute_live" / "date=2026-08-28"
+    live.mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": ["000001.SZ"],
+        "datetime": [datetime.fromisoformat("2026-08-28T09:31:00")],
+        "close": [20.0],
+    }).write_parquet(live / "part.parquet")
+
+    payload = _dimension_intraday_compute(_mk_config(), data_dir, "所属概念", "人工智能", None)
+    assert payload["status"] == "ok"
+    assert payload["points"][0]["sector"] == 0.05
+
+
 def test_dimension_intraday_requested_date_absent(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     _write_ext(data_dir, {"000001.SZ": "人工智能"})

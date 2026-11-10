@@ -259,6 +259,50 @@ def test_result_cache_hit(repo):
     assert again["status"] == "ok"
 
 
+def test_live_minute_partition_read_when_canonical_absent(repo):
+    """盘中当日分钟只落 live 表: 板块切换必须读到当日, 不能退回上一交易日。
+
+    回归: 旧实现只读 canonical `kline_minute`, 盘中恒显示昨天。
+    """
+    data_dir = repo.store.data_dir
+    # 构造 live-only: 盘中当日 canonical 尚未发布
+    (data_dir / "kline_minute" / f"date={DAY}" / "part.parquet").unlink()
+    live = data_dir / "kline_minute_live" / f"date={DAY}"
+    live.mkdir(parents=True)
+    # canonical 同日不存在; live 里 A 题材 +5%, B 题材 -3%
+    rows = []
+    for ts in [datetime.fromisoformat(f"{DAY}T09:{m:02d}:00") for m in (31, 35, 40)]:
+        for sym in SYMS_A:
+            rows.append({"symbol": sym, "datetime": ts, "close": 105.0})
+        for sym in SYMS_B:
+            rows.append({"symbol": sym, "datetime": ts, "close": 97.0})
+    pl.DataFrame(rows).write_parquet(live / "part.parquet")
+
+    result = sector_rotation.build_sector_rotation(repo, kind="concept", bucket_minutes=5)
+    assert result["status"] == "ok"
+    assert result["date"] == DAY
+    sectors = {item["name"]: item for item in result["sectors"]}
+    assert sectors["A题材"]["pct_now"] == pytest.approx(0.05, abs=1e-4)
+    assert sectors["B题材"]["pct_now"] == pytest.approx(-0.03, abs=1e-4)
+
+
+def test_canonical_wins_over_live_for_same_day(repo):
+    """canonical 已发布同日 → live 同日失效 (分层契约, 不让盘中快照覆盖正式数据)。"""
+    data_dir = repo.store.data_dir
+    live = data_dir / "kline_minute_live" / f"date={DAY}"
+    live.mkdir(parents=True)
+    pl.DataFrame([
+        {"symbol": SYMS_A[0], "datetime": datetime.fromisoformat(f"{DAY}T09:35:00"), "close": 200.0},
+    ]).write_parquet(live / "part.parquet")
+
+    result = sector_rotation.build_sector_rotation(repo, kind="concept", bucket_minutes=5)
+    assert result["status"] == "ok"
+    sectors = {item["name"]: item for item in result["sectors"]}
+    # canonical fixture: A 题材末段 +1.5%, B 题材 +6.0% (不是 live 的 +100%)
+    assert sectors["A题材"]["pct_now"] == pytest.approx(0.015, abs=1e-4)
+    assert sectors["B题材"]["pct_now"] == pytest.approx(0.06, abs=1e-4)
+
+
 def test_activity_ranking_and_custom_series(tmp_path):
     """活跃度 = 近 30 分钟成分股成交额合计: A 题材 6 桶x2 股x100 万 = 1200 万,
     B 题材 120 万 → universe 活跃降序 A 在前; 缺省展示行 = 活跃 Top10 (与

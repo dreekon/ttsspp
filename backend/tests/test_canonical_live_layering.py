@@ -117,6 +117,31 @@ def test_minute_read_falls_back_to_live_and_prefers_canonical(tmp_path):
     assert repo.get_minute("600000.SH", day)["close"].to_list() == [10.5]
 
 
+def test_minute_by_dates_include_live_is_opt_in(tmp_path):
+    """按日期批量读: 默认只读 canonical (回测/回放), 显式 include_live 才补缺。
+
+    回归: 盘中分钟策略走 get_minute_by_dates, 曾因只读 canonical 而在当日
+    恒返回 0 行 (选股结果为空)。
+    """
+    repo = KlineRepository(DataStore(tmp_path))
+    day = date(2026, 11, 6)
+
+    live_dir = tmp_path / "kline_minute_live" / f"date={day}"
+    live_dir.mkdir(parents=True)
+    _minute(day, 11.0).write_parquet(live_dir / "part.parquet")
+
+    assert repo.get_minute_by_dates(["600000.SH"], [day]).is_empty()
+    live = repo.get_minute_by_dates(["600000.SH"], [day], include_live=True)
+    assert live["close"].to_list() == [11.0]
+
+    canonical_dir = tmp_path / "kline_minute" / f"date={day}"
+    canonical_dir.mkdir(parents=True)
+    _minute(day, 10.5).write_parquet(canonical_dir / "part.parquet")
+
+    published = repo.get_minute_by_dates(["600000.SH"], [day], include_live=True)
+    assert published["close"].to_list() == [10.5]
+
+
 def test_canonical_writer_guard_rejects_anonymous_writer(tmp_path):
     """匿名写入不能被当成 owner，否则新增写入口忘传 writer 就绕过守卫。"""
     repo = KlineRepository(DataStore(tmp_path))

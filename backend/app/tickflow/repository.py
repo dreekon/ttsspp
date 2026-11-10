@@ -180,6 +180,43 @@ def partition_day_files(base: Path, day: date) -> list[Path]:
     return partition_parquets(base / f"date={day.isoformat()}")
 
 
+def _minute_dirnames(asset_type: str) -> tuple[str, str]:
+    """(canonical, live) 分钟表目录名。ETF 分钟独立存储, 不共用股票表。"""
+    return (
+        ("kline_etf_minute", "kline_etf_minute_live")
+        if asset_type == "etf"
+        else ("kline_minute", "kline_minute_live")
+    )
+
+
+def minute_partition_dates(data_dir: Path | str, asset_type: str = "stock") -> list[str]:
+    """分钟K可读分区日期（canonical + live 并集, 升序）。
+
+    分层契约见 `services/data_catalog.py`: canonical 一旦有该日分区即视为已发布,
+    同日 live 失效; live 只补 canonical 尚未覆盖的日期。盘中当日只有 live 分区,
+    盘后 canonical 回补后自动让位。只读目录名, 不扫 parquet。
+    """
+    canonical, live = _minute_dirnames(asset_type)
+    root = Path(data_dir)
+    return sorted(set(_partition_dates(root / canonical)) | set(_partition_dates(root / live)))
+
+
+def minute_partition_files(
+    data_dir: Path | str, day: str | date, asset_type: str = "stock",
+) -> list[Path]:
+    """单日分钟K数据文件: canonical 已发布该日 → 只读 canonical; 否则回退 live。
+
+    与 `KlineRepository._minute_partition_path` 同口径, 供不持有 repo 的读取点
+    (板块聚合/板块分时) 使用; 两者都走 `partition_parquets`, 兼容流式落盘命名。
+    """
+    canonical, live = _minute_dirnames(asset_type)
+    root = Path(data_dir)
+    ds = day if isinstance(day, str) else day.isoformat()
+    return partition_parquets(root / canonical / f"date={ds}") or partition_parquets(
+        root / live / f"date={ds}"
+    )
+
+
 def partition_signature(day_dir: Path) -> tuple[tuple[str, int, int], ...]:
     """分区内容签名 (文件名, mtime_ns, size)；目录或内容缺失返回空元组。"""
     try:
@@ -2459,6 +2496,7 @@ class KlineRepository:
         symbols: list[str],
         dates: list[date],
         asset_type: str = "stock",
+        include_live: bool = False,
     ) -> pl.DataFrame:
         """按日期列表精确读取分钟K分区文件 (分钟K精确回测用)。
 
@@ -2466,6 +2504,10 @@ class KlineRepository:
         (触发日稀疏时会读大量无关日期 → 爆内存); 本方法只读 dates 里列出的日期
         对应的分区文件 (date=YYYY-MM-DD/part.parquet), 内存与回测区间长度解耦,
         只随触发日数量增长。
+
+        include_live: 盘中当日 canonical 尚未发布时是否用 live 分区补缺。
+        默认 False — 回测/回放必须只读已发布的 canonical 数据 (见
+        services/data_catalog.py); 盘中选股等实时消费方显式传 True。
 
         缺失的日期分区直接跳过 (该日无分钟K数据)。
         返回列: symbol, datetime, open, high, low, close, volume, amount。
@@ -2476,7 +2518,12 @@ class KlineRepository:
         # 收集存在的分区文件路径, 避免对不存在的文件 scan 报错
         parts: list[str] = []
         for d in dates:
-            parts.extend(str(p) for p in partition_parquets(Path(base) / f"date={d.isoformat()}"))
+            files = (
+                minute_partition_files(self.store.data_dir, d, asset_type)
+                if include_live
+                else partition_parquets(Path(base) / f"date={d.isoformat()}")
+            )
+            parts.extend(str(p) for p in files)
         if not parts:
             return pl.DataFrame()
         try:

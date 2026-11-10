@@ -151,6 +151,15 @@ def fetch_minute_amounts(symbol: str) -> Optional[dict[str, float]]:
 
     失败返回 None。累计额口径实测: 元; 差分 = 每分钟成交额
     (600519 收盘根验证: 差分 231,870,498 ≈ vol×100×close 231,870,502)。
+
+    **累计额回退不得当作单分钟成交额**(2026-11-10 修)。
+    minute/query 的累计额理论上单调不减, 但实测会因源端撮合/快照修正出现末位回退:
+    562970.SH @ 2026-11-10 11:29 累计 32,554,930.30 → 11:30 累计 32,554,913.00。
+    旧实现把"回退"当成跨日重置, 直接把**整日累计额**写成该分钟成交额, 于是 11:30
+    那根变成 3,255 万; `_aggregate_minute_to_daily` 再求和, 日K 金额被放大两个数量级。
+
+    正确做法: 回退时该分钟差分记 0(无法从累计值反推真实单分钟额), 并以回退后的
+    新累计值继续作为后续差分基准, 避免误差累积。
     """
     gt = tsp_symbol_to_gtimg(symbol)
     if gt is None:
@@ -174,8 +183,17 @@ def fetch_minute_amounts(symbol: str) -> Optional[dict[str, float]]:
         if len(parts) < 4:
             continue
         hhmm, cum_amt = parts[0], float(parts[3])
-        # 分时接口跨日会重置累计? 实测同日内单调; 保守处理递减→重置
-        delta = cum_amt - prev_amt if (prev_min is not None and cum_amt >= prev_amt) else cum_amt
+        if prev_min is None:
+            delta = cum_amt
+        elif cum_amt >= prev_amt:
+            delta = cum_amt - prev_amt
+        else:
+            # 累计额回退: 该分钟额不可知, 记 0; 基准跟到新累计值。
+            logger.warning(
+                "gtimg 累计额回退 %s %s: %.2f → %.2f, 该分钟额记 0",
+                symbol, hhmm, prev_amt, cum_amt,
+            )
+            delta = 0.0
         # HHMM → 当日分钟标签 (0930 → 09:30:00)
         minute = f"{hhmm[0:2]}:{hhmm[2:4]}:00"
         out[f"{day} {minute}"] = max(delta, 0.0)

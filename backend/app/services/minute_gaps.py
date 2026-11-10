@@ -97,6 +97,31 @@ def _daily_active_symbols(daily_dir: Path, date_str: str) -> set[str] | None:
         return None
 
 
+def _partition_files(minute_dir: Path, include_live: bool) -> list[Path]:
+    """待体检的分钟分区文件: canonical + (可选) live, 同日 canonical 优先。
+
+    盘中当日只落 live 表, 只扫 canonical 会让体检看不到今天 (缺口/完整度都缺一日)。
+    """
+    files: list[Path] = []
+    seen: set[str] = set()
+    dirs = [minute_dir]
+    if include_live:
+        dirs.append(minute_dir.parent / f"{minute_dir.name}_live")
+    for base in dirs:
+        if not base.is_dir():
+            continue
+        for day_dir in sorted(base.glob("date=*")):
+            date_str = day_dir.name[5:]
+            if date_str in seen:
+                continue
+            parts = sorted(day_dir.glob("part*.parquet"))
+            if not parts:
+                continue
+            seen.add(date_str)
+            files.extend(parts)
+    return files
+
+
 def scan_minute_gaps(
     minute_dir: Path,
     *,
@@ -105,6 +130,7 @@ def scan_minute_gaps(
     symbols: list[str] | None = None,
     dates: list[str] | None = None,
     limit: int = MAX_GAP_ROWS,
+    include_live: bool = False,
 ) -> dict:
     """扫描分钟分区, 返回缺口清单与按日/按股票的汇总。
 
@@ -127,7 +153,7 @@ def scan_minute_gaps(
     inactive_symbol_days = 0
     truncated = False
 
-    for part in sorted(minute_dir.glob("date=*/part.parquet")):
+    for part in _partition_files(minute_dir, include_live):
         date_str = part.parent.name.removeprefix("date=")
         if date_set and date_str not in date_set:
             continue

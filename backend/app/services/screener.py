@@ -527,7 +527,9 @@ class ScreenerService:
             symbols = current["symbol"].cast(pl.Utf8).unique().to_list()
         if not symbols:
             return pl.DataFrame()
-        df = self.repo.get_minute_by_dates(symbols, [as_of])
+        # 盘中选股读实时层: canonical 当日尚未发布时由 live 分区补缺
+        # (回测/回放走默认 include_live=False, 只读已发布数据)。
+        df = self.repo.get_minute_by_dates(symbols, [as_of], include_live=True)
         if df.is_empty():
             fallback = self.repo.latest_minute_date_global()
             if fallback is None:
@@ -535,7 +537,7 @@ class ScreenerService:
                     "无分钟K数据 — 请先在 数据→分钟K 完成同步, 或开启盘中增量刷新"
                 )
             if fallback != as_of:
-                df = self.repo.get_minute_by_dates(symbols, [fallback])
+                df = self.repo.get_minute_by_dates(symbols, [fallback], include_live=True)
         return df
 
     def latest_date(self) -> date | None:

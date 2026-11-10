@@ -257,21 +257,22 @@ class MinuteRefreshService:
     def _today_coverage_lag_minutes(self) -> float | None:
         """当日分区最新K距现在的分钟数; None = 当日无数据。
 
-        覆盖度探测只读当日分区文件 (毫秒级); 任何异常按无数据处理 →
+        覆盖度探测只读当日分区文件 (毫秒级); 优先 live 表 (与写入路径同表,
+        盘中 canonical 尚无当日分区), 读不到再回退 canonical。
+        任何异常按无数据处理 →
         本轮走全天修复, 不会因探测失败而丢增量。
         """
-        with contextlib.suppress(Exception):
-            part = (
-                self._repo.store.data_dir / "kline_minute"
-                / f"date={cn_today().isoformat()}" / "part.parquet"
-            )
-            if not part.exists():
-                return None
-            mx = pl.read_parquet(part, columns=["datetime"])["datetime"].max()
-            if mx is None:
-                return None
-            # 分区 datetime 为北京墙钟 naive, cn_now 带时区 → 剥齐再比
-            return (cn_now().replace(tzinfo=None) - mx).total_seconds() / 60
+        partition = f"date={cn_today().isoformat()}"
+        for table in ("kline_minute_live", "kline_minute"):
+            with contextlib.suppress(Exception):
+                part = self._repo.store.data_dir / table / partition / "part.parquet"
+                if not part.exists():
+                    continue
+                mx = pl.read_parquet(part, columns=["datetime"])["datetime"].max()
+                if mx is None:
+                    continue
+                # 分区 datetime 为北京墙钟 naive, cn_now 带时区 → 剥齐再比
+                return (cn_now().replace(tzinfo=None) - mx).total_seconds() / 60
         return None
 
     def _select_mode(self) -> str:

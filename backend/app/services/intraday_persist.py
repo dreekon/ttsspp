@@ -94,6 +94,13 @@ def _aggregate_minute_to_daily(df: pl.DataFrame, trade_date) -> pl.DataFrame:
     source 列: 标 `gtimg_agg`, 与官方数据区分。历史分区无此列时读取端补 null ——
     `parquet.py::scan_parquet_compat` 已设 `extra_columns="ignore"` /
     `missing_columns="insert"`, 且 DuckDB 视图用 `union_by_name=true`, 两者都容忍列差异。
+
+    amount 只累加 volume>0 的行 (2026-11-10 修)。
+    根因在 `gtimg_minute.fetch_minute_amounts` 的累计额差分 (回退被当成重置,
+    整日累计额落到单根); 该处已修, 这里是第二道防线: 分钟行若出现
+    `volume=0 且 amount>0`, 该 amount 必然不是这一分钟的成交额
+    (2026-11-06 实测 120 条 / 86 只 / 合计 21.1 亿元), 累加进来会把日K
+    金额放大到两个数量级。过滤后日K amount 与 TDX 独立源差 <1%。
     """
     if df.is_empty():
         return pl.DataFrame()
@@ -103,7 +110,12 @@ def _aggregate_minute_to_daily(df: pl.DataFrame, trade_date) -> pl.DataFrame:
         pl.col("low").min().alias("low"),
         pl.col("close").sort_by("datetime").last().alias("close"),
         pl.col("volume").sum().alias("volume"),
-        pl.col("amount").sum().alias("amount"),
+        # 只累加有成交量的分钟: volume=0 的行 amount 不可信 (见 docstring)。
+        pl.when(pl.col("volume") > 0)
+        .then(pl.col("amount"))
+        .otherwise(0.0)
+        .sum()
+        .alias("amount"),
     ])
     return agg.with_columns(
         pl.lit(trade_date).cast(pl.Date).alias("date"),

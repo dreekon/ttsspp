@@ -594,25 +594,20 @@ def _safe_aggregate_adj_factor(repo) -> dict | None:
 
 
 def _safe_aggregate_minute(repo) -> dict | None:
-    """kline_minute 统计 — 从分区目录名获取交易日数，跳过全表扫描。
+    """分钟K统计 — 从分区目录名获取交易日数，跳过全表扫描。
 
     分钟 K 按 date=YYYY-MM-DD 分区存储，直接数目录即可，
     无需 count(*) / count(DISTINCT ...) 等昂贵查询。
+
+    口径: canonical 与 live 并集 (盘中当日只落 live, 只数 canonical 会让数据页
+    显示「最新 2026-11-09」而实际今天已在写入)。
     """
-    minute_dir = repo.store.data_dir / "kline_minute"
-    if not minute_dir.exists():
-        return None
+    from app.tickflow.repository import minute_partition_dates
 
-    # 从 date=YYYY-MM-DD 目录名提取交易日
-    dates: list[str] = []
-    for d in minute_dir.iterdir():
-        if d.is_dir() and d.name.startswith("date="):
-            dates.append(d.name[5:])
-
+    dates = minute_partition_dates(repo.store.data_dir)
     if not dates:
         return None
 
-    dates.sort()
     return {
         "rows": 0,  # 不再查询行数
         "earliest_date": dates[0],

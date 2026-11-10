@@ -1091,7 +1091,10 @@ def _check_data_coverage(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
     today = cn_today()
     daily = _partition_dates(ctx.data_dir, "kline_daily")
     enriched = _partition_dates(ctx.data_dir, "kline_daily_enriched")
-    minute = _partition_dates(ctx.data_dir, "kline_minute")
+    # 分钟K 与读取路径同口径: canonical + live 并集 (盘中当日只落 live)
+    from app.tickflow.repository import minute_partition_dates
+
+    minute = minute_partition_dates(ctx.data_dir)
     daily_latest = daily[-1] if daily else None
     enriched_latest = enriched[-1] if enriched else None
 

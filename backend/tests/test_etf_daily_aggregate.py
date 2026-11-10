@@ -84,3 +84,55 @@ def test_aggregate_empty_returns_empty():
 def test_source_constant_is_traceable():
     """source 值用于区分聚合值与官方值, 改名会让历史排查失效。"""
     assert ip._SOURCE_GTIMG_AGG == "gtimg_agg"
+
+
+def test_aggregate_ignores_amount_of_zero_volume_rows():
+    """volume=0 的行 amount 不可信, 不得计入日K (2026-11-10 修)。
+
+    2026-11-06 实测 120 条幽灵行 / 86 只 / 合计 21.1 亿元。典型形态:
+    分钟量 0 但额是当日累计快照 (如 518850.SH 15:00 一根 6.9 亿)。
+    过滤后日K 金额与 TDX 独立源差 <1%; 不过滤则放大两个数量级。
+    """
+    df = pl.DataFrame([
+        {"symbol": "508001.SH", "datetime": "2026-11-10 09:31:00",
+         "open": 4.80, "high": 4.81, "low": 4.79, "close": 4.80,
+         "volume": 1000.0, "amount": 480_000.0, "source": "gtimg"},
+        # 幽灵行: 量 0, 额是整日累计
+        {"symbol": "508001.SH", "datetime": "2026-11-10 11:30:00",
+         "open": 4.80, "high": 4.80, "low": 4.80, "close": 4.80,
+         "volume": 0.0, "amount": 32_554_913.0, "source": "gtimg"},
+        {"symbol": "508001.SH", "datetime": "2026-11-10 13:01:00",
+         "open": 4.80, "high": 4.82, "low": 4.80, "close": 4.82,
+         "volume": 500.0, "amount": 241_000.0, "source": "gtimg"},
+    ]).with_columns(
+        pl.col("datetime").str.to_datetime("%Y-%m-%d %H:%M:%S", time_unit="us")
+    )
+
+    out = ip._aggregate_minute_to_daily(df, date(2026, 11, 10))
+
+    r = out.row(0, named=True)
+    assert r["volume"] == 1500.0
+    assert r["amount"] == 721_000.0, "幽灵行的 3,255 万不得计入"
+    assert r["high"] == 4.82
+    assert r["close"] == 4.82
+
+
+def test_aggregate_amount_matches_tdx_within_one_percent():
+    """回归真实数据: 11-10 508001 仅正量聚合 vs TDX 日K 差 <1%。"""
+    # 实测: minute_live 仅正量 636,442.06; TDX 日K amount 641,384
+    df = pl.DataFrame([
+        {"symbol": "508001.SH", "datetime": "2026-11-10 09:31:00",
+         "open": 4.80, "high": 4.81, "low": 4.79, "close": 4.80,
+         "volume": 900.0, "amount": 636_442.06, "source": "gtimg"},
+        {"symbol": "508001.SH", "datetime": "2026-11-10 11:30:00",
+         "open": 4.80, "high": 4.80, "low": 4.80, "close": 4.80,
+         "volume": 0.0, "amount": 1_517_742.43, "source": "gtimg"},
+    ]).with_columns(
+        pl.col("datetime").str.to_datetime("%Y-%m-%d %H:%M:%S", time_unit="us")
+    )
+
+    out = ip._aggregate_minute_to_daily(df, date(2026, 11, 10))
+    amount = out.row(0, named=True)["amount"]
+    tdx_amount = 641_384.0
+
+    assert abs(amount - tdx_amount) / tdx_amount < 0.01

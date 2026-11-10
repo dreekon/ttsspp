@@ -1,8 +1,10 @@
 """盘中板块切换监控 — 基于全量分钟数据的实时轮动走势。
 
 数据来源 (零新增数据源, 全部复用现有资产):
-  - 全市场当日分钟K: data/kline_minute/date=X/part.parquet (全量分钟能力落盘,
-    MinuteRefreshService 盘中持续增量写入), 直读单日分区 4 列, 不走仓库层批量接口
+  - 全市场当日分钟K: 单日分区 4 列直读 (全量分钟能力落盘,
+    MinuteRefreshService 盘中持续增量写入)。canonical (`kline_minute`) 优先、
+    live (`kline_minute_live`) 补缺 —— 盘中当日只有 live 分区, 盘后 canonical
+    回补后同日自动让位 (契约见 services/data_catalog.py), 不走仓库层批量接口
   - 板块成分映射: rps_rotation._load_concept_map_df (概念/行业二选一, 600s 缓存)
   - 资金流向: 用户选择的扩展数据列 ("表id.列名", 运行时参数不写死),
     读该扩展表最新分区按板块聚合成分股数值
@@ -38,6 +40,7 @@ import polars as pl
 from app.market_time import trading_minutes_elapsed_from_dt
 from app.services.ext_data import ExtConfigStore
 from app.services.rps_rotation import _load_concept_map_df
+from app.tickflow.repository import minute_partition_dates, minute_partition_files
 
 logger = logging.getLogger(__name__)
 
@@ -95,14 +98,9 @@ def _bare(col: str = "symbol") -> pl.Expr:
     return pl.col(col).cast(pl.String).str.strip_chars().str.split(".").list.first()
 
 
-def _latest_minute_partition(minute_dir: Path) -> str | None:
-    if not minute_dir.exists():
-        return None
-    parts = sorted(
-        d.name[5:]
-        for d in minute_dir.iterdir()
-        if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").is_file()
-    )
+def _latest_minute_partition(data_dir: Path) -> str | None:
+    """最新可读分钟分区日: canonical 与 live 取并集的最大值 (盘中即当日)。"""
+    parts = minute_partition_dates(data_dir)
     return parts[-1] if parts else None
 
 
@@ -136,18 +134,19 @@ def _prev_daily_close(data_dir: Path, target_date: str) -> pl.DataFrame | None:
     )
 
 
-def _minute_pcts(minute_dir: Path, target: str) -> tuple[pl.DataFrame | None, str, bool]:
+def _minute_pcts(data_dir: Path, target: str) -> tuple[pl.DataFrame | None, str, bool]:
     """当日全市场分钟 → (_bare, _bucket, _pct[, amount]); 读取失败返回 (None, reason, False)。
 
     amount 列缺失 (旧 schema) 时走精简读取, has_amount=False 由上层降级活跃度。
+    分区文件 canonical 优先、live 补缺 (见 repository.minute_partition_files)。
     """
-    path = minute_dir / f"date={target}" / "part.parquet"
+    files = minute_partition_files(data_dir, target)
     try:
-        bars = pl.read_parquet(path, columns=["symbol", "datetime", "close", "amount"])
+        bars = pl.read_parquet(files, columns=["symbol", "datetime", "close", "amount"])
         has_amount = True
     except Exception:
         try:
-            bars = pl.read_parquet(path, columns=["symbol", "datetime", "close"])
+            bars = pl.read_parquet(files, columns=["symbol", "datetime", "close"])
             has_amount = False
         except Exception as exc:
             logger.warning("sector_rotation read minute partition failed: %s", exc)
@@ -160,7 +159,7 @@ def _minute_pcts(minute_dir: Path, target: str) -> tuple[pl.DataFrame | None, st
         return None, "minute_empty", has_amount
     bars = bars.with_columns(_bare().alias("_bare"))
 
-    prev = _prev_daily_close(minute_dir.parent, target)
+    prev = _prev_daily_close(data_dir, target)
     joined = bars.join(prev, on="_bare", how="left") if prev is not None else bars.with_columns(
         pl.lit(None, dtype=pl.Float64).alias("prev_close")
     )
@@ -421,8 +420,7 @@ def build_sector_rotation(
 
 
 def _compute(repo, data_dir: Path, kind: str, flow_field: str | None, top: int, bucket_minutes: int, series_names: list[str] | None, exclude_sectors: tuple[str, ...], auto_rows: int, sort_by: str) -> dict:
-    minute_dir = data_dir / "kline_minute"
-    target = _latest_minute_partition(minute_dir)
+    target = _latest_minute_partition(data_dir)
     if not target:
         return {"status": "no_data", "reason": "minute_missing", "kind": kind}
 
@@ -430,7 +428,7 @@ def _compute(repo, data_dir: Path, kind: str, flow_field: str | None, top: int, 
     if map_df.is_empty() or member_count == 0:
         return {"status": "no_data", "reason": "members_missing", "date": target, "kind": kind}
 
-    pcts, basis, has_amount = _minute_pcts(minute_dir, target)
+    pcts, basis, has_amount = _minute_pcts(data_dir, target)
     if pcts is None:
         return {"status": "no_data", "reason": basis, "date": target, "kind": kind}
 
