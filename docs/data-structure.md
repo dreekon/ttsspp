@@ -16,7 +16,7 @@
 | 基金净值 | **本地** `data/fund_nav/part.parquet` | 15 只（S8 池） | LGDB 回退；上游 eastmoney |
 | 股票日K / 复权 / 财务 | fuyao dump | 全市场 | |
 | 分钟K / 全量分钟 | gtimg 盘中 + LGDB 盘后 | 沪深 5216 只 | 北交所 352 只只有 buffer 合成，无官方 OHLC |
-| **ETF 日K（日常增量）** | **axdata**（`daily` 表，本地 `127.0.0.1:8666`） | 随日更写入 canonical；**508/180 自 2026-10-08 断供**，见下方专节 | 生产日K源**只有 axdata 一个**（`data/user_data/preferences.json` → `daily_data_provider: axdata`），**无 LGDB 回退**。不复权原始价，volume=手、amount=元 |
+| **ETF 日K（日常增量）** | **axdata**（`daily` 表，本地 `127.0.0.1:8666`；**内容是 LGDB 日k 的副本**） | 随日更写入 canonical；**LGDB 对 508/180 自 2026-10-08 断供**，见下方专节 | TSP 侧 `daily_data_provider` 只有 axdata 一个；但 axdata 只直连 LGDB `.15:7899` 复制，**不是独立数据源**。不复权原始价，volume=手、amount=元 |
 | **ETF 日K（历史底仓）** | **LGDB 回补**（`services/lgdb_backfill_lof_etf.py`，10 月前一次性） | 2005-02-23 起，5264 分区，1699 只 | 脚本写入，**不走 provider 路由**；写的是 2026-10 之前的历史，不是当前增量来源 |
 | **ETF 日K（当日盘中）** | **gtimg 分钟聚合** | 当日写 `*_live`，日更后由 `_promote_live_only_rows` 并入 canonical | 见下方「当日盘中」段 |
 | **涨停/跌停/炸板明细** | **eltdx**（通达信），经网关 `127.0.0.1:8775/limit-board` | 2016 起全市场 | 表 `data/ext_data/ext_limit_board/`。含涨停原因、封单额、连板高度、炸板次数。**TSP 其它源都没有**（fuyao/TickFlow/LGDB 均无） |
@@ -63,25 +63,42 @@
 **`kline_etf_daily_live` / `kline_etf_enriched_live`**，`source="gtimg_agg"`。
 读取端点仍扫 canonical `kline_etf_enriched`，canonical 没有当日分区时才回退 live。
 
-### ETF 日K 主源已切 axdata + 508/180 断供（2026-11-10 实测，纠正上一节）
+### ETF 日K 当前链路：LGDB → axdata → TSP（2026-11-10 实测纠正）
 
-上一节写的是「LGDB 回补」，那是 **2026-10 及更早**的事实。当前**日常日K 只由 axdata 写入**：
+上一节写的「LGDB 回补」是 **2026-10 及更早**的做法。现在是三段链路，**axdata 不是独立数据源，它是 LGDB 的镜像**：
 
-| 项 | 实测（2026-11-10 10:20） |
+```
+LGDB 日k 表（10.10.10.15:7899 供 axdata，10.10.10.10:7899 供 TSP 桥）
+   └─ axdata 复制（docs: 只连 .15，只读拉取，落 axdata data/core/）
+        └─ TSP daily_data_provider = axdata → canonical kline_etf_daily
+gtimg 分钟聚合 → kline_etf_daily_live → _promote_live_only_rows → canonical（兜底）
+```
+
+| 项 | 实测（2026-11-10 10:25） |
 | :--- | :--- |
-| 配置 | `data/user_data/preferences.json` → `daily_data_provider: axdata`，**单一源，无回退链** |
-| LGDB 的角色 | 只是历史底仓的回补脚本，且当前不可达（`No route to host`）。**不要把「axdata-lgdb」当成一条回退链**——链路里没有 LGDB |
-| 508 REIT / 180 封闭基金 | `2026-09-30` axdata **满覆盖**（`508=59 / 180=27`，与维表一致）；`2026-10-08`（国庆后首个交易日）起只剩 **6 只**（508000.SH / 508017.SH / 180102.SZ / 180203.SZ / 180301.SZ / 180603.SZ）；`86 − 6 = 80` 只再没有新行 |
-| 其他基金码段 | 159/160/161/501/502/506/510~518/588 等每日仍在更新（`2026-11-09` 全表 7588 行） |
+| 配置 | `data/user_data/preferences.json` → `daily_data_provider: axdata`，TSP 侧单一源、无回退 |
+| axdata 的来源 | `axdata/docs/stockdb-integration.md`：axdata **只直连 `10.10.10.15:7899`** 拉 stockdb(LGDB)，落 `data/core/`。所以 **axdata 的日K = LGDB 日k 的副本**，不是独立口径 |
+| 断点位置 | **在 LGDB 本身**：`日k:508001:20261109` 在 `.15` 与 `.10` **两台都返 `[]`**，而 `日k:510300:20261109` 两台都有 → 不是 axdata 拉漏，也不是 TSP 写漏 |
+| 断供范围 | `2026-09-30` LGDB 对 508/180 满覆盖（`59 / 27`），`2026-10-08` 起只剩 **6 只**（508000 / 508017 / 180102 / 180203 / 180301 / 180603），`86 − 6 = 80` 只再没有新行；单只全历史也止于 09-30 |
+| 为什么中间几天看着是满的 | canonical 在 `10-23 ~ 11-06` 有 59/27，是因为那几天 **gtimg 聚合直接写 canonical**（11-07 改 live 之前的老路径），**掩盖**了 LGDB 的缺口，不是 LGDB 恢复了 |
+| 其他基金码段 | 159/160/161/501/502/506/510~518/588 等仍在更新（`2026-11-09` axdata 全表 7588 行） |
 
-**这是源端断供，不是能力缺失**（首次定位曾误判为「axdata 长期不含」，只看了两天就外推，2026-11-10 更正）。
+**性质是 LGDB 日更断供，不是 axdata 能力缺失，也不是 TSP 丢数**（定位过程纠正过两次：
+先误判为「axdata 长期不含」——只看两天就外推；再误判为「axdata 是独立源」——没查复制关系）。
+
 在此背景下 canonical 必须能吃到 live 独有品种，否则每个交易日都少 80 只：
 `index_sync._promote_live_only_rows()` 在日K同步后把 `*_live` 里 canonical 没有的品种
 按 `source=gtimg_agg` merge 进 canonical（只增不减、幂等、不创建缺失分区）。
 详见 `docs/secondary-development-changelog.md` §42。
 
-> 排查口诀：ETF 日K 少品种先看 `data/user_data/preferences.json` 的 `daily_data_provider`，
-> 再按日比对 `kline_etf_daily` 与 `kline_etf_daily_live` 的品种差集；不要假定有 LGDB 兜底。
+**历史洞（未修，待拍板）**：canonical 在 `10-08 ~ 10-22` 共 11 个交易日 + `10-27`
+缺这 80 只，合计 **960 行次**。其中 `10-14 ~ 10-22` 与 `10-27`（640 行次）的
+ETF 分钟K 齐全（86/86），可由分钟聚合回补；`10-08 ~ 10-13`（320 行次）连分钟K
+都只有 282 只左右，本地无法重建，只能等 LGDB 侧补数。
+
+> 排查口诀：ETF 日K 少品种，先把「LGDB → axdata → canonical」三段分开验，
+> 用 `日k:<code>:<ymd>` 直查 LGDB 两台实例确认断点在哪一段；
+> 不要假定 axdata 是独立源，也不要假定有别的兜底。
 
 - 口径（2026-10-22 与官方日K 对照 1699 只）：`close` **100% 完全一致**；
   `open` 99.3% / `high` 98.6% / `low` 99.9% / `volume` 99.9% 在 0.5% 误差内。
