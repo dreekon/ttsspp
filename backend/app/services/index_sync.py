@@ -25,9 +25,17 @@ from app.services.lgdb_endpoint import LGDB_URL as _LGDB_URL
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
 from app.tickflow.rate_limits import chunked, min_batch, resolve_limit, sleep_between_batches
-from app.tickflow.repository import KlineRepository
+from app.tickflow.repository import (
+    LIVE_DAILY_DIRNAME,
+    LIVE_ENRICHED_DIRNAME,
+    KlineRepository,
+)
 
 logger = logging.getLogger(__name__)
+
+# ETF 盘中聚合（gtimg 分钟）落盘位置；canonical 补齐时按这两个目录取差额。
+ETF_LIVE_DAILY_TABLE = LIVE_DAILY_DIRNAME["etf"]
+ETF_LIVE_ENRICHED_TABLE = LIVE_ENRICHED_DIRNAME["etf"]
 
 # exchanges.get_instruments 查询的交易所(沪深京)
 _EXCHANGES = ["SH", "SZ", "BJ"]
@@ -681,6 +689,79 @@ def _end_etf_coverage_audit(repo: KlineRepository) -> None:
 
 
 def sync_and_persist_etf_daily(
+    repo: KlineRepository,
+    capset: CapabilitySet,
+    count: int | None = None,
+    start_date: datetime | None = None,
+    end_date: datetime | None = None,
+    symbols_override: list[str] | None = None,
+    on_chunk_done: Callable[[int, int], None] | None = None,
+) -> int:
+    """同步 ETF 日K并补齐 live 独有品种。
+
+    正式同步只覆盖日K源能给到的标的；axdata 的 daily 表不含 508 REIT /
+    180 封闭基金（全市场仅 2/4 只，ETF 维表是 59/27），这些品种当天只在
+    gtimg 分钟聚合（*_live）里有。少了它们 canonical 每天比前一交易日少
+    约 80 只，自检判 symbol_regression 且重拉也补不回来。
+    """
+    written = _sync_and_persist_etf_daily_impl(
+        repo, capset, count=count, start_date=start_date, end_date=end_date,
+        symbols_override=symbols_override, on_chunk_done=on_chunk_done,
+    )
+    promoted = _promote_live_only_rows(repo)
+    if promoted:
+        repo.refresh_index_views()
+        logger.info("ETF 日K live 补齐: 本轮补入 %d 行（日K源不覆盖的品种）", promoted)
+    return written
+
+
+def _promote_live_only_rows(repo: KlineRepository) -> int:
+    """把 live 分区里 canonical 缺的品种补进 canonical（source=gtimg_agg）。
+
+    只处理 canonical **已经存在且非空**的日期：canonical 没有该日分区时
+    仍由正式同步创建整日官方日K，不用盘中聚合顶替。写入走 canonical 的
+    merge-upsert（append_etf_daily / append_etf_enriched），只增不减，
+    因此重复执行是幂等的。
+    """
+    data_dir = Path(repo.store.data_dir)
+    live_root = data_dir / ETF_LIVE_DAILY_TABLE
+    if not live_root.is_dir():
+        return 0
+    promoted = 0
+    for part in sorted(live_root.glob("date=*")):
+        canon_path = data_dir / "kline_etf_daily" / part.name / "part.parquet"
+        live_path = part / "part.parquet"
+        if not (canon_path.exists() and live_path.exists()):
+            continue
+        try:
+            live = pl.read_parquet(live_path)
+            current = pl.read_parquet(canon_path)
+        except (OSError, pl.exceptions.PolarsError) as exc:
+            logger.warning("ETF live 补齐跳过 %s: %s", part.name, exc)
+            continue
+        if live.is_empty() or current.is_empty() or "symbol" not in live.columns:
+            continue
+        missing = sorted(set(live["symbol"].to_list()) - set(current["symbol"].to_list()))
+        if not missing:
+            continue
+        frame = live.filter(pl.col("symbol").is_in(missing))
+        repo.append_etf_daily(frame, writer="etf_daily_pipeline")
+        enriched_live = data_dir / ETF_LIVE_ENRICHED_TABLE / part.name / "part.parquet"
+        if enriched_live.exists():
+            try:
+                enriched = pl.read_parquet(enriched_live).filter(pl.col("symbol").is_in(missing))
+                repo.append_etf_enriched(enriched, writer="etf_daily_pipeline")
+            except (OSError, pl.exceptions.PolarsError) as exc:
+                logger.warning("ETF live enriched 补齐跳过 %s: %s", part.name, exc)
+        promoted += frame.height
+        logger.warning(
+            "ETF live 补齐 %s: canonical 缺 %d 只（%s…）, 已按 source=gtimg_agg 并入",
+            part.name, frame.height, ", ".join(missing[:5]),
+        )
+    return promoted
+
+
+def _sync_and_persist_etf_daily_impl(
     repo: KlineRepository,
     capset: CapabilitySet,
     count: int | None = None,

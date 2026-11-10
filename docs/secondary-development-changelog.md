@@ -3063,3 +3063,83 @@ note 改写后解析 0/6 报 FAIL；已改为优先读 `probe_values.value`（no
 | 把 `_persist_daily_chunks` 改成首写即写 `part.parquet` | 属上游行为，改它会在下次升级时冲突；读取侧兼容能覆盖所有入口，成本更低、回退更容易 |
 | 回填存量分区的 `source` | 原始来源信息未落盘、无法事后还原；伪造一个值比 null 更糟 |
 | 消除 `full_minute` 指向 lgdb 的语义问题 | 与本次审核无关，属「41. 遗留待办」T2 的范围 |
+
+## §42 ETF 日K 少品种：canonical 补齐 live 独有品种 + 修补链路不再降级 symbol_regression（2026-11-10）
+
+### 42.1 现象
+
+2026-11-10 09:21 的日K自检修补作业 `307693ca14`（`realtime_gate` 触发）8 秒失败：
+
+```
+[日K数据自检] 检查日K 63/63
+[完成] 自检完成: 6 个待处理分区
+[计算技术指标] 重算ETF 2026-11-09 起的受影响指标
+[计算技术指标] 受影响股票指标 1/1
+修补后仍有 1 个问题, 请查看同步日志和数据源状态
+```
+
+`integrity_check.py` 的 `run_repair` 在再自检后仍有 `repairable_count=1`，抛
+`RuntimeError`。那 1 个问题是 **ETF 日K `2026-11-09` 较 `11-06` 少 102 只（容差 21）**。
+
+### 42.2 三层根因
+
+| 层 | 事实 |
+| :--- | :--- |
+| 主源覆盖缺口 | axdata `daily` 表**不含 508 REIT / 180 封闭基金**：2026-11-06 与 11-09 两天都只有 `508=2 / 180=4` 只，而 ETF 维表是 59 / 27 只。这不是某天丢数，是长期覆盖边界 |
+| 转正路径断裂 | 2026-11-07 起盘中聚合只写 `kline_etf_daily_live`，canonical 只由日K源写入。这 80 只当天只在 live 里，canonical 永远拿不到 → **每个交易日都少约 80 只**，而 canonical 有分区后读取端又忽略 live |
+| 修补链路自锁 | `run_repair` 开头「逐日重读以区分取数与仅需重算」用 `inspect_daily_partition` 判，而少品种是**跨日比较**，单分区检查必然判它没问题 → 把 `needs_raw` 降成 `False` → `_known_issues` 给出 `kind="recompute"` → `plan_daily_repair` 直接跳过 recompute → **整个修补一步取数都没做**，重算完指标再自检，同一个问题照样在 |
+
+102 只的构成：57 只 508 REIT + 23 只 180 封基（**数据在 live 里，可补**）+ 22 只 LOF/低流动性品种
+（axdata、gtimg 历史日K、gtimg 当日分钟聚合三源都没有 11-09 的 bar，其中
+`502006.SH` / `511820.SH` / `515160.SH` 在 11-02~11-06 每日都有成交、11-09 独缺，
+推断当日无成交）。
+
+### 42.3 修复
+
+1. **canonical 补齐 live 独有品种**（`index_sync.py`）
+   `sync_and_persist_etf_daily` 拆成「正式同步 + 补齐」两步，新增
+   `_promote_live_only_rows()`：对 canonical **已存在且非空**的日期，把 live 里
+   canonical 没有的品种按 `source=gtimg_agg` 合并进 `kline_etf_daily` 与
+   `kline_etf_enriched`。只增不减、幂等；canonical 无该日分区时不创建（整日官方
+   口径仍由正式同步负责，不用盘中聚合顶替）。
+2. **修补链路不再降级 `symbol_regression`**（`integrity_check.py`）
+   把那段逐日重读抽成 `_refresh_known_issues()`，对 `symbol_regression` 直接跳过，
+   保留「原始日K未修」标记，让 `plan_daily_repair` 真的去取数。单分区能判的
+   其他 kind 照旧降级为「仅需重算」。
+
+### 42.4 数据处置（一次性）
+
+- 备份：`data/integrity_backups/etf-live-promote-20261110093920/`（日K 与 enriched 各一份）。
+- 从 `kline_etf_daily_live` / `kline_etf_enriched_live` 并入 80 行：
+  canonical 日K `2093 → 2173`，enriched `2093 → 2173`。
+- 一致性：80 只全在 508/180 码段；与 canonical 重叠的 2093 只 `close` 最大差
+  **0.004**（同日同源重聚合，不是伪造）；`180101.SZ` 11-09 close=1.426 与 gtimg
+  历史日K独立核对一致。
+- 残留 22 只登记为 `known-gaps.yaml` 的 `etf-no-bar-2026-11-09`：**单日
+  （`since=until=2026-11-09`）+ 精确 22 个代码**。已知缺口是 all-match 语义，因此
+  逐只列出而不是复用 `etf-lof-sparse` 的码段，11-10 及以后不再自动接受。
+- `daily_integrity_state.json` 里 11-09 的 80 条 `needs_raw=False` 残留条目（重复
+  扫描后留下、`assert_usable` 仍会拦）已按修补完成语义 `daily_health.complete()`
+  清理，状态归零。
+
+### 42.5 验证
+
+- 30 天自检：`status=observed / issues=6 / repairable=0 / accepted=2 /
+  report_only=4`（11-09 由 `repairable` 变 `accepted`）。
+- `stock` / `etf` / `index` 三族 `assert_usable` 全部放行；
+  `daily_integrity_state.json` 条目 0。
+- 生产数据上 `_promote_live_only_rows()` 返回 0（已补齐后幂等）。
+- 新增 `tests/test_etf_live_promotion.py`（5 例：只增不减 / 幂等 / live 是子集 /
+  不创建 canonical 分区 / enriched 同步补齐）与
+  `tests/test_integrity_known_issue_refresh.py`（4 例：少品种保留 `needs_raw` /
+  其他 kind 照旧降级 / 能进修补计划 / 过期观测不被改写）。
+- 后端全量：`5195 passed, 8 skipped, 1 xfailed`（539.78s）。
+- 服务重启后 `/health` `status=ok`（v0.3.34）。
+
+### 42.6 未做（记录理由）
+
+| 项 | 为什么不改 |
+|---|---|
+| 让 axdata 覆盖 508/180 | 源端覆盖边界，本仓无法改；补齐走 gtimg 聚合是唯一可得路径 |
+| 给 3 只「无成交」品种造 bar | 无成交即无 bar，造出来就是伪造；已按单日精确缺口登记 |
+| 把「已登记缺口品种」从少品种计数里剔除后再比 1% 容差 | 会改变全表检测语义（一次改动波及日更 Step 0、写前守卫、08:00 就绪告警），本次先按单日登记收口，留作后续评估 |

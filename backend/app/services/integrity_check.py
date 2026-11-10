@@ -174,6 +174,25 @@ def _make_report(root: Path, lookback_days: int, assets: list[str], end: date, i
     return report
 
 
+def _refresh_known_issues(root: Path, assets: list[str], end: date) -> None:
+    """按当前文件重判已登记异常: 修好了的降级成「仅需重算」。
+
+    `symbol_regression` 必须排除在外 —— 它是「相对前一交易日」的跨日比较,
+    `inspect_daily_partition` 只看单个分区, 必然判定它没问题。照旧对它执行
+    `record_scan([])` 会把 `needs_raw` 降成 False, `_known_issues` 随即给出
+    `kind="recompute"`, `plan_daily_repair` 又直接跳过 recompute: 整个修补
+    一步取数都没做, 重算完指标再自检, 同一个少品种照样报「修补后仍有 N 个
+    问题」。2026-11-10 作业 307693ca14 就是这么 8 秒失败的。
+    """
+    for known in _known_issues(root, assets, end):
+        if known.kind == "symbol_regression":
+            continue
+        current = data_integrity.inspect_daily_partition(root, known.table, known.day)
+        found = [current] if current else []
+        daily_health.record_scan(root, found, assets=[data_integrity.TABLE_FAMILY[known.table]],
+                                start=known.day, end=known.day)
+
+
 def run_repair(repo, capset, report_id: str, on_progress: Callable | None = None) -> dict:
     from app.services.repair_daily import repair_integrity_issues
 
@@ -187,11 +206,7 @@ def run_repair(repo, capset, report_id: str, on_progress: Callable | None = None
     raw = _scan(root, days, assets, end, on_progress)
     _make_report(root, days, assets, end, raw)
     # 更早自检已发现的异常也会影响当前窗口, 逐日重读以区分取数和仅需重算。
-    for known in _known_issues(root, assets, end):
-        current = data_integrity.inspect_daily_partition(root, known.table, known.day)
-        found = [current] if current else []
-        daily_health.record_scan(root, found, assets=[data_integrity.TABLE_FAMILY[known.table]],
-                                start=known.day, end=known.day)
+    _refresh_known_issues(root, assets, end)
     gaps = known_gaps.load_known_gaps()
     issues = [i for i in _known_issues(root, assets, end) if _repairable(i, gaps=gaps)]
     if not issues:

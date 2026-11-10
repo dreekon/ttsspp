@@ -94,6 +94,50 @@ gaps:
       symbol_regression 报警（2026-11-04 丢 87 只的事故不能被这条掩盖）。
       等 LGDB 覆盖恢复后删除本项，禁止用昨收伪造。
 
+  - id: etf-no-bar-2026-11-09
+    table: kline_etf_daily
+    kind: symbol_regression
+    since: "2026-11-09"
+    until: "2026-11-09"
+    status: accepted
+    # 22 只必须全部命中才降级（known_gaps 的 all-match 语义），因此这里逐只
+    # 列出而不是复用 etf-lof-sparse 的码段：单日、精确代码，范围最窄。
+    # 前 19 只是 16x/501 码段的稀疏 LOF（etf-lof-sparse 已登记同类成因）；
+    # 后 3 只是 11-09 当日三源皆无 bar 的极低流动性品种。
+    symbols:
+      - 160515.SZ
+      - 160518.SZ
+      - 160618.SZ
+      - 160641.SZ
+      - 160926.SZ
+      - 161626.SZ
+      - 161811.SZ
+      - 163005.SZ
+      - 163907.SZ
+      - 165509.SZ
+      - 165517.SZ
+      - 166027.SZ
+      - 167003.SZ
+      - 167508.SZ
+      - 169104.SZ
+      - 501028.SH
+      - 501047.SH
+      - 501217.SH
+      - 501218.SH
+      - 502006.SH
+      - 511820.SH
+      - 515160.SH
+    reason: >-
+      2026-11-09 比 11-06 少 22 只（容差 21）。实测 axdata `daily` 表、
+      gtimg 历史日K、以及当日 gtimg 分钟聚合（kline_etf_daily_live）三源
+      都拿不到这 22 只 11-09 的 bar；其中 502006.SH / 511820.SH /
+      515160.SH 在 11-02~11-06 每日都有成交（1~3234 手），11-09 独缺，
+      推断当日无成交（无成交即无 bar，不是丢数）。
+    mitigation: >-
+      只登记这 22 只、只覆盖 2026-11-09。11-10 及以后不再自动接受；
+      若同一只连续多日出现，说明是源端缺口扩散，需要重新评估而不是追加登记。
+      禁止用 11-06 的收盘价补 11-09。
+
   - id: etf-adj-factor-before-2026-07
     table: adj_factor_etf
     kind: coverage
