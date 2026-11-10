@@ -246,6 +246,72 @@ def test_minute_from_rows_drops_null_datetime() -> None:
     assert mapping.minute_from_rows(rows, asset_type="stock").is_empty()
 
 
+def test_minute_from_rows_matches_scalar_reference() -> None:
+    """向量化实现必须与逐行实现逐位一致 (2026-11-10 提速 9 倍时的等价性契约)。
+
+    覆盖: 常规码 / 源端标错后缀的北交所码 / 缺 minute_time / vol_unit 为空。
+    逐行版本按原实现复刻在用例内, 防止「优化时顺手改了判定」。
+    """
+    rows = _rows("query_minute.json") + [
+        # 源端把 920 段标成 .SH, 必须纠正为 .BJ
+        {
+            "ts_code": "920085.SH", "trade_date": "20261106", "minute_time": "09:30:00",
+            "open": 1.0, "high": 1.1, "low": 0.9, "close": 1.05,
+            "vol": 100, "amount": 105, "vol_unit": "lot",
+        },
+        # 缺 minute_time → 丢弃
+        {"ts_code": "000001.SZ", "trade_date": "20261106", "minute_time": None,
+         "close": 1.0, "vol": 1, "vol_unit": "lot"},
+        # vol_unit 为空 → volume 为 null (不抛错)
+        {
+            "ts_code": "600519.SH", "trade_date": "20261106", "minute_time": "09:31:00",
+            "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0,
+            "vol": 5, "amount": 5, "vol_unit": None,
+        },
+    ]
+
+    def scalar_reference(items: list[dict]) -> pl.DataFrame:
+        out: list[dict] = []
+        for row in items:
+            symbol = mapping.to_symbol(row.get("ts_code"))
+            moment = mapping.to_datetime(row.get("trade_date"), row.get("minute_time"))
+            if symbol is None or moment is None:
+                continue
+            out.append({
+                "symbol": symbol,
+                "datetime": moment,
+                "open": mapping._to_float(row.get("open")),
+                "high": mapping._to_float(row.get("high")),
+                "low": mapping._to_float(row.get("low")),
+                "close": mapping._to_float(row.get("close")),
+                "volume": mapping.norm_vol(row.get("vol"), row.get("vol_unit"), symbol=symbol),
+                "amount": mapping.norm_amount(row.get("amount")),
+            })
+        if not out:
+            return pl.DataFrame(schema=mapping._minute_schema())
+        return (
+            pl.DataFrame(out, schema=mapping._minute_schema())
+            .select(list(mapping.MINUTE_OUT_COLS))
+            .sort(["symbol", "datetime"])
+        )
+
+    expected = scalar_reference(rows)
+    actual = mapping.minute_from_rows(rows, asset_type="stock")
+    assert actual.schema == expected.schema
+    assert actual.equals(expected)
+    assert "920085.BJ" in actual["symbol"].to_list()
+
+
+def test_minute_from_rows_rejects_non_lot_unit() -> None:
+    """`vol_unit` 不是 lot 必须显式失败 (不猜 share ÷100), 向量化后仍成立。"""
+    rows = [{
+        "ts_code": "000001.SZ", "trade_date": "20261106", "minute_time": "09:30:00",
+        "close": 1.0, "vol": 100, "vol_unit": "share",
+    }]
+    with pytest.raises(mapping.AxDataUnitError):
+        mapping.minute_from_rows(rows, asset_type="stock")
+
+
 # ---------------------------------------------------------------- realtime 行映射
 def test_realtime_from_rows_mixed_products() -> None:
     """C-3: 11 码混合 (股票/ETF/LOF/北交所/指数) 全部归一且分品种正确。"""

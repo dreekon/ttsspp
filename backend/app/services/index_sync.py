@@ -149,10 +149,66 @@ def _is_fund_symbol(symbol: str) -> bool:
     return str(symbol)[:3] in _FUND_SYMBOL_PREFIXES
 
 
+def _fund_symbols_from_axdata() -> dict[str, str]:
+    """从 AxData 维表取基金码段标的 → {symbol: name}。软失败返回 {}。
+
+    为什么需要这一路
+    ----------------
+    `_fund_symbols_from_repo()` 只能从「现有维表」和「kline_etf_daily 分区」
+    两处找回基金码段。若某只 LOF 从来没进过维表、日K 也从未落过盘, 就形成了
+    自锁: 不在维表 → 不进补回名单 → 更不会进维表。2026-11-10 实测
+    `164606.SZ` / `164902.SZ` 正是这种情况 (它们在 AxData 有正常成交,
+    但 TSP 侧两张表都查不到)。
+
+    过滤条件 (2026-11-10 实测校准)
+    -------------------------------
+    - `asset_type in (etf, fund)`: AxData 把 LOF 标成 `fund`, 纯 ETF 标 `etf`;
+    - `listing_status == "listed"`: 排掉 17 只已退市;
+    - `name` 非空: AxData 里「无名称」与「近 3 个月无成交」完全重合 (59/59),
+      这些是停牌/已终止的壳记录, 补进维表只会污染。
+
+    按基金码段前缀过滤, 与 `_is_fund_symbol` 同一口径; 纯 ETF 由上游列表负责,
+    这里只补上游不返回的部分。
+    """
+    try:
+        from app.plugins.axdata import client as axdata_client
+
+        client = axdata_client.build_client()
+        try:
+            rows, _count = client.query(
+                "stock_basic_exchange",
+                fields=["instrument_id", "asset_type", "listing_status", "name"],
+                limit=axdata_client.PAGE_LIMIT_MAX,
+            )
+        finally:
+            client.close()
+    except Exception as e:  # noqa: BLE001 — AxData 不可用时退回原有两路来源
+        logger.warning("AxData 维表查询失败, 本轮不补基金码段: %s", e)
+        return {}
+
+    found: dict[str, str] = {}
+    for row in rows or []:
+        symbol = str(row.get("instrument_id") or "").strip()
+        if not symbol or not _is_fund_symbol(symbol):
+            continue
+        if str(row.get("asset_type") or "") not in ("etf", "fund"):
+            continue
+        if str(row.get("listing_status") or "") != "listed":
+            continue
+        name = str(row.get("name") or "").strip()
+        if not name:
+            continue
+        found[symbol] = name
+    if found:
+        logger.info("AxData 维表提供 %d 只基金码段标的", len(found))
+    return found
+
+
 def _fund_symbols_from_repo(repo: KlineRepository) -> list[str]:
     """现有维表 + kline_etf_daily 近期分区里出现过的基金码段标的。
 
     两处都扫: 维表保留「当前已知」, 日K 分区找回「刚被冲掉但数据还在」。
+    TSP 从未见过的品种由 `_fund_symbols_from_axdata` 单独补 (需要它带名称)。
     只读, 任一失败都软返回空 (缺了只是这次不补, 不会写坏数据)。
     """
     found: set[str] = set()
@@ -273,7 +329,11 @@ def _preserve_fund_instruments(
         return upstream
 
     upstream_symbols = set(upstream["symbol"].cast(pl.Utf8).to_list())
-    missing = [s for s in _fund_symbols_from_repo(repo) if s not in upstream_symbols]
+    # AxData 维表是第三路来源: 只查一次, 符号和名称都从这里拿, 避免为同一批
+    # 代码再打一次 LGDB (见 `_fund_symbols_from_axdata` 的自锁说明)。
+    axdata_funds = _fund_symbols_from_axdata()
+    candidates = set(_fund_symbols_from_repo(repo)) | set(axdata_funds)
+    missing = sorted(s for s in candidates if s not in upstream_symbols)
     if not missing:
         return upstream
 
@@ -288,9 +348,11 @@ def _preserve_fund_instruments(
     except Exception:  # noqa: BLE001
         pass
 
-    need_names = [s for s in missing if s not in existing_names]
+    # 名称优先级: 现有维表 (中文名最准) > AxData 维表 > LGDB > symbol 兜底
+    axdata_names = {s: axdata_funds[s] for s in missing if s in axdata_funds}
+    need_names = [s for s in missing if s not in existing_names and s not in axdata_names]
     fetched = _fetch_fund_names(need_names) if need_names else {}
-    names = {**fetched, **existing_names}
+    names = {**fetched, **axdata_names, **existing_names}
 
     restored = pl.DataFrame({
         "symbol": missing,
@@ -301,8 +363,8 @@ def _preserve_fund_instruments(
     merged = pl.concat([upstream, restored], how="diagonal_relaxed")
     merged = merged.unique(subset=["symbol"], keep="last").sort("symbol")
     logger.info(
-        "ETF 维表补回基金码段 %d 只 (上游 %d 只, 合并后 %d 只; 其中 %d 只名称取自 LGDB)",
-        len(missing), upstream.height, merged.height, len(fetched),
+        "ETF 维表补回基金码段 %d 只 (上游 %d 只, 合并后 %d 只; 名称: AxData %d / LGDB %d)",
+        len(missing), upstream.height, merged.height, len(axdata_names), len(fetched),
     )
     return merged
 

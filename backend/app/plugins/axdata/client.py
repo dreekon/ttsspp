@@ -222,14 +222,25 @@ class AxDataClient:
         filters: dict[str, Any] | None = None,
         start_date: str | None = None,
         end_date: str | None = None,
-        limit: int = PAGE_LIMIT_MAX,
+        limit: int | None = PAGE_LIMIT_MAX,
     ) -> tuple[list[dict[str, Any]], int]:
         """单次 `/v1/query` → (rows, meta.count)。
 
         count 是「本次实际返回行数」, 与 limit 相等即**可能被截断** (见 `query_paged`)。
         `meta.count == 0` 是合法空窗口 (停牌/休市), 返回 ([], 0), 不抛错。
+
+        `limit=None` 表示**不设上限**, 用于「按标的池一次取全」的场景 (如当日
+        全市场分钟线)。注意这与 `limit=0` 不同, `limit=0` 在源端非法 (minimum=1)。
+
+        ⚠️ `None` 必须**显式发 `"limit": null`**, 不能省略字段: 源端 Pydantic 模型
+        是 `limit: int | None = 1000`, 省略等于吃默认值 1000 行 —— 2026-11-10 实测
+        400 只/块只回 1000 行 (375 只), 表面成功、实际大段静默丢数据。
         """
-        body: dict[str, Any] = {"table": table, "fields": list(fields), "limit": int(limit)}
+        body: dict[str, Any] = {
+            "table": table,
+            "fields": list(fields),
+            "limit": None if limit is None else int(limit),
+        }
         if filters:
             cleaned = _clean_filters(filters)
             if cleaned:

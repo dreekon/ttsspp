@@ -404,6 +404,90 @@ def get_full_minute_data_provider() -> str:
     return _validated_provider(provider, "full_minute_data_provider")
 
 
+# 盘中分钟落盘 (intraday_persist) 的取数源。
+#   axdata —— 读 AxData 本地 `minute_live` 表 (已落盘的盘中分钟), gtimg 仅补缺;
+#   gtimg  —— 直连 qt.gtimg.cn 逐只拉取 (历史行为, 7330 只 40 线程约 4~5 分钟/轮)。
+# 与 `full_minute_data_provider` 无关: 后者是 minute_refresh 的修复轮数据源。
+INTRADAY_MINUTE_SOURCES = ("axdata", "gtimg")
+_INTRADAY_MINUTE_SOURCE_DEFAULT = "axdata"
+
+
+def get_intraday_minute_source() -> str:
+    """盘中分钟落盘取数源。非法值回退默认 axdata (不回退 gtimg, 便于发现配置写错)。"""
+    raw = str(load().get("intraday_minute_source", _INTRADAY_MINUTE_SOURCE_DEFAULT) or "").strip().lower()
+    if raw not in INTRADAY_MINUTE_SOURCES:
+        if raw:
+            logger.warning(
+                "intraday_minute_source=%r 不在 %s, 回退 %s",
+                raw, INTRADAY_MINUTE_SOURCES, _INTRADAY_MINUTE_SOURCE_DEFAULT,
+            )
+        return _INTRADAY_MINUTE_SOURCE_DEFAULT
+    return raw
+
+
+# 日K 扩展字段 (`kline_daily_ext` / `kline_etf_daily_ext`) 的写入方。
+#   axdata —— 从 AxData `daily` 宽表一次取全当日行 (2026-11-10 起默认);
+#   lgdb   —— 旧的逐标的 LGDB `日k:{code}:{ymd}` 回补 (保留用于回滚)。
+# 只影响**写入方**, 表结构/分区名/读取端完全不变。
+DAILY_EXT_SOURCES = ("axdata", "lgdb")
+_DAILY_EXT_SOURCE_DEFAULT = "axdata"
+
+
+def get_daily_ext_source() -> str:
+    """日K扩展字段写入方。非法值回退默认 axdata (不回退 lgdb, 便于发现配置写错)。"""
+    raw = str(load().get("daily_ext_source", _DAILY_EXT_SOURCE_DEFAULT) or "").strip().lower()
+    if raw not in DAILY_EXT_SOURCES:
+        if raw:
+            logger.warning(
+                "daily_ext_source=%r 不在 %s, 回退 %s",
+                raw, DAILY_EXT_SOURCES, _DAILY_EXT_SOURCE_DEFAULT,
+            )
+        return _DAILY_EXT_SOURCE_DEFAULT
+    return raw
+
+
+# S10 溢价页净值读取路径。
+#   axdata —— AxData `fund_nav` 表 (2026-11-10 起默认);
+#   local  —— 旧的本地 `data/fund_nav/part.parquet` (09:13 采集脚本维护);
+#   lgdb   —— 直连 LGDB `基金净值` 表 (旧回退路径)。
+# 只影响读取, 不改变任何表结构; 三种路径的出参都是 {code: {date, nav, acc_nav, src}}。
+FUND_NAV_SOURCES = ("axdata", "local", "lgdb")
+_FUND_NAV_SOURCE_DEFAULT = "axdata"
+
+
+def get_fund_nav_source() -> str:
+    """S10 净值读取路径。非法值回退默认 axdata (不回退 local/lgdb, 便于发现配置写错)。"""
+    raw = str(load().get("fund_nav_source", _FUND_NAV_SOURCE_DEFAULT) or "").strip().lower()
+    if raw not in FUND_NAV_SOURCES:
+        if raw:
+            logger.warning(
+                "fund_nav_source=%r 不在 %s, 回退 %s",
+                raw, FUND_NAV_SOURCES, _FUND_NAV_SOURCE_DEFAULT,
+            )
+        return _FUND_NAV_SOURCE_DEFAULT
+    return raw
+
+
+# 个股资金流读取路径。
+#   axdata —— AxData `moneyflow` 表 (2026-11-10 起默认);
+#   lgdb   —— 旧 LGDB 桥 `/moneyflow` (保留用于回滚)。
+MONEYFLOW_SOURCES = ("axdata", "lgdb")
+_MONEYFLOW_SOURCE_DEFAULT = "axdata"
+
+
+def get_moneyflow_source() -> str:
+    """个股资金流读取路径。非法值回退默认 axdata。"""
+    raw = str(load().get("moneyflow_source", _MONEYFLOW_SOURCE_DEFAULT) or "").strip().lower()
+    if raw not in MONEYFLOW_SOURCES:
+        if raw:
+            logger.warning(
+                "moneyflow_source=%r 不在 %s, 回退 %s",
+                raw, MONEYFLOW_SOURCES, _MONEYFLOW_SOURCE_DEFAULT,
+            )
+        return _MONEYFLOW_SOURCE_DEFAULT
+    return raw
+
+
 def get_depth5_data_provider() -> str:
     provider = str(load().get("depth5_data_provider", "tickflow") or "tickflow").lower()
     return _validated_provider(provider, "depth5_data_provider")
@@ -1288,6 +1372,39 @@ def set_realtime_monitor_config(cfg: dict) -> dict:
         updates["minute_refresh_interval"] = max(
             _MINUTE_REFRESH_INTERVAL_MIN,
             min(_MINUTE_REFRESH_INTERVAL_MAX, int(cfg["minute_refresh_interval"])))
+    if "intraday_minute_source" in cfg:
+        raw = str(cfg["intraday_minute_source"] or "").strip().lower()
+        # 非法值不写入: 静默落盘会让下一次 getter 回退默认值, 用户以为改成功了
+        if raw in INTRADAY_MINUTE_SOURCES:
+            updates["intraday_minute_source"] = raw
+        else:
+            logger.warning(
+                "拒绝保存 intraday_minute_source=%r (可选 %s)", raw, INTRADAY_MINUTE_SOURCES,
+            )
+    if "daily_ext_source" in cfg:
+        raw = str(cfg["daily_ext_source"] or "").strip().lower()
+        if raw in DAILY_EXT_SOURCES:
+            updates["daily_ext_source"] = raw
+        else:
+            logger.warning(
+                "拒绝保存 daily_ext_source=%r (可选 %s)", raw, DAILY_EXT_SOURCES,
+            )
+    if "fund_nav_source" in cfg:
+        raw = str(cfg["fund_nav_source"] or "").strip().lower()
+        if raw in FUND_NAV_SOURCES:
+            updates["fund_nav_source"] = raw
+        else:
+            logger.warning(
+                "拒绝保存 fund_nav_source=%r (可选 %s)", raw, FUND_NAV_SOURCES,
+            )
+    if "moneyflow_source" in cfg:
+        raw = str(cfg["moneyflow_source"] or "").strip().lower()
+        if raw in MONEYFLOW_SOURCES:
+            updates["moneyflow_source"] = raw
+        else:
+            logger.warning(
+                "拒绝保存 moneyflow_source=%r (可选 %s)", raw, MONEYFLOW_SOURCES,
+            )
     if "monitor_ext_fields" in cfg:
         raw = cfg["monitor_ext_fields"] or {}
         updates["monitor_ext_fields"] = {
@@ -1310,6 +1427,10 @@ def get_realtime_monitor_config() -> dict:
         "minute_intraday_refresh_interval": get_minute_intraday_refresh_interval(),
         "minute_refresh_enabled": get_minute_refresh_enabled(),
         "minute_refresh_interval": get_minute_refresh_interval(),
+        "intraday_minute_source": get_intraday_minute_source(),
+        "daily_ext_source": get_daily_ext_source(),
+        "fund_nav_source": get_fund_nav_source(),
+        "moneyflow_source": get_moneyflow_source(),
         "monitor_ext_fields": get_monitor_ext_fields(),
     }
 

@@ -1,6 +1,6 @@
 """ETF/LOF 分钟K 分表落盘测试 (2026-10-23 新增)。
 
-上游 v0.3.12 起分钟K 按资产分表 (kline_minute / kline_etf_minute),
+上游原生起分钟K 按资产分表 (kline_minute / kline_etf_minute; v0.1.60 引入),
 读取端点 /api/kline/minute 用 resolve_asset_type() 分流。若 ETF 分钟写进
 kline_minute, 读侧按 asset_type="etf" 查 kline_etf_minute 就是空 —— 静默不可见。
 """
@@ -10,8 +10,19 @@ from datetime import datetime
 from pathlib import Path
 
 import polars as pl
+import pytest
 
 from app.services import intraday_persist as ip
+from app.services import preferences as prefs
+
+
+@pytest.fixture(autouse=True)
+def _legacy_gtimg_source(monkeypatch):
+    """默认取数源已是 axdata; 历史用例都按 gtimg 语义写, 这里固定回 gtimg。
+
+    axdata 相关用例在用例体内再次 monkeypatch 覆盖本 fixture。
+    """
+    monkeypatch.setattr(prefs, "get_intraday_minute_source", lambda: "gtimg")
 
 
 def _minute_df(symbols: list[str], day: str = "2026-10-23") -> pl.DataFrame:
@@ -25,6 +36,15 @@ def _minute_df(symbols: list[str], day: str = "2026-10-23") -> pl.DataFrame:
         })
     # 不转 datetime: _persist_schema_frame 会自己转, 桩须保持上游字符串契约
     return pl.DataFrame(rows)
+
+
+def _axdata_rows(symbols: list[str], day: str = "2026-10-23") -> dict[str, list[dict]]:
+    """模拟 `_fetch_axdata_rows` 的返回契约 (datetime 已转字符串, source=axdata)。"""
+    out: dict[str, list[dict]] = {}
+    for s in symbols:
+        frame = _minute_df([s], day).with_columns(pl.lit("axdata").alias("source"))
+        out[s] = frame.rows(named=True)
+    return out
 
 
 class _FakeRepo:
@@ -150,3 +170,155 @@ def test_empty_buffer_skips_fallback_without_error(tmp_path, monkeypatch):
     assert r["ok"] is False
     assert r["skipped_reason"] == "no_data"
     assert "source_stat" not in r, "空 buffer 不应产生任何兜底行"
+
+
+# ── 取数源切换 (2026-11-10): axdata minute_live 为主源, gtimg 补缺 ──────────
+
+
+def test_axdata_is_primary_source(tmp_path, monkeypatch):
+    """默认源 axdata: 全市场命中时不得调用 gtimg, source 列标 axdata。"""
+    repo = _FakeRepo(tmp_path, etf_symbols=["510300.SH"], stock_symbols=["600519.SH"])
+    monkeypatch.setattr(prefs, "get_intraday_minute_source", lambda: "axdata")
+    monkeypatch.setattr(
+        ip, "_fetch_axdata_rows",
+        lambda syms, day: (_axdata_rows(syms, day.isoformat()), []),
+    )
+
+    def fail_gtimg(syms):
+        raise AssertionError("axdata 已全覆盖, 不应回落 gtimg")
+
+    monkeypatch.setattr(ip, "_fetch_gtimg_rows", fail_gtimg)
+    monkeypatch.setattr(ip, "cn_today", lambda: datetime(2026, 10, 23).date())
+    monkeypatch.setattr(ip, "in_continuous_session", lambda: True)
+
+    r = ip.persist_buffer_snapshot(repo, _FakeQS([]))
+    assert r["ok"] is True
+    assert r["fetch_source"] == "axdata"
+    assert r["source_stat"]["axdata"] == 1
+    assert r["source_stat"]["etf:axdata"] == 1
+    assert r["fetch_stat"]["股票:axdata:symbols"] == 1
+    assert r["fetch_stat"]["ETF:axdata:symbols"] == 1
+    # 落盘行的 source 必须随行写入, 供事后区分口径
+    stock_df = pl.read_parquet(
+        tmp_path / "kline_minute_live" / "date=2026-10-23" / "part.parquet"
+    )
+    assert set(stock_df["source"].to_list()) == {"axdata"}
+
+
+def test_axdata_missing_symbols_fall_back_to_gtimg(tmp_path, monkeypatch):
+    """axdata 未覆盖的代码只回落 gtimg 补缺, 已覆盖的不得重复拉。"""
+    repo = _FakeRepo(
+        tmp_path, etf_symbols=[], stock_symbols=["600519.SH", "000001.SZ"],
+    )
+    monkeypatch.setattr(prefs, "get_intraday_minute_source", lambda: "axdata")
+    monkeypatch.setattr(
+        ip, "_fetch_axdata_rows",
+        lambda syms, day: (_axdata_rows(["600519.SH"], day.isoformat()), ["000001.SZ"]),
+    )
+    gt_calls: list[list[str]] = []
+
+    def fake_gtimg(syms):
+        gt_calls.append(list(syms))
+        return {s: _minute_df([s]).rows(named=True) for s in syms}, []
+
+    monkeypatch.setattr(ip, "_fetch_gtimg_rows", fake_gtimg)
+    monkeypatch.setattr(ip, "cn_today", lambda: datetime(2026, 10, 23).date())
+    monkeypatch.setattr(ip, "in_continuous_session", lambda: True)
+
+    r = ip.persist_buffer_snapshot(repo, _FakeQS([]))
+    assert r["ok"] is True
+    assert gt_calls == [["000001.SZ"]], "只应补拉 axdata 缺失的标的"
+    assert r["source_stat"]["axdata"] == 1
+    assert r["source_stat"]["gtimg"] == 1
+
+
+def test_axdata_unavailable_falls_back_to_gtimg(tmp_path, monkeypatch):
+    """axdata 整体异常 → 整轮回落 gtimg, 不能因单源故障丢当日数据。"""
+    repo = _FakeRepo(tmp_path, etf_symbols=[], stock_symbols=["600519.SH"])
+    monkeypatch.setattr(prefs, "get_intraday_minute_source", lambda: "axdata")
+
+    def boom(syms, day):
+        raise RuntimeError("axdata down")
+
+    monkeypatch.setattr(ip, "_fetch_axdata_rows", boom)
+    monkeypatch.setattr(
+        ip, "_fetch_gtimg_rows",
+        lambda syms: ({s: _minute_df([s]).rows(named=True) for s in syms}, []),
+    )
+    monkeypatch.setattr(ip, "cn_today", lambda: datetime(2026, 10, 23).date())
+    monkeypatch.setattr(ip, "in_continuous_session", lambda: True)
+
+    r = ip.persist_buffer_snapshot(repo, _FakeQS([]))
+    assert r["ok"] is True
+    assert r["source_stat"]["gtimg"] == 1
+
+
+def test_fetch_axdata_rows_reads_minute_live_with_explicit_limit(monkeypatch):
+    """`_fetch_axdata_rows`: 读 minute_live、显式传行数上限、按块查询、归一 920xxx。"""
+    from datetime import date
+
+    calls: list[dict] = []
+    rows = [
+        {
+            "ts_code": "920305.SH",  # 源端把北交所标成 .SH, mapping 应纠正为 .BJ
+            "trade_date": "20261110",
+            "minute_time": "09:30:00",
+            "open": 1.0, "high": 1.1, "low": 0.9, "close": 1.05,
+            "vol": 100.0, "amount": 105.0, "vol_unit": "lot",
+        }
+    ]
+
+    class FakeClient:
+        def __init__(self, timeout=None):
+            pass
+
+        def query(self, table, *, fields, filters=None, start_date=None,
+                  end_date=None, limit="unset"):
+            calls.append(dict(
+                table=table, fields=fields, filters=filters,
+                start_date=start_date, end_date=end_date, limit=limit,
+            ))
+            return rows, len(rows)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("app.plugins.axdata.client.AxDataClient", FakeClient)
+    monkeypatch.setattr(ip, "_AXDATA_CHUNK", 2)
+
+    ok, missing = ip._fetch_axdata_rows(
+        ["920305.BJ", "600519.SH", "000001.SZ"], date(2026, 11, 10),
+    )
+
+    assert len(calls) == 2, "3 只 / 每块 2 只 → 2 块"
+    assert all(c["table"] == "minute_live" for c in calls)
+    # 必须显式传 limit: 省略字段会吃源端默认 1000 行 (静默截断)
+    assert all(c["limit"] == ip._AXDATA_LIMIT for c in calls)
+    assert ip._AXDATA_CHUNK * 242 < ip._AXDATA_LIMIT, "块大小 × 242 根必须留出余量"
+    assert all(c["start_date"] == c["end_date"] == "20261110" for c in calls)
+    assert {"ts_code": ["920305.BJ", "600519.SH"]} in [c["filters"] for c in calls]
+    assert ok["920305.BJ"][0]["symbol"] == "920305.BJ"
+    assert ok["920305.BJ"][0]["volume"] == 100.0
+    assert sorted(missing) == ["000001.SZ", "600519.SH"]
+
+
+def test_fetch_axdata_rows_truncated_block_falls_back(monkeypatch):
+    """返回行数触顶 → 该块整体回落 gtimg, 不得用半份数据落盘。"""
+    from datetime import date
+
+    class FakeClient:
+        def __init__(self, timeout=None):
+            pass
+
+        def query(self, table, *, fields, filters=None, start_date=None,
+                  end_date=None, limit=None):
+            # 模拟被截断: count 正好等于上限
+            return [], limit
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("app.plugins.axdata.client.AxDataClient", FakeClient)
+    ok, missing = ip._fetch_axdata_rows(["600519.SH"], date(2026, 11, 10))
+    assert ok == {}
+    assert missing == ["600519.SH"]

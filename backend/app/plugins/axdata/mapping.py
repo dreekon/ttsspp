@@ -69,6 +69,12 @@ DAILY_OUT_COLS: tuple[str, ...] = (
 MINUTE_OUT_COLS: tuple[str, ...] = (
     "symbol", "datetime", "open", "high", "low", "close", "volume", "amount",
 )
+# minute 原始入参列 (源端字段名)。显式列出而不是取 `rows[0].keys()`:
+# 源端个别行可能缺键, 按首行推断会整列消失。
+_MINUTE_IN_COLS: tuple[str, ...] = (
+    "ts_code", "trade_date", "minute_time",
+    "open", "high", "low", "close", "vol", "amount", "vol_unit",
+)
 
 # 交易所后缀取值 (与 symbol_codec.exchange_of 的返回集合一致); 只做比较, 不做拼接
 _BJ_EXCHANGE = "BJ"
@@ -306,34 +312,92 @@ def minute_from_rows(
 
     `amount` 允许为 null (源端个别分钟无成交额)。`datetime` 解析失败的行丢弃并告警,
     绝不落 null datetime —— 那会在落盘时产生 `date=None` 垃圾分区。
+
+    为什么不是逐行 `for row in rows`
+    --------------------------------
+    全市场单日 150 万行, 逐行 Python 转换实测 182s CPU (2026-11-10), 且受 GIL
+    限制无法靠线程摊掉 —— 盘中 300s 一轮直接被这一层吃掉。但**不能**为此放宽口径:
+
+    - 代码归一只对**去重后的 ts_code** 做 (单块 ≤300 个), 结果用 `replace_strict`
+      映射回全表, 与逐行调用 `to_symbol` 完全等价;
+    - 时间归一只对**去重后的 (trade_date, minute_time)** 做 (单日 ≤241 组),
+      同理等价, 且 `to_datetime` 的多格式容错行为原样保留;
+    - `vol_unit` 仍按 `norm_vol` 的规则校验: 非空且不等于 `"lot"` 一律抛
+      `AxDataUnitError`; 空/缺失 → volume 为 null。
+
+    也就是说: 加速只发生在「同一份逻辑少调用 1.25 万倍」, 判定规则一条没改。
     """
-    out: list[dict[str, Any]] = []
-    dropped = 0
-    for row in rows:
-        symbol = to_symbol(row.get("ts_code"))
-        moment = to_datetime(row.get("trade_date"), row.get("minute_time"))
-        if symbol is None or moment is None:
-            dropped += 1
-            continue
-        out.append({
-            "symbol": symbol,
-            "datetime": moment,
-            "open": _to_float(row.get("open")),
-            "high": _to_float(row.get("high")),
-            "low": _to_float(row.get("low")),
-            "close": _to_float(row.get("close")),
-            "volume": norm_vol(row.get("vol"), row.get("vol_unit"), symbol=symbol),
-            "amount": norm_amount(row.get("amount")),
-        })
-    if dropped:
-        logger.warning("AxData minute: %d 行缺 ts_code/minute_time 已丢弃 (共 %d 行)", dropped, len(rows))
-    if not out:
+    if not rows:
         return pl.DataFrame(schema=_minute_schema())
-    return (
-        pl.DataFrame(out, schema=_minute_schema())
-        .select(list(MINUTE_OUT_COLS))
-        .sort(["symbol", "datetime"])
+
+    raw = pl.DataFrame(
+        {name: [row.get(name) for row in rows] for name in _MINUTE_IN_COLS},
+        infer_schema_length=None,
     )
+
+    # ── 单位校验: 先于取值, 与 norm_vol 的「schema 级契约」语义一致 ──────────
+    units = raw["vol_unit"].unique().to_list()
+    for unit in units:
+        if unit is None:
+            continue
+        text = str(unit)
+        if not text.strip():
+            continue
+        if text != "lot":
+            sample = (
+                raw.filter(pl.col("vol_unit") == unit)["ts_code"].head(3).to_list()
+            )
+            raise AxDataUnitError(
+                f"AxData vol_unit 不是 lot (实际={unit!r}, 样本代码={sample}), "
+                "AxData 侧口径可能已变更, 需人工确认后再放行; "
+                "不要假设 share 就 ÷100 —— 猜错是 100 倍误差且不会报错"
+            )
+
+    # ── 代码归一: 只算去重后的 ts_code ───────────────────────────────────────
+    codes = [c for c in raw["ts_code"].unique().to_list() if c is not None]
+    symbol_map = {code: to_symbol(code) for code in codes}
+
+    # ── 时间归一: 只算去重后的 (trade_date, minute_time) ─────────────────────
+    stamps = raw.select(["trade_date", "minute_time"]).unique()
+    stamp_map: dict[str, datetime | None] = {}
+    for day, clock in zip(stamps["trade_date"].to_list(), stamps["minute_time"].to_list()):
+        if day is None or clock is None:
+            continue
+        key = f"{day}|{clock}"
+        stamp_map[key] = to_datetime(day, clock)
+    stamp_keys = pl.format("{}|{}", pl.col("trade_date"), pl.col("minute_time"))
+
+    frame = raw.with_columns(
+        pl.col("ts_code").replace_strict(symbol_map, default=None).alias("symbol"),
+        stamp_keys.replace_strict(stamp_map, default=None).alias("datetime"),
+        pl.col("open").cast(pl.Float64, strict=False),
+        pl.col("high").cast(pl.Float64, strict=False),
+        pl.col("low").cast(pl.Float64, strict=False),
+        pl.col("close").cast(pl.Float64, strict=False),
+        pl.col("amount").cast(pl.Float64, strict=False),
+        # 按行判定, 不能用一个全局 has_unit 标志: 同一批里既有 lot 也有空单位时,
+        # 空单位那几行的 volume 必须是 null (与逐行 norm_vol 一致)。
+        pl.when(
+            pl.col("vol_unit").is_not_null()
+            & (pl.col("vol_unit").cast(pl.Utf8).str.strip_chars() != "")
+        )
+        .then(pl.col("vol").cast(pl.Float64, strict=False))
+        .otherwise(pl.lit(None, dtype=pl.Float64))
+        .alias("volume"),
+    )
+
+    total = frame.height
+    frame = frame.filter(
+        pl.col("symbol").is_not_null() & pl.col("datetime").is_not_null()
+    )
+    dropped = total - frame.height
+    if dropped:
+        logger.warning(
+            "AxData minute: %d 行缺 ts_code/minute_time 已丢弃 (共 %d 行)", dropped, total
+        )
+    if frame.is_empty():
+        return pl.DataFrame(schema=_minute_schema())
+    return frame.select(list(MINUTE_OUT_COLS)).sort(["symbol", "datetime"])
 
 
 def realtime_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

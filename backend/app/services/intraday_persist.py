@@ -1,14 +1,27 @@
-"""当日分时定期落盘 — gtimg 官方分钟K为主源, intraday_buffer 快照合成为兜底。
+"""当日分时定期落盘 — AxData 盘中分钟表为主源, gtimg 补缺, intraday_buffer 兜底。
 
-数据源优先级 (source 列标记, 2026-10-16 用户定稿):
-1. gtimg mkline (官方 OHLC + 手口径, 原始价) + minute/query 额差分补 amount
-   → source="gtimg"; 股票 5570 + ETF/LOF 1759, 40 线程 ≈ 4~5 分钟/轮
-2. gtimg 失败的股票 → intraday_buffer 快照合成 (近似口径) → source="intraday_buffer"
-3. 都没有 → 不写
+数据源优先级 (source 列标记):
+1. AxData `minute_live` (盘中分钟表, 上游同为腾讯 mkline, 手口径, 原始价)
+   → source="axdata"; 股票池 5891 只按 300 只/块 5 线程并发, 实测 ≈25s/轮
+     (ETF 池 2250 只另算 ≈10s; 整轮端到端含落盘/聚合实测 ≈52s)
+2. AxData 未覆盖的标的 (新上市 LOF/REIT/停牌边缘) → gtimg mkline 逐只补
+   → source="gtimg"; 今天实测约 54 只股票 + 123 只 ETF
+3. gtimg 也失败的股票 → intraday_buffer 快照合成 (近似口径) → source="intraday_buffer"
+4. 都没有 → 不写
+
+取数源由偏好 `intraday_minute_source` 决定 (`axdata` 默认 / `gtimg` 回退旧行为),
+见 `services/preferences.get_intraday_minute_source()`。切换只影响**取数**:
+落盘表、写入函数、ETF 日K聚合链路与读取端语义完全不变。
+
+历史沿革: 2026-11-10 之前主源是直连 gtimg (7330 只 40 线程 ≈ 4~5 分钟/轮,
+几乎跑满 300s 落盘间隔)。换成 AxData 后请求数从 7330 降到 ~21, 单轮耗时降到
+~40s; 代价是新鲜度受 AxData 自己的采集节奏约束 (其 minute_live 也是 300s 一轮),
+且多了一个本地依赖 —— 故 gtimg 必须保留为补缺/兜底路径。
 
 **按资产分表 (2026-10-23 对齐上游原生口径)**
 ------------------------------------------
-`kline_minute` / `kline_etf_minute` 的分离是**上游 v0.3.12 原生设计**，不是二开：
+`kline_minute` / `kline_etf_minute` 的分离是**上游原生设计** (v0.1.60 引入，
+`d832d8ed`；v0.1.70 `1086e839` 补全)，不是二开：
   - `repository.py::_minute_glob_for(asset_type)` — "ETF 分钟数据独立存储于 kline_etf_minute"
   - `repository.py::latest_minute_date` — `"kline_etf_minute" if asset_type == "etf" else ...`
   - 读取端点 `/api/kline/minute` 用 `resolve_asset_type()` 分流
@@ -34,6 +47,7 @@ gtimg 数据自然覆盖上一轮 buffer 数据; source 列随行更新。
 from __future__ import annotations
 
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 
@@ -50,6 +64,34 @@ PERSIST_INTERVAL_SECONDS = 300
 # 实测 300 只/请求无异常、无限频；40 线程下 7330 只约 4~5 分钟/轮。
 _GTIMG_WORKERS = 40
 
+# AxData 取数参数 (2026-11-10 实测):
+#   300 只/块 × 5 线程 → 股票池 5891 只 125 万行, 实测 22s/轮
+#   (ETF 池另算, 2250 只 8 块 ≈ 6s)。
+# 块大小由**行数上限**倒推, 不是随手取的:
+#   `minute_live` 单标的单日 ≤242 根, 300 只 × 242 = 72,600 行,
+#   相对源端上限 100,000 留 27% 余量。400 只/块会到 96,800 行 (余量仅 3%),
+#   一旦上游多出一根 (如补 09:25 竞价根) 就会触顶截断。
+# ⚠️ 必须显式传 `limit`, 不能省略: 源端 Pydantic 默认 `limit=1000`, 省略字段
+# 会静默只回 1000 行 —— 2026-11-10 端到端实测到过 (每股只剩 2.7 根, 表面成功)。
+# 因此这里既传上限, 又用 `count >= limit` 判截断, 触顶即整块回落 gtimg。
+#
+# 并发度实测 (同一份 20 块 / 5891 只):
+#   2 线程 55s / 3 线程 45s / 4 线程 24s / 5 线程 22s / 6 线程 23s。
+#   AxData 是单进程 FastAPI + DuckDB, 再往上加线程只会互相争 CPU, 5 是拐点。
+#   注意: AxData 自己的 300s 采集任务在跑时, 单块会从 2s 涨到 7~10s, 整轮
+#   随之到 60s 上下 —— 那是外部争抢, 不是本模块的问题。
+_AXDATA_CHUNK = 300
+_AXDATA_LIMIT = 100_000
+_AXDATA_WORKERS = 5
+# 单块 300 只 × 242 根 ≈ 7.3 万行, 实测 1~8s (取决于 AxData 采集任务是否在跑);
+# 留 120s 上限防大块/慢盘拖死整轮。
+_AXDATA_TIMEOUT_S = 120.0
+_AXDATA_FIELDS = [
+    "ts_code", "trade_date", "minute_time",
+    "open", "high", "low", "close", "vol", "amount", "vol_unit",
+]
+
+_SOURCE_AXDATA = "axdata"
 _SOURCE_GTIMG = "gtimg"
 _SOURCE_BUFFER = "intraday_buffer"
 # 当日日K 由分钟聚合而来, 次日由 daily_pipeline 的官方数据覆盖。
@@ -57,9 +99,11 @@ _SOURCE_BUFFER = "intraday_buffer"
 # 历史分区无此列时补 null, 不影响任何读取路径。
 _SOURCE_GTIMG_AGG = "gtimg_agg"
 
-# 分钟K 分表名（上游 v0.3.12 原生设计，非二开）:
+# 分钟K 分表名:
+#   canonical (`kline_minute` / `kline_etf_minute`) 是上游原生设计 (v0.1.60),
+#   `*_live` 后缀的两张表是**本仓 2026-11-07 `d319ece8` 自建**的盘中层, 非上游。
 #   repository._minute_glob_for / latest_minute_date 按 asset_type 选表,
-#   读取端点 /api/kline/minute 用 resolve_asset_type() 分流。
+#   读取端点 /api/kline/minute 用 resolve_asset_type() 分流 (canonical 优先, live 补缺)。
 # ETF 分钟若写进 kline_minute, 读侧按 asset_type="etf" 去 kline_etf_minute 查不到。
 #
 # 2026-11-07 起盘中只写 live 表：canonical 由盘后 LGDB 回补/官方同步发布，
@@ -221,20 +265,103 @@ def _fetch_gtimg_rows(symbols: list[str]) -> tuple[dict[str, list[dict]], list[s
     return ok, failed
 
 
+def _fetch_axdata_rows(
+    symbols: list[str], trade_date: date,
+) -> tuple[dict[str, list[dict]], list[str]]:
+    """从 AxData `minute_live` 读当日分钟K。返回 (成功 {symbol: rows}, 缺失 symbols)。
+
+    为什么读 `minute_live` 而不是 `minute`
+    -------------------------------------
+    `minute` 是盘后 ingest 的正式表, 盘中恒空 (TSP 的 minute_refresh 现在就是
+    撞在这上面, 每轮 `intraday full returned no data`)。`minute_live` 是 AxData
+    自己按分钟聚合的盘中表, 与本模块要写的内容语义完全一致。
+
+    口径与容错
+    ----------
+    - 行转换走 `mapping.minute_from_rows`: 复用 symbol 归一 (含 920xxx 北交所
+      覆盖源端后缀)、`vol_unit` 严格校验 (非 lot 直接抛错)、amount 恒等。
+    - 单块异常只让该块 (300 只) 回落到 gtimg, 不拖垮整轮。
+    - 只保留 `trade_date` 当日的根: AxData 会同时保留昨天, 落错日会污染分区。
+
+    分块与限流: 300 只/块 × 5 线程, 显式 `limit=_AXDATA_LIMIT` (10 万行)。
+    300 × 242 ≈ 7.3 万行, 留 27% 余量; 返回行数触顶即判截断, 整块回落 gtimg,
+    绝不静默用半份数据落盘 (详见 `_AXDATA_CHUNK` 注释)。
+    """
+    from app.plugins.axdata import mapping
+    from app.plugins.axdata.client import AxDataClient
+
+    if not symbols:
+        return {}, []
+
+    client = AxDataClient(timeout=_AXDATA_TIMEOUT_S)
+    day = trade_date.strftime("%Y%m%d")
+    chunks = [symbols[i:i + _AXDATA_CHUNK] for i in range(0, len(symbols), _AXDATA_CHUNK)]
+    ok: dict[str, list[dict]] = {}
+    failed: list[str] = []
+    lock = threading.Lock()
+
+    def _one(chunk: list[str]) -> None:
+        try:
+            rows, count = client.query(
+                "minute_live",
+                fields=_AXDATA_FIELDS,
+                filters={"ts_code": chunk},
+                start_date=day,
+                end_date=day,
+                limit=_AXDATA_LIMIT,
+            )
+            if count >= _AXDATA_LIMIT:
+                raise RuntimeError(
+                    f"返回 {count} 行触顶 {_AXDATA_LIMIT}, 疑似截断"
+                )
+            frame = mapping.minute_from_rows(rows, asset_type="stock", source=_SOURCE_AXDATA)
+        except Exception as e:  # noqa: BLE001 — 单块失败只回落该块
+            logger.warning("axdata minute_live 块失败 (%d 只), 回落 gtimg: %s", len(chunk), e)
+            with lock:
+                failed.extend(chunk)
+            return
+        if frame.is_empty():
+            with lock:
+                failed.extend(chunk)
+            return
+        frame = frame.with_columns(
+            pl.col("datetime").dt.strftime("%Y-%m-%d %H:%M:%S").alias("datetime"),
+            pl.lit(_SOURCE_AXDATA).alias("source"),
+        )
+        got: dict[str, list[dict]] = {}
+        for row in frame.rows(named=True):
+            got.setdefault(row["symbol"], []).append(row)
+        with lock:
+            ok.update(got)
+            failed.extend(s for s in chunk if s not in got)
+
+    try:
+        with ThreadPoolExecutor(max_workers=_AXDATA_WORKERS) as pool:
+            list(pool.map(_one, chunks))
+    finally:
+        client.close()
+    return ok, failed
+
+
 def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict:
-    """当日分钟K落盘: 股票 + ETF 双池, gtimg 官方主源, 按资产分表写。
+    """当日分钟K落盘: 股票 + ETF 双池, AxData 主源 (可回退 gtimg), 按资产分表写。
 
     - 股票   → `kline_minute`      (标的池取 instruments 维表; buffer 仅作 gtimg 失败兜底)
     - ETF/LOF → `kline_etf_minute`  (上游原生分表; buffer 不跟踪 ETF, 无兜底)
+
+    取数源由偏好 `intraday_minute_source` 决定: `axdata`(默认) 读 AxData `minute_live`,
+    其未覆盖的标的回落 gtimg; `gtimg` 保持 2026-11-10 之前的旧行为。
 
     repo: KlineRepository (取 store.data_dir 定位两表, 取 stock/ETF 维表)
     quote_service: 含 intraday_buffer 实例 (dump_all 导出, 仅股票兜底源;
                    实时行情关闭时该缓冲为空, 兜底段自动跳过)
     force: True 时跳过连续竞价时段检查 (收盘收尾/手动触发用)。
 
-    返回 {ok, date, source_stat, written, symbols, reclassified, skipped_reason}。
+    返回 {ok, date, source_stat, written, symbols, reclassified, skipped_reason,
+          fetch_source, fetch_stat}。
     """
     from app.services.kline_sync import _write_minute_partition
+    from app.services import preferences
 
     buffer = getattr(quote_service, "intraday_buffer", None)
 
@@ -245,6 +372,7 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
     today_prefix = trade_date.isoformat()
     stock_dir = repo.store.data_dir / _MINUTE_TABLE_STOCK
     etf_dir = repo.store.data_dir / _MINUTE_TABLE_ETF
+    fetch_source = preferences.get_intraday_minute_source()
 
     # ── 标的池 ────────────────────────────────────────────────────
     # 股票: **全量 instruments 维表**, 不依赖 intraday_buffer。
@@ -280,38 +408,70 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
         logger.warning("股票池中出现 %d 只 ETF, 已剔除 (避免写错表)", len(reclassified))
         stock_symbols = [s for s in stock_symbols if s not in etf_set]
 
+    fetch_stat: dict[str, int] = {}
+
     def _fetch(symbols: list[str], label: str) -> tuple[list[dict], list[str]]:
-        """拉取并只保留当日根。返回 (当日行, 失败标的)。"""
+        """拉取并只保留当日根。返回 (当日行, 失败标的)。
+
+        主源按偏好选择; axdata 模式下主源未覆盖的标的自动回落 gtimg,
+        所以「失败标的」只包含两条路都没拿到的代码。
+        """
         if not symbols:
             return [], []
-        ok_map, failed = _fetch_gtimg_rows(symbols)
+
+        ok_map: dict[str, list[dict]] = {}
+        failed: list[str] = list(symbols)
+        if fetch_source == _SOURCE_AXDATA:
+            try:
+                ax_ok, ax_missing = _fetch_axdata_rows(symbols, trade_date)
+            except Exception as e:  # noqa: BLE001 — AxData 整体不可用 → 全量回落 gtimg
+                logger.warning("axdata %s 分钟取数失败, 整轮回落 gtimg: %s", label, e)
+                ax_ok, ax_missing = {}, list(symbols)
+            ok_map.update(ax_ok)
+            fetch_stat[f"{label}:{_SOURCE_AXDATA}"] = sum(len(v) for v in ax_ok.values())
+            fetch_stat[f"{label}:{_SOURCE_AXDATA}:symbols"] = len(ax_ok)
+            failed = list(ax_missing)
+            if ax_missing:
+                logger.info(
+                    "axdata %s 未覆盖 %d 只, 回落 gtimg 补缺", label, len(ax_missing),
+                )
+
+        if failed:
+            gt_ok, gt_failed = _fetch_gtimg_rows(failed)
+            ok_map.update(gt_ok)
+            fetch_stat[f"{label}:{_SOURCE_GTIMG}"] = sum(len(v) for v in gt_ok.values())
+            fetch_stat[f"{label}:{_SOURCE_GTIMG}:symbols"] = len(gt_ok)
+            failed = gt_failed
+
         rows: list[dict] = []
         # 只落当日根: mkline 320 根窗口会溢出到昨日午后, 昨日部分交由 LGDB 盘后官方数据
         for _sym, rs in ok_map.items():
             rows.extend(r for r in rs if r["datetime"].startswith(today_prefix))
-        logger.info("gtimg %s 分钟拉取: ok=%d failed=%d 当日根=%d",
-                    label, len(ok_map), len(failed), len(rows))
+        logger.info("%s %s 分钟拉取: ok=%d failed=%d 当日根=%d",
+                    fetch_source, label, len(ok_map), len(failed), len(rows))
         # 失败清单必须落日志：日K由分钟聚合而来，失败标的当天就没有行，
         # 只记计数的话事后无法回答「缺哪几只」，也就无法定向重试。
         # 见 docs/data-remediation-plan-2026-11-05.md R3。
         if failed:
             preview = ", ".join(failed[:50])
-            logger.warning("gtimg %s 失败标的 %d 只: %s%s", label, len(failed), preview,
+            logger.warning("%s %s 失败标的 %d 只: %s%s", fetch_source, label, len(failed), preview,
                            " …" if len(failed) > 50 else "")
         return rows, failed
 
     total_written = 0
     source_stat: dict[str, int] = {}
 
-    # ── ① 股票: gtimg 主源 → kline_minute ─────────────────────────
+    # ── ① 股票: 主源 (axdata/gtimg) → kline_minute ────────────────
     stock_rows, stock_failed = _fetch(stock_symbols, "股票")
     if stock_rows:
         df = _persist_schema_frame(stock_rows)
         written = _write_minute_partition(df, stock_dir, writer="minute_pipeline")
         total_written += written
-        source_stat[_SOURCE_GTIMG] = int(df.height)
-        logger.info("股票 gtimg 落盘: rows=%d symbols=%d written=%d",
-                    df.height, df["symbol"].n_unique(), written)
+        # source 列随行落盘 (axdata / gtimg), 这里按实际来源分桶统计
+        for src, cnt in df.group_by("source").len().rows():
+            source_stat[str(src)] = int(cnt)
+        logger.info("股票 %s 落盘: rows=%d symbols=%d written=%d sources=%s",
+                    fetch_source, df.height, df["symbol"].n_unique(), written, source_stat)
 
     # ── ② 股票兜底: buffer 快照合成 → kline_minute ────────────────
     # 仅在实时行情开启 (buffer 有数据) 时生效; 实时关闭时 buffer 为空,
@@ -332,16 +492,17 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
                 logger.info("股票 buffer 兜底落盘: rows=%d symbols=%d written=%d",
                             df.height, buf_df["symbol"].n_unique(), written)
 
-    # ── ③ ETF/LOF: gtimg 主源 → kline_etf_minute (上游原生分表) ───
+    # ── ③ ETF/LOF: 主源 (axdata/gtimg) → kline_etf_minute ────────
     # 无 buffer 兜底: intraday_buffer 只累积股票, ETF 失败即跳过本轮, 不清空旧分区。
     etf_rows, etf_failed = _fetch(etf_symbols, "ETF")
     if etf_rows:
         df = _persist_schema_frame(etf_rows)
         written = _write_minute_partition(df, etf_dir, writer="minute_pipeline")
         total_written += written
-        source_stat[f"etf:{_SOURCE_GTIMG}"] = int(df.height)
-        logger.info("ETF gtimg 落盘: rows=%d symbols=%d written=%d failed=%d",
-                    df.height, df["symbol"].n_unique(), written, len(etf_failed))
+        for src, cnt in df.group_by("source").len().rows():
+            source_stat[f"etf:{src}"] = int(cnt)
+        logger.info("ETF %s 落盘: rows=%d symbols=%d written=%d failed=%d",
+                    fetch_source, df.height, df["symbol"].n_unique(), written, len(etf_failed))
 
         # ── ④ 当日分钟聚合 → kline_etf_daily_live 当日分区 ─────────
         # ETF 当日日K 原本无写入路径 (quote_service 的 etf 分支是死代码, 见
@@ -369,6 +530,7 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
             "ok": False, "skipped_reason": "no_data", "date": today_prefix,
             "symbols": {"stock": len(stock_symbols), "etf": len(etf_symbols)},
             "reclassified": len(reclassified),
+            "fetch_source": fetch_source, "fetch_stat": fetch_stat,
         }
 
     return {
@@ -378,4 +540,6 @@ def persist_buffer_snapshot(repo, quote_service, *, force: bool = False) -> dict
         "written": total_written,
         "symbols": {"stock": len(stock_symbols), "etf": len(etf_symbols)},
         "reclassified": len(reclassified),
+        "fetch_source": fetch_source,
+        "fetch_stat": fetch_stat,
     }
