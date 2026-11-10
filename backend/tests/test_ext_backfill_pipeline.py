@@ -37,6 +37,22 @@ def test_ext_backfill_result_keys_present():
     assert '"ext_backfill_error"' in src
 
 
+def test_axdata_ext_uses_store_data_dir():
+    """`data_dir` 在 DataStore 上, 不在 KlineRepository 上。
+
+    2026-11-10 实测踩到: 首版写成 `repo.data_dir`, 抛 AttributeError 后被下面的
+    `except Exception` 吞成「日K扩展字段跳过」, 表面上管道成功、实际一行没写。
+    这类静默失败只能靠源码断言拦住 —— 集成测试里 repo 是假对象, 照样会通过。
+    """
+    src = inspect.getsource(daily_pipeline.run_now)
+    block = src[src.index("Step 2.4"): src.index("Step 2.5")]
+
+    assert "repo.store.data_dir" in block, "AxData ext 写入必须用 repo.store.data_dir"
+    assert "repo.data_dir" not in block, (
+        "KlineRepository 没有 data_dir 属性; 写错会被 except 吞成静默跳过"
+    )
+
+
 def test_backfill_dates_is_callable_entry():
     """backfill_dates 必须存在且签名含 dates 参数 (供管道编程调用)。"""
     from app.services.lgdb_daily_ext_backfill import backfill_dates
