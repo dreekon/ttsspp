@@ -3144,3 +3144,259 @@ note 改写后解析 0/6 报 FAIL；已改为优先读 `probe_values.value`（no
 | 回补 `10-08~10-22` + `10-27` 的历史洞（960 行次） | 需改历史 canonical 分区，按规矩要先备份 + dry-run。其中 640 行次（10-14~10-22、10-27）分钟K 齐全可聚合；320 行次（10-08~10-13）连分钟K 都只有 ~282 只，本地无法重建，只能等 LGDB 补数 |
 | 给 3 只「无成交」品种造 bar | 无成交即无 bar，造出来就是伪造；已按单日精确缺口登记 |
 | 把「已登记缺口品种」从少品种计数里剔除后再比 1% 容差 | 会改变全表检测语义（一次改动波及日更 Step 0、写前守卫、08:00 就绪告警），本次先按单日登记收口，留作后续评估 |
+
+## §43 盘中分钟落盘取数源切到 AxData `minute_live`（2026-11-10）
+
+### 43.1 动机
+
+`intraday_persist` 每 300s 一轮直连 `qt.gtimg.cn` 逐只拉 5 分钟 K：7330 只 × 40 线程
+≈ **4~5 分钟/轮**，几乎跑满 300s 间隔，抖动直接变成数据空洞；ETF/北交所覆盖率差。
+AxData 已把同一份腾讯分钟数据按 300s 落进本地 `minute_live`，TSP 无需再逐只拉一遍。
+
+### 43.2 改动
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `services/intraday_persist.py` | 新增 `_fetch_axdata_rows()`（300 只/块 × 5 线程、显式 `limit=100000`、`count >= limit` 判截断）；`_fetch()` 改为 axdata 主源 → 未覆盖回落 gtimg → 仍失败走 buffer。`source_stat` 按行内 `source` 分桶，返回体新增 `fetch_source` / `fetch_stat` |
+| `plugins/axdata/mapping.py` | `minute_from_rows()` 向量化：代码/时间归一只对去重后的键做再 `replace_strict` 映射回全表；`vol_unit` 校验与丢弃规则不变。20,243 行 0.37s → 0.041s，输出与逐行实现 `equals()` 逐位一致 |
+| `plugins/axdata/client.py` | `query()` 的 `limit` 支持 `None`，且**必须显式发 `"limit": null`**（见 43.4 坑 1） |
+| `services/preferences.py` | 新增 `INTRADAY_MINUTE_SOURCES`、`get_intraday_minute_source()`（默认 `axdata`）、写入分支拒绝非法值 |
+| `api/settings.py` | `RealtimeMonitorConfigIn` 增 `intraday_minute_source`；`GET /preferences` 回显 |
+| `tests/test_intraday_persist_etf.py` | 历史用例固定 gtimg 语义；新增 axdata 主源 / 缺失回落 / 整体故障回落 / 截断回落 / 查询参数 5 例 |
+| `tests/test_axdata_mapping.py` | 新增「向量化 == 逐行」等价性用例 + 非 lot 单位拒绝用例 |
+
+**未改**：落盘表（仍是 `kline_minute_live` / `kline_etf_minute_live`）、写入函数、
+ETF 日K/enriched 聚合链路、读取端 canonical 优先 + live 补缺语义。
+
+### 43.3 验证（2026-11-10 实测）
+
+| 项 | 结果 |
+| :--- | :--- |
+| 股票取数 | 5891 只 → 5212 只命中 / 1,255,287 行 / **≈25s** |
+| ETF 取数 | 2250 只 → 2040 只命中 / 475,224 行 / **≈10s** |
+| 端到端（含落盘+聚合） | **≈52s**（旧 gtimg 路径 4~5 分钟） |
+| 数据量一致性 | 与切换前逐位相同（1,255,287 行 / 5212 只） |
+| 逐位一致性 | 11-09、6 只、1205 根重叠 bar：close/volume/amount max_rel = 0.000000 |
+| 读取端 | `GET /api/kline/minute?symbol=600519.SH&date=2026-11-10` → 241 根、`source=axdata`、收盘 15:00；ETF 两只同样 241 根 |
+| 真实 tick | 15:31 一轮：axdata 1,186,222 行 + gtimg 补 70,029 行 |
+| 测试 | `test_axdata_client/mapping/provider_*` + `intraday_persist_etf` + `etf_daily_aggregate` + `minute_refresh` + `openapi_contract` + `layering` = **192 passed** |
+
+### 43.4 踩到的两个坑（都已固化为测试）
+
+| # | 坑 | 后果 | 现在 |
+| :--- | :--- | :--- | :--- |
+| 1 | **`limit` 省略字段** | 源端 Pydantic 是 `limit: int \| None = 1000`，省略等于吃默认 1000 行。首版写成「不写 limit 键」，端到端只拿到 14,762 行（每股 2.7 根），**表面成功** | 显式传 `100000`，并用 `count >= limit` 判截断，触顶整块回落 gtimg |
+| 2 | **`vol_unit` 全局标志** | 向量化首版用「本批是否存在 lot」决定整批 volume，导致 `vol_unit` 为空的行被填上 volume | 改按行 `when/otherwise`；新增等价性用例当场抓到 |
+
+块大小由行数上限倒推：300 只 × 242 根 = 72,600 行，相对 10 万留 27% 余量；
+400 只/块到 96,800 行，上游多一根就会触顶。
+
+### 43.5 回滚
+
+改偏好 `intraday_minute_source` 为 `gtimg` 即恢复旧行为，**无需改代码、无需重启**
+（每轮读取）。彻底移除则 `git revert` 本次提交 —— `_fetch_gtimg_rows` 全程保留。
+
+### 43.6 已知风险
+
+- **新鲜度耦合**：`minute_live` 由 AxData 自己 300s 采集，TSP 300s 读取，最坏滞后
+  5~10 分钟（实测两端基本同步）。要更高频需先调 AxData `MINUTE_SOURCE_INTERVAL_SECONDS`。
+- **单点依赖**：AxData 不可用 → 整轮回落 gtimg（4~5 分钟/轮），不丢数据。
+- **AxData 重启会打断取数**：单块 ConnectError 只回落该块；若整轮期间服务重启，
+  失败块会走 gtimg，日志 `axdata minute_live 块失败 (N 只), 回落 gtimg`。
+- **`minute_live` 只有 2 天**（首日 11-09），只能替代当日写入，不能替代历史回补。
+- **文件形态**：日内 241 个分钟分片，盘后合并成 `part-0.parquet`；读取端 glob 整个
+  分区目录，两种形态都能读，无需分支。
+
+详见 [`intraday-minute-source-axdata-2026-11-10.md`](intraday-minute-source-axdata-2026-11-10.md)。
+
+## §44 日K扩展字段写入方切到 AxData `daily`（2026-11-10）
+
+### 44.1 为什么改
+
+`kline_daily_ext` / `kline_etf_daily_ext` 原来由 `lgdb_daily_ext_backfill`
+**逐标的**请求 LGDB `日k:{code}:{ymd}`，一个交易日约 7.6k 次请求，且完全依赖
+NAS 的 LGDB 读服务。AxData 侧已把同样的扩展列落进 `daily` 宽表，按日窗口
+一次查询即可取全 —— 停 LGDB 直连前必须先换掉这个写入方。
+
+### 44.2 改了什么
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `backend/app/services/axdata_daily_ext.py` | 新增：`rows_to_ext()` 做代码/日期归一并套 ext 契约；`export_day()` 按日查询 AxData `daily`、按维表分流成股票/ETF 两张分区。复用 `lgdb_daily_ext_backfill` 的 `SCHEMA` / `classify` / `write_partition`，保证列序、类型、去重语义完全一致。 |
+| `backend/app/jobs/daily_pipeline.py` | Step 2.4 按偏好 `daily_ext_source` 分派：`axdata`（默认）/ `lgdb`（回滚）。仍**不进 `stage_errors`**。 |
+| `backend/app/services/preferences.py` | 新增 `DAILY_EXT_SOURCES`、`get_daily_ext_source()`、`set_realtime_monitor_config` 分支（非法值拒绝写入）。 |
+| `backend/app/api/settings.py` | `GET /preferences` 与 `RealtimeMonitorConfigIn` 增加 `daily_ext_source`。 |
+| `backend/tests/test_axdata_daily_ext.py` | 8 条：契约形状、丢弃无代码/日期行、**丢弃只有估值无 OHLCV 的行**、股票/ETF 分流、ETF `pb=0.0` 占位、幂等、空源不建分区、**维表全空时拒绝写入**。 |
+| `backend/tests/test_daily_ext_source_pref.py` | 3 条：默认 `axdata`、`lgdb` 可回滚、非法值不落盘。 |
+| `backend/tests/test_ext_backfill_pipeline.py` | 新增 1 条源码断言：必须用 `repo.store.data_dir`，禁止 `repo.data_dir`。 |
+
+### 44.3 口径与验证（2026-11-09 / 11-10 实测）
+
+| 项 | 结果 |
+| :--- | :--- |
+| 股票 ext 2026-11-09 | 5,522/5,522 行键完全重合；`pre_close`/`ref_close`/`turnover`/`pct_chg`/`amplitude`/`vol_ratio`/`total_share`/`float_share`/`total_mv`/`float_mv`/`pe_ttm`/`pb`/`volume_hand` **13 列 0 差异**，`is_st` 0 差异 |
+| ETF ext 2026-11-09 | 2,066/2,066 行键完全重合；同上 13 列 0 差异；schema 完全相同 |
+| 股票 ext 2026-11-10 | 5,572 行，与 `kline_daily_live` 键完全重合 |
+| ETF ext 2026-11-10 | 2,138 行；比 ETF 日K少 54 只，均为 TSP `gtimg_agg` 聚合、AxData `daily` 尚无记录的品种（11-09 同类缺口 109 只，属既有覆盖差异，非本次引入） |
+| 测试 | `test_axdata_daily_ext` + `test_daily_ext_source_pref` = 10 passed；ext/管道/契约相关 23 passed |
+
+ETF ext 另有 2 只（`164606.SZ` / `164902.SZ`）不在 ETF 日K里。**它们不是退市
+标的** —— 11-10 仍有正常成交（`vol=3` / `vol=26`，`amount` 与
+`close × vol × 100` 相符）。真实原因是 TSP 的 `instruments_etf` 维表漏了它们，
+而 `classify()` 对「两张维表都没有」的代码兜底成 `etf`，于是 ext 有、日K没有。
+根因与修复见 §45。
+
+### 44.4 三个必须记住的口径
+
+1. **`pre_close` 语义**：AxData `daily.pre_close` 就是 TSP ext 的「原始昨收」，
+   不是 `mapping.py` 里给 canonical 日K用的「除权参考价」。`ref_close` 单独取
+   AxData 的 `ref_close`，实测与 LGDB 反推值逐位一致。
+2. **`volume_hand`**：AxData `vol` 已是手，`round(0)` 后与 LGDB 的
+   `round(股/100)` 同形；2026-11-09 5,522 行 0 差异。
+3. **幽灵行**：AxData `daily` 会混入「只有 fuyao 估值、没有 OHLCV」的行
+   （2026-11-10 实测 7 只）。ext 是日K侧表，必须按 `close` + `vol` 非空过滤，
+   否则两表键不重合，LEFT JOIN 会出现「有估值没K线」的行。
+
+### 44.5 回滚
+
+偏好 `daily_ext_source` 设为 `lgdb` 即恢复旧路径，**无需改代码**；下一次
+19:00 管道生效。彻底移除则 `git revert` 本提交 —— `lgdb_daily_ext_backfill`
+一行未改。
+
+### 44.6 上线时踩到的坑：`repo.data_dir` 不存在
+
+首版在管道里写 `export_day(today, data_dir=repo.data_dir)`。`data_dir` 在
+`DataStore` 上（`repo.store.data_dir`），`KlineRepository` 没有这个属性 ——
+抛 `AttributeError` 后被 Step 2.4 自己的 `except Exception` 吞成
+「日K扩展字段跳过」，**管道照常成功、日志只有一条 WARNING、实际一行没写**。
+
+这正是「扩展字段失败不阻断管道」这条既定设计的副作用：它保护了看盘主链路，
+同时也会把编码错误伪装成「上游没数据」。现在由
+`test_ext_backfill_pipeline.py::test_axdata_ext_uses_store_data_dir` 做源码断言
+拦住 —— 集成测试里 repo 是假对象，这类错误照样能通过。
+
+### 44.7 第二个坑：维表缺失会把整市场股票写进 ETF ext
+
+`lgdb_daily_ext_backfill.classify()` 对两张维表都没有的标的**兜底返回 `"etf"`**
+（历史遗留：已退市 LOF 要进 ETF ext）。这对逐标的回补是合理的，但 AxData 路径
+是整市场一次写入 —— 一旦 `instruments` / `instruments_etf` 当天同步失败，
+5,500+ 只股票会整体落进 `kline_etf_daily_ext`，**分区看起来完全正常**。
+
+现在 `export_day()` 在分流前检查：两张维表都为空 → 记 WARNING 并整日不写。
+宁可缺一天，也不产生需要事后拆表才能修的污染。测试
+`test_export_day_refuses_when_both_dimensions_missing` 钉住。
+
+## §45 ETF 维表补回基金码段的第三路来源：AxData 维表（2026-11-10）
+
+### 45.1 问题
+
+`kline_etf_daily_ext` 里有 2 只（`164606.SZ` / `164902.SZ`）在 `kline_etf_daily`
+里查不到，表现为「有 ext、无日K」。排查结论：**不是退市**，11-10 仍有正常成交。
+
+根因是 `instruments_etf` 维表漏了它们，而补回机制存在**自锁**：
+
+```
+不在维表 → 不在 _fund_symbols_from_repo() 的补回名单
+         → 每次上游整表覆写后仍不在维表
+```
+
+`_fund_symbols_from_repo()` 原本只扫两处：
+
+1. 现有 `instruments_etf` 维表（`164606/164902` 不在）
+2. `kline_etf_daily` 最近 60 个分区（这两只**从未**落过盘，全量 5000+ 分区 0 次）
+
+两处都为空，于是永远补不回来。
+
+### 45.2 改法
+
+新增第三路来源 `_fund_symbols_from_axdata()`：查 AxData
+`stock_basic_exchange`，按以下条件筛选后返回 `{symbol: name}`。
+
+| 条件 | 原因 |
+| :--- | :--- |
+| `asset_type in (etf, fund)` | AxData 把 LOF 标成 `fund`，纯 ETF 标 `etf` |
+| `listing_status == "listed"` | 排掉 17 只已退市 |
+| `name` 非空 | **关键**：AxData 里「无名称」与「近 3 个月无成交」完全重合（59/59），是停牌/终止的壳记录 |
+| 前缀 ∈ `_FUND_SYMBOL_PREFIXES` | 只补上游 ETF 列表不返回的基金码段；纯 ETF 由上游负责 |
+
+过滤效果（2026-11-10 实测）：基金码段候选 563 只 → 487 只通过 → 与 TSP 维表
+差集恰好 **3 只**（`160621.SZ` / `164606.SZ` / `164902.SZ`），不误纳 59 只死标的。
+查询耗时 0.24s。
+
+名称优先级：**现有维表（人工校对的中文名）> AxData 维表 > LGDB > symbol 兜底**。
+AxData 已有名称时不再打 LGDB，省掉一次逐只请求。
+
+### 45.3 验证（2026-11-10 实测）
+
+| 项 | 结果 |
+| :--- | :--- |
+| `_fund_symbols_from_axdata()` | 487 只 / 0.24s，精确命中 3 只缺口，不含死标的与纯 ETF |
+| `sync_etf_instruments()` | 维表 2250 → **2253**（+3），3 只均 `asset_type=etf`、`status=listed`、`is_tradable=true` |
+| 日K回补 | 25 行写入；`kline_etf_daily` 已有这 3 只 |
+| 键集校验 | 11-10 `kline_etf_daily_ext` 的 ext-only **从 2 降到 0** |
+| 测试 | `test_etf_instruments_preserve_fund` 11 passed（原 6 + 新增 5） |
+
+### 45.4 失败行为
+
+AxData 不可用时 `_fund_symbols_from_axdata()` 返回 `{}` 并记 WARNING，
+**退化为原来的两路来源**，不阻断维表同步。这是刻意的：维表同步失败会让
+`resolve_asset_type` 大面积误判，代价远高于少补几只基金。
+
+### 45.5 两个已知现象（非缺陷）
+
+- **54 只 ETF ext 比日K少**：是新上市 ETF（`158xxx` 等），TSP 盘中 `gtimg_agg`
+  先聚合出日K，AxData `daily` 次日才入库。11-09 的 canonical 里这 54 只全在，
+  属源覆盖时序差，一天后自动补齐。
+- **`check_amount_scale` 假警报**：用 3 只极小成交额标的（`amount` 仅 370/2963 元）
+  做回补时，`median(amount/(close*volume*100))` 被拉成 0，触发
+  「成交额量级异常」ERROR。逐只核对 `amount` 与 `close × vol × 100` 相符，
+  数据本身正确，是该判据在小样本下不适用。
+
+## §46 净值 / 个股资金流消费端切到 AxData（2026-11-10）
+
+### 46.1 为什么改
+
+`kline_daily_ext` 的**写入方**切完后，S10 溢价页和个股资金流面板仍在打 LGDB
+（`基金净值` 表 / 桥 `/moneyflow`）。这两处是停 LGDB 直连的前置项，且读路径
+本身简单（每只取最新 / 单股取尾部 N 行），适合先切、先观察。
+
+### 46.2 改了什么
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `backend/app/services/axdata_fund_nav.py` | 新增：读 AxData `fund_nav`，每只 code 取最新一条。日期归一 `YYYY-MM-DD`；`nav` 为空/非正的行不参与「最新」；`acc_nav` 显式置空（口径不同）。 |
+| `backend/app/services/axdata_moneyflow.py` | 新增：读 AxData `moneyflow`，按裸码 `symbol` 过滤，为空再按 `instrument_id` 试；输出保持旧桥行形状并按日期升序取尾部 N 行。 |
+| `backend/app/api/s10_premium.py` | `_load_navs()` 按偏好 `fund_nav_source` 分派：`axdata`（默认）→ `local` → `lgdb` 逐级回退。 |
+| `backend/app/api/moneyflow.py` | 默认读 AxData，失败/为空回退 LGDB 桥；响应新增 `source` 字段。 |
+| `backend/app/services/preferences.py` | 新增 `FUND_NAV_SOURCES` / `MONEYFLOW_SOURCES` 及 getter、`set_realtime_monitor_config` 分支（非法值拒绝写入）。 |
+| `backend/app/api/settings.py` | `GET /preferences` 与 `RealtimeMonitorConfigIn` 增加 `fund_nav_source` / `moneyflow_source`。 |
+| `frontend/src/pages/S10Premium.tsx` | 文案：净值来源改为 AxData。 |
+| `frontend/src/components/MoneyflowPanel.tsx` | 文案：资金流来源改为 AxData。 |
+| `backend/tests/test_axdata_fund_nav.py` | 8 条：日期归一、每只取最新、空/非正净值不覆盖、`acc_nav` 不透传、代码过滤、外部 client 不关闭。 |
+| `backend/tests/test_fund_nav_source_pref.py` | 7 条：偏好默认/回滚/非法值 + `_load_navs()` 四级回退顺序。 |
+| `backend/tests/test_axdata_moneyflow.py` | 4 条：日期映射、尾部截断、`instrument_id` 兜底、旧桥行形状。 |
+
+### 46.3 口径与验证（2026-11-10 实测）
+
+| 项 | 结果 |
+| :--- | :--- |
+| AxData `fund_nav` 落盘 | 10 只 / 236 行（20261008–20261110），`data/core/fund_nav.parquet` |
+| S10 净值读取 | 10 只全部有值；境内到 11-10、跨境/LOF 停在 11-09（T+1 正常），`src=axdata:eastmoney` |
+| AxData `moneyflow` 落盘 | `600519` 5 行（20261104–20261110），`data/core/moneyflow.parquet` |
+| TSP 资金流读取 | `600519.SH` 5 行，字段与旧桥同形（`date` 横线格式、金额元） |
+| 测试 | 新增 19 条 + 既有 axdata/ext 用例 = 30 passed；`s10/moneyflow/axdata` 相关 200 passed |
+
+### 46.4 两个必须记住的口径
+
+1. **`acc_nav` 同名不同义**：AxData `fund_nav.acc_nav` 是**累计净值（元）**，
+   TSP 本地表 `acc_nav` 是**累计净值涨幅（%）**。读取侧显式置空，不透传；
+   若以后页面要用累计净值，必须新增字段名而不是复用 `acc_nav`。
+2. **日期形态**：AxData 查询层统一返回 `YYYYMMDD`，而 `_pick_nav()` 用
+   `date.fromisoformat()` 判新鲜度。不归一成 `YYYY-MM-DD` 会让**每只标的**都被
+   判成「净值日期已过期」，表现为整页 `status=stale`。
+
+### 46.5 回滚
+
+偏好 `fund_nav_source=local` 或 `lgdb`、`moneyflow_source=lgdb` 即恢复旧路径，
+**无需改代码、无需重启**（`fund_nav` 有 600s 进程内缓存，最迟 10 分钟生效）。
+

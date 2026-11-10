@@ -17,6 +17,28 @@
 | **同花顺导出** | `import_trades.py`（手动） | 手动 | `user_trades` | date/trade_date/code/name/action/qty/price/amount/fee/cash_balance/position_balance/market/source/updated_at/seq | **merge 去重**（`concat` 旧表+新行后整表重写） |
 | **akshare** | `akshare_collect.py` | 15:35 / 22:06 | 写 **LGDB**（情绪/龙虎榜），不落本地 parquet | — | 远程写 |
 | **净值采集** | `collect_nav_morning.py` | 09:13 | **双写**：LGDB `etf_nav` 表 + 本地 `data/fund_nav/part.parquet` | code/date/nav/acc_nav/source/created_at | 本地按 code+date 去重保最新 |
+| **净值（新主源）** | AxData `fund_nav_sync.py` | 20:30（交易日） | AxData `data/core/fund_nav.parquet`，TSP 经 HTTP 读取 | code/date/nav/acc_nav/source | AxData 侧主键 upsert；TSP 每只取最新一条。日更默认 S10 池 10 只，`--all-funds` 可一次性回补全市场 2,298 只（约 334 万行 / 25–30 MB） |
+| **个股资金流** | AxData `moneyflow_sync.py` | 20:30（交易日） | AxData `data/core/moneyflow.parquet`，TSP 经 HTTP 读取 | instrument_id/symbol/trade_date/main_net… | AxData 侧主键 upsert；TSP 按日期取尾部 N 行 |
+
+> **2026-11-10 更新（盘中分钟）**：`intraday_persist` 取数源默认改为 AxData `minute_live`
+> （`source=axdata`，21 次本地请求 ≈38s/轮），AxData 未覆盖的标的回落 gtimg；
+> 落盘表仍是 `kline_minute_live` / `kline_etf_minute_live`。偏好键
+> `intraday_minute_source` 可切回 `gtimg`，详见
+> [`intraday-minute-source-axdata-2026-11-10.md`](intraday-minute-source-axdata-2026-11-10.md)。
+
+> **2026-11-10 更新（日K扩展字段）**：`kline_daily_ext` / `kline_etf_daily_ext`
+> 的写入方默认改为 **AxData `daily` 宽表**（`services/axdata_daily_ext.py`），
+> 一次按日窗口取全，不再逐标的打 LGDB `日k:{code}:{ymd}`。表结构、分区名、
+> owner（`lgdb_ext_backfill`）与读取端全部不变；偏好键 `daily_ext_source`
+> 可切回 `lgdb` 回滚。2026-11-09 实测股票 5,522/5,522、ETF 2,066/2,066 键完全
+> 重合，13 个数值字段 0 差异。
+
+> **2026-11-10 更新（净值 / 资金流消费端）**：S10 溢价页净值默认改读 AxData
+> `fund_nav`（`services/axdata_fund_nav.py`），个股资金流面板默认改读 AxData
+> `moneyflow`（`services/axdata_moneyflow.py`）。两者都保留逐级回退：
+> 净值 `axdata → local → lgdb`，资金流 `axdata → lgdb 桥`；偏好键
+> `fund_nav_source` / `moneyflow_source` 可单独回滚。注意 AxData `acc_nav`
+> 是累计净值（元），与本地表「累计涨幅%」同名不同义，读取侧显式置空。
 
 ## 二、一天的时间轴（谁先写谁后写）
 

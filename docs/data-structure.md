@@ -384,7 +384,11 @@ data/
   **不在任何维表、也没有主体日K**，其 ext 数据实际不可达；未加入维表以免页面出现空行标的。
 - `kline_etf_minute/` **2026-10-23 已有数据**（8 个分区：10-14~10-23，1759 只 ETF/LOF，约 40 万行/日，source=gtimg）。
   此前为空的原因是 `intraday_buffer` 源码写死「只累积股票」、`quote_service` 只传 `stock_records`，ETF 从未进过分钟链路；
-  现由 `intraday_persist.py` 单独建 ETF 标的池（`repo.get_etf_instruments()`），并按上游原生分表写入 `kline_etf_minute`。
+  现由 `intraday_persist.py` 单独建 ETF 标的池（`repo.get_etf_instruments()`），按资产分表写入：
+  **盘中写 `*_live`**（`kline_minute_live` / `kline_etf_minute_live`，2026-11-07 起），
+  canonical `kline_minute` / `kline_etf_minute`（上游原生分表，v0.1.60 引入）只由盘后回补/官方同步发布。
+  取数源 2026-11-10 起默认 AxData `minute_live`（`source=axdata`），未覆盖标的回落 gtimg，
+  见 [`intraday-minute-source-axdata-2026-11-10.md`](intraday-minute-source-axdata-2026-11-10.md)。
 - 北交所 352 只（`920xxx.BJ`）分钟K无官方 OHLC：gtimg `mkline` 返 `m1: []`、LGDB 桥返 `{"data": []}`。当日分区里那数万行 BJ 全是 `source=intraday_buffer`（快照合成），**判缺口要看 source 不能只看行数**。
 
 ### 4.1 采集/回补脚本与运行环境（结构性事实）
@@ -646,17 +650,37 @@ curl -s -X POST -b "tf_session=$SID" \
 
 **读写约定**：
 
-- 读：`app/api/s10_premium.py::_load_navs()` —— **本地优先**，本地为空才回退 LGDB 并打 warning。进程内缓存 600s（净值日内不变）。
+- 读：`app/api/s10_premium.py::_load_navs()` —— 2026-11-10 起按偏好
+  `fund_nav_source` 分派，默认 **AxData `fund_nav` 表**
+  （`services/axdata_fund_nav.py`），为空再回退本地 `data/fund_nav/part.parquet`，
+  最后回退 LGDB。进程内缓存 600s（净值日内不变）。
+  - AxData 侧 `acc_nav` 是**累计净值（元）**，与本表「累计净值涨幅%」同名不同义，
+    TSP 读取时显式置空，不透传。
+  - AxData 查询层日期为 `YYYYMMDD`，TSP 侧必须归一成 `YYYY-MM-DD` 再判新鲜度。
 - 写：`scripts/trading/scripts/collect_nav_morning.py::_write_local_nav()` —— 与 LGDB **双写**，按 `code+date` 去重保最新，用 `tmp.replace()` 原子替换避免读侧读到半个文件。
+  AxData 侧由 `axdata/scripts/fund_nav_sync.py` 每交易日 20:30 写入 `data/core/fund_nav.parquet`。
 - 上游：eastmoney `https://fund.eastmoney.com/pingzhongdata/<code>.js`，正则 `Data_netWorthTrend`。QDII 净值 T+1 公布，故采集跑在每天 09:10（`tb_nav_morning`）。
 
-**覆盖范围是「S8 池」，不是全市场**：采集脚本 `collect_nav_morning.py` 的 `S8_CODES` 硬编码 **15 个 code**，是 `S10_POOL_DEFAULT`（10 只）的超集（S10 的 10 只全在内，S8 另多 5 只：510300/513030/513520/512890/161716）。**扩池要同时改这两处**——只改 S10 配置会让溢价页对新增标的无净值可读。
+**覆盖范围**：两个写入方口径不同，不能混着看。
+
+| 写入方 | 覆盖 | 节奏 |
+| :--- | :--- | :--- |
+| 旧本地表 `collect_nav_morning.py` | `S8_CODES` 硬编码 **15 只**（`S10_POOL_DEFAULT` 10 只的超集，另多 510300/513030/513520/512890/161716） | 09:13，只写最新一天 |
+| AxData `fund_nav_sync.py` | 默认 **S10 池 10 只**；`--all-funds` 覆盖全市场 2,298 只（ETF 1,099 + LOF/封闭 1,199） | 20:30；`--start-date` 可回补到成立日 |
+
+**扩 S10 池要同时改两处**：`S10_POOL_DEFAULT`（页面）与 `fund_nav_sync.DEFAULT_FUND_CODES`（日更），
+否则新增标的当日没有净值。全市场回补是一次性动作，**不进 20:30 定时任务**——每日 2,298 次
+请求换不来页面收益，S10 只用 10 只。
+
+全市场全历史实测：单只平均 1,455 行，合计约 **334 万行 / 25–30 MB parquet**（7.1 B/行），
+8 线程约 55 分钟。回补脚本带 `--batch-size`（分批落盘）与 `--skip-existing`（断点续跑），
+中断后重跑只补缺的基金。
 
 **同日不同步是常态，不是缺数**：QDII/跨境标的净值 T+1，境内标的当日出。实测 2026-10-30 那天，**10 只到 10-30、5 只停在 10-29**——停住的全部是跨境：`160723` 嘉实原油LOF、`501225` 全球芯片LOF、`513030` 德国ETF华安、`513100` 纳指ETF国泰、`513290` 纳指生物科技ETF汇添富。
 
 > ⚠️ **判读净值新鲜度必须按 code 分组看，不能取全表 max(date)。** 取 max 会得到「已更新到 10-30」的假象，而 S10 主力标的（501225、160723）实际还停在 T-1。溢价 = (现价 − T-1 净值)/净值，用错日期会让跨境的溢价算偏。
 
-**为什么搬本地**：本地读盘 ~2ms vs LGDB 秒级，且 LGDB 有间歇返空问题。LGDB 现在是「第二副本 + 回退」，不再是唯一存储。
+**为什么搬本地**：本地读盘 ~2ms vs LGDB 秒级，且 LGDB 有间歇返空问题。LGDB 现在是「第二副本 + 回退」，不再是唯一存储；2026-11-10 起首选源进一步改为同机 AxData `fund_nav` 表。
 
 ---
 
