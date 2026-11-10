@@ -141,7 +141,14 @@ gaps:
     reason: >-
       50 只 2026-05 之后上市的新股/北交所股票已在 kline_daily，但 LGDB 日K
       扩展表没有对应记录，11-04/11-03/10-30 同样为空；不能伪造 ext 字段。
-    mitigation: 等 LGDB 覆盖新股；或由 fuyao 日K扩展字段补源后回填。
+      2026-11-10 复核（date=2026-11-09：enriched 5573 / ext 5522）：51 只差异
+      中 47 只 .BJ + 4 只深市新股（001381.SZ / 301569.SZ / 301660.SZ /
+      301718.SZ），49 只上市日 ≥ 2026-05；ext 表最新覆盖的上市日为 2026-09-30，
+      2026-10/11 上市的 0 只入表 —— 是「LGDB 不覆盖新股」，不是后缀判定回退。
+    mitigation: >-
+      等 LGDB 覆盖新股；扩展字段暂无可替代源，禁止用昨收伪造。
+      复核方法：取 enriched 与 kline_daily_ext 同日分区 symbol 差集，
+      再与 instruments.listing_date 对照。
 
   - id: etf-ext-fund-classes-2026-11-05
     table: kline_etf_daily_ext
