@@ -2,7 +2,7 @@
 
 > **用途**：`AGENTS.md` 只留指引，本文承载「改数据相关代码时才需要」的细节。
 > **维护责任**：改动数据源、字段口径、本地布局后**必须同步本文**，否则 agent 会按过期文档写错代码。
-> **最后核对**：2026-11-07（对应 TSP v0.3.31）。
+> **最后核对**：2026-11-10（对应 TSP v0.3.34；本次仅校正 ETF 日K 主源口径 —— 已切 axdata 且 508/180 自 10-08 断供，其余章节仍为 2026-11-07 核对结果）
 > 易变值（数量/版本/端口）真源是 `docs/agent-facts.yaml`，本文不重复登记，只讲结构与口径。
 
 ---
@@ -16,8 +16,9 @@
 | 基金净值 | **本地** `data/fund_nav/part.parquet` | 15 只（S8 池） | LGDB 回退；上游 eastmoney |
 | 股票日K / 复权 / 财务 | fuyao dump | 全市场 | |
 | 分钟K / 全量分钟 | gtimg 盘中 + LGDB 盘后 | 沪深 5216 只 | 北交所 352 只只有 buffer 合成，无官方 OHLC |
-| **ETF 日K（历史）** | **LGDB 回补**（`services/lgdb_backfill_lof_etf.py`） | 2005-02-23 起，5264 分区，1699 只 | volume = 手（LGDB 股 ÷100 round）；**不是 TickFlow** |
-| **ETF 日K（当日盘中）** | 无 | — | 回补只写历史，盘中当日不更新 |
+| **ETF 日K（日常增量）** | **axdata**（`daily` 表，本地 `127.0.0.1:8666`） | 随日更写入 canonical；**508/180 自 2026-10-08 断供**，见下方专节 | 生产日K源**只有 axdata 一个**（`data/user_data/preferences.json` → `daily_data_provider: axdata`），**无 LGDB 回退**。不复权原始价，volume=手、amount=元 |
+| **ETF 日K（历史底仓）** | **LGDB 回补**（`services/lgdb_backfill_lof_etf.py`，10 月前一次性） | 2005-02-23 起，5264 分区，1699 只 | 脚本写入，**不走 provider 路由**；写的是 2026-10 之前的历史，不是当前增量来源 |
+| **ETF 日K（当日盘中）** | **gtimg 分钟聚合** | 当日写 `*_live`，日更后由 `_promote_live_only_rows` 并入 canonical | 见下方「当日盘中」段 |
 | **涨停/跌停/炸板明细** | **eltdx**（通达信），经网关 `127.0.0.1:8775/limit-board` | 2016 起全市场 | 表 `data/ext_data/ext_limit_board/`。含涨停原因、封单额、连板高度、炸板次数。**TSP 其它源都没有**（fuyao/TickFlow/LGDB 均无） |
 | **市场情绪（涨跌家数 + 最热概念）** | **eltdx**，经网关 `127.0.0.1:8775/market-mood` | **2019-10-28 起** | 表 `data/ext_data/ext_market_mood/`。边界日之前通达信无此汇总，网关返 404 |
 
@@ -61,6 +62,26 @@
 `_build_etf_enriched_daily` → `append_live_enriched_asset("etf", …)`），写入
 **`kline_etf_daily_live` / `kline_etf_enriched_live`**，`source="gtimg_agg"`。
 读取端点仍扫 canonical `kline_etf_enriched`，canonical 没有当日分区时才回退 live。
+
+### ETF 日K 主源已切 axdata + 508/180 断供（2026-11-10 实测，纠正上一节）
+
+上一节写的是「LGDB 回补」，那是 **2026-10 及更早**的事实。当前**日常日K 只由 axdata 写入**：
+
+| 项 | 实测（2026-11-10 10:20） |
+| :--- | :--- |
+| 配置 | `data/user_data/preferences.json` → `daily_data_provider: axdata`，**单一源，无回退链** |
+| LGDB 的角色 | 只是历史底仓的回补脚本，且当前不可达（`No route to host`）。**不要把「axdata-lgdb」当成一条回退链**——链路里没有 LGDB |
+| 508 REIT / 180 封闭基金 | `2026-09-30` axdata **满覆盖**（`508=59 / 180=27`，与维表一致）；`2026-10-08`（国庆后首个交易日）起只剩 **6 只**（508000.SH / 508017.SH / 180102.SZ / 180203.SZ / 180301.SZ / 180603.SZ）；`86 − 6 = 80` 只再没有新行 |
+| 其他基金码段 | 159/160/161/501/502/506/510~518/588 等每日仍在更新（`2026-11-09` 全表 7588 行） |
+
+**这是源端断供，不是能力缺失**（首次定位曾误判为「axdata 长期不含」，只看了两天就外推，2026-11-10 更正）。
+在此背景下 canonical 必须能吃到 live 独有品种，否则每个交易日都少 80 只：
+`index_sync._promote_live_only_rows()` 在日K同步后把 `*_live` 里 canonical 没有的品种
+按 `source=gtimg_agg` merge 进 canonical（只增不减、幂等、不创建缺失分区）。
+详见 `docs/secondary-development-changelog.md` §42。
+
+> 排查口诀：ETF 日K 少品种先看 `data/user_data/preferences.json` 的 `daily_data_provider`，
+> 再按日比对 `kline_etf_daily` 与 `kline_etf_daily_live` 的品种差集；不要假定有 LGDB 兜底。
 
 - 口径（2026-10-22 与官方日K 对照 1699 只）：`close` **100% 完全一致**；
   `open` 99.3% / `high` 98.6% / `low` 99.9% / `volume` 99.9% 在 0.5% 误差内。
@@ -694,7 +715,7 @@ polars 的 `concat`/`vstack` **按位置对齐**（`diagonal` 也只按名不按
 
 以下任一改动后**必须同步本文**：
 
-- [ ] 新增/移除数据源，或改动某类数据的来源（如 ETF 日K 现由 LGDB 回补脚本写入，若改走日常 provider 路由须同步本节）
+- [ ] 新增/移除数据源，或改动某类数据的来源（如 ETF 日K 日常增量现由 axdata 写入、历史底仓由 LGDB 回补脚本写入，任一变动都须同步本节）
 - [ ] 改动字段口径（单位、复权方式、涨跌幅表示法）
 - [ ] 新增/删除本地数据目录，或改变分区规范
 - [ ] 改动净值表结构或读写约定
