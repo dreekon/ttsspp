@@ -1,5 +1,5 @@
 /**
- * S10 ETF 溢价监控页 — 现价(fuyao实时) vs T-1净值(LGDB) 逐只溢价 + 规则状态。
+ * S10 ETF 溢价监控页 — 现价(fuyao实时) vs T-1净值(AxData) 逐只溢价 + 规则状态。
  *
  * 规则口径 (2026-08-07 回测定稿, 与后端 /api/s10/premium 一致):
  * - 160723/513100 溢价>10% → ⚠️ + 历史胜率文案 (不硬跳过, 人工决策)
@@ -150,7 +150,7 @@ export function S10Premium() {
         <div>
           <h1 className="text-base font-semibold text-foreground">S10 ETF 溢价监控</h1>
           <p className="text-[11px] text-muted">
-            现价=fuyao 实时 · 净值=LGDB T-1 ({data?.nav_date ?? '—'}) · 30s 自动刷新
+            现价=fuyao 实时 · 净值=AxData T-1 ({data?.nav_date ?? '—'}) · 30s 自动刷新
             {updatedAt ? ' · 更新 ' + updatedAt : ''}
           </p>
         </div>
@@ -233,7 +233,7 @@ export function S10Premium() {
               <tr><td colSpan={9} className="p-6 text-center text-muted"><Loader2 className="mx-auto h-4 w-4 animate-spin" /></td></tr>
             )}
             {!isLoading && sorted.length === 0 && !err && (
-              <tr><td colSpan={9} className="p-6 text-center text-muted">暂无数据 — 检查 LGDB 净值表与行情服务</td></tr>
+              <tr><td colSpan={9} className="p-6 text-center text-muted">暂无数据 — 检查 AxData 净值表与行情服务</td></tr>
             )}
             {sorted.map(it => {
               const meta = STATUS_META[it.status]
@@ -351,7 +351,7 @@ export function S10Premium() {
           <div className="w-full max-w-lg rounded-card border border-border bg-surface p-4 shadow-2xl" onClick={e => e.stopPropagation()}>
             <h2 className="mb-3 text-sm font-semibold text-foreground">S10 监控配置</h2>
             <div className="mb-3">
-              <div className="mb-1 text-xs font-medium text-foreground">监控成分 (从 LGDB 净值表 ETF 中勾选)</div>
+              <div className="mb-1 text-xs font-medium text-foreground">监控成分 (从 AxData 净值表 ETF 中勾选)</div>
               <div className="grid max-h-44 grid-cols-2 gap-1 overflow-y-auto rounded border border-border p-2">
                 {cfg.available_etfs.map(code => (
                   <label key={code} className="flex cursor-pointer items-center gap-1.5 text-xs text-secondary">

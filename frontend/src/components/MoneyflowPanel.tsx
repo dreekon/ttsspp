@@ -1,7 +1,7 @@
 /**
  * 个股主力资金面板 — /api/moneyflow/daily 近 60 日资金流。
  * 展示: 汇总行(近5/20日主力净额) + ECharts 柱状图(主力净流入, 红涨绿跌)。
- * 数据源: LGDB 资金流表 (桥 /moneyflow, 2019-08 起, 单位元)。
+ * 数据源: AxData `moneyflow` 表 (默认; 桥 /moneyflow 仅作回退, 单位元)。
  */
 import { useEffect, useRef, useState } from 'react'
 import * as echarts from 'echarts'
@@ -71,7 +71,7 @@ export function MoneyflowPanel({ symbol }: { symbol: string }) {
       {!err && !rows && <Loader2 className="h-4 w-4 animate-spin text-muted" />}
       {rows && rows.length === 0 && <div className="text-[11px] text-muted">无资金流数据 (北交所/ETF 无此数据)</div>}
       {rows && rows.length > 0 && <div ref={chartRef} className="h-36 w-full" />}
-      <div className="mt-1 text-[10px] text-muted">口径: LGDB 资金流表 · 主力=超大+大单净额 · 单位元</div>
+      <div className="mt-1 text-[10px] text-muted">口径: AxData 资金流表 · 主力=超大+大单净额 · 单位元</div>
     </div>
   )
 }

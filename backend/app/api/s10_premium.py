@@ -1,4 +1,7 @@
-"""S10 ETF 溢价监控 API — 现价(fuyao实时快照) vs T-1净值(LGDB 基金净值表)。
+"""S10 ETF 溢价监控 API — 现价(fuyao实时快照) vs T-1净值(AxData `fund_nav` 表)。
+
+净值读取路径由偏好 `fund_nav_source` 决定 (axdata/local/lgdb, 默认 axdata);
+LGDB「基金净值」仅保留为回退, 见 `_load_navs()`。
 
 规则口径 (2026-08-07 用户定稿, 搬自 trading/scripts/s10_live_signal.py):
 - 160723 / 513100: 溢价 >10% → ⚠️提示 + 历史胜率 (回测: 160723 后20日胜率23%/均值-6.1%,
@@ -204,21 +207,60 @@ def _load_navs_lgdb() -> dict[str, dict]:
     return out
 
 
-def _load_navs() -> dict[str, dict]:
-    """净值表 → {code: {date, nav, acc_nav, src}}。**本地优先, LGDB 回退**。
+def _load_navs_axdata() -> dict[str, dict]:
+    """AxData `fund_nav` → {code: {date, nav, acc_nav, src}} (默认路径)。
 
-    本地: data/fund_nav/part.parquet (由采集脚本双写维护), 读盘 <10ms。
-    LGDB: 「基金净值」表 — 降级为回退, 仅在本地缺失/为空时兜底。
-    进程内缓存 _NAV_TTL (净值日内不变)。
+    只取每只代码最新一条。AxData 不可达/表为空时返回 {} (调用方回退 local/lgdb),
+    但**不吞异常细节** —— 失败原因必须落日志, 否则页面悄悄退回旧表无人察觉。
+
+    必须按池代码过滤: `fund_nav` 是历史全表, 每次同步都在增长。不带过滤的
+    全表查询一旦超过 `/v1/query` 单页上限 (10 万行) 且无日期窗口可分页,
+    客户端会直接报错 —— 表现为「AxData 不可用」而实际只是查询方式不对。
+    """
+    from app.services import axdata_fund_nav
+
+    try:
+        return axdata_fund_nav.load_latest(sorted(set(S10_POOL_DEFAULT) | set(_s10_config()["pool"])))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取 AxData fund_nav 失败 (回退旧净值路径): %s", e)
+        return {}
+
+
+def _load_navs() -> dict[str, dict]:
+    """净值表 → {code: {date, nav, acc_nav, src}}。
+
+    取数路径由偏好 `fund_nav_source` 决定 (2026-11-10):
+      axdata — AxData `fund_nav` 表 (默认, 替代 LGDB 直连);
+      local  — data/fund_nav/part.parquet (旧本地表, 采集脚本 09:13 双写);
+      lgdb   — 直连 LGDB「基金净值」表 (旧回退路径)。
+    `axdata` 失败时**回退 local**, 再回退 lgdb: 净值缺一只整行溢价就空, 宁可用旧表
+    也不能让页面整列 null。进程内缓存 _NAV_TTL (净值日内不变)。
     """
     global _NAV_CACHE, _NAV_CACHE_TS
     now = time.time()
     if _NAV_CACHE and now - _NAV_CACHE_TS < _NAV_TTL:
         return _NAV_CACHE
 
-    out = _load_navs_local()
-    src = "local"
-    if not out:
+    try:
+        from app.services import preferences
+        source = preferences.get_fund_nav_source()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取 fund_nav_source 失败, 回退 axdata: %s", e)
+        source = "axdata"
+
+    out: dict[str, dict] = {}
+    src = source
+    if source == "axdata":
+        out = _load_navs_axdata()
+        if not out:
+            logger.warning("AxData fund_nav 为空, 回退本地净值表")
+            out = _load_navs_local()
+            src = "local"
+    elif source == "local":
+        out = _load_navs_local()
+    if source == "lgdb":
+        out = _load_navs_lgdb()
+    elif not out:
         out = _load_navs_lgdb()
         src = "lgdb"
         if out:
@@ -645,6 +687,33 @@ def s10_history(limit: int = 200):
         return {"events": events, "total": len(lines)}
     except Exception as e:  # noqa: BLE001
         return {"events": [], "total": 0, "error": str(e)}
+
+
+@router.get("/nav-history")
+def s10_nav_history(
+    code: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+):
+    """单只基金的历史净值序列（AxData `fund_nav`，按日期升序）。
+
+    与溢价快照同源：净值永远来自 `fund_nav`，不受 `fund_nav_source` 之外的
+    路径影响；非 axdata 偏好下仍可查历史（历史回补只在 AxData 侧做过）。
+    日期接受 `YYYYMMDD` / `YYYY-MM-DD`，不传即全历史。
+    """
+    from app.services import axdata_fund_nav
+
+    bare = str(code).split(".")[0].strip()
+    if not bare:
+        return {"code": code, "rows": [], "count": 0, "error": "code is required"}
+    try:
+        rows = axdata_fund_nav.load_series(bare, start_date=start_date, end_date=end_date)
+    except ValueError as e:
+        return {"code": bare, "rows": [], "count": 0, "error": str(e)}
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取 AxData fund_nav 历史序列失败 (%s): %s", bare, e)
+        return {"code": bare, "rows": [], "count": 0, "error": str(e)}
+    return {"code": bare, "rows": rows, "count": len(rows), "source": "axdata"}
 
 # ── 池配置 (二期C) ───────────────────────────────────────────
 @router.get("/config")

@@ -693,6 +693,10 @@ def get_preferences() -> dict:
         "webhook_default_channels": preferences.get_webhook_default_channels(),
         "minute_intraday_refresh": preferences.get_minute_intraday_refresh(),
         "minute_intraday_refresh_interval": preferences.get_minute_intraday_refresh_interval(),
+        "intraday_minute_source": preferences.get_intraday_minute_source(),
+        "daily_ext_source": preferences.get_daily_ext_source(),
+        "fund_nav_source": preferences.get_fund_nav_source(),
+        "moneyflow_source": preferences.get_moneyflow_source(),
         "monitor_ext_fields": preferences.get_monitor_ext_fields(),
         "nav_order": preferences.get_nav_order(),
         "nav_hidden": preferences.get_nav_hidden(),
@@ -1320,6 +1324,14 @@ class RealtimeMonitorConfigIn(BaseModel):
     # 盘中分钟增量落盘 (Expert 专有) — 交易时段常驻服务, 归实时监控配置
     minute_refresh_enabled: bool | None = None
     minute_refresh_interval: int | None = None
+    # 盘中分钟落盘取数源: axdata (默认, 读 minute_live) / gtimg (旧行为)
+    intraday_minute_source: str | None = None
+    # 日K扩展字段写入方: axdata (默认, 读 daily 宽表) / lgdb (旧行为)
+    daily_ext_source: str | None = None
+    # S10 净值读取路径: axdata (默认, 读 fund_nav 表) / local / lgdb
+    fund_nav_source: str | None = None
+    # 个股资金流读取路径: axdata (默认, 读 moneyflow 表) / lgdb (旧桥)
+    moneyflow_source: str | None = None
     monitor_ext_fields: dict | None = None
 
 
