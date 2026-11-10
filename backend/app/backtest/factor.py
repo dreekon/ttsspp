@@ -486,7 +486,7 @@ class FactorBacktestService:
         data_dir = getattr(getattr(repo, "store", None), "data_dir", None)
         if data_dir is None:
             return None
-        from app.tickflow.repository import enriched_dirname
+        from app.tickflow.repository import enriched_dirname, partition_has_data
 
         values: list[date] = []
         root = data_dir / enriched_dirname(config.asset_type)
@@ -495,7 +495,7 @@ class FactorBacktestService:
                 value = date.fromisoformat(partition.name.removeprefix("date="))
             except ValueError:
                 continue
-            if value <= config.end and (partition / "part.parquet").is_file():
+            if value <= config.end and partition_has_data(partition):
                 values.append(value)
         ordered = sorted(set(values))
         formal = [value for value in ordered if value >= config.start]

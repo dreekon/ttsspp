@@ -148,15 +148,48 @@ def assert_canonical_write_path(
         _assert_writer(target, writer)
 
 
+def partition_parquets(day_dir: Path) -> list[Path]:
+    """单日分区目录内全部数据文件（升序），兼容上游的流式落盘命名。
+
+    官方命名是 `date=YYYY-MM-DD/part.parquet`；上游 `4d53f66c` 起，
+    `kline_sync` 在分区**首次写入**时会直接落 `part-stream-{i}.parquet`，
+    等同一分区第二次追加才合并回 `part.parquet`。单次同步的交易日因此会一直
+    停在 stream 命名上（2026-11-09 实测：唯一一天漏读即此故）。
+    只认 `part.parquet` 的读取点会把这一天静默当成「无数据」，故读取统一走
+    本函数，而不是自己拼 `part.parquet`。
+    """
+    if not day_dir.is_dir():
+        return []
+    return sorted(p for p in day_dir.glob("part*.parquet") if p.is_file())
+
+
+def partition_has_data(day_dir: Path) -> bool:
+    """分区目录里是否已有可读数据（任一命名）。"""
+    return bool(partition_parquets(day_dir))
+
+
 def _partition_dates(base: Path) -> list[str]:
-    """磁盘上真正可读的分区日期（目录存在且 part.parquet 已落盘）。"""
+    """磁盘上真正可读的分区日期（目录存在且已落数据文件，任一命名）。"""
     if not base.is_dir():
         return []
-    dates: list[str] = []
-    for entry in base.glob("date=*"):
-        if entry.is_dir() and (entry / "part.parquet").exists():
-            dates.append(entry.name[5:])
-    return sorted(dates)
+    return sorted(entry.name[5:] for entry in base.glob("date=*") if partition_has_data(entry))
+
+
+def partition_day_files(base: Path, day: date) -> list[Path]:
+    """按日期取分区数据文件（不要求 `part.parquet` 这个具体名字）。"""
+    return partition_parquets(base / f"date={day.isoformat()}")
+
+
+def partition_signature(day_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    """分区内容签名 (文件名, mtime_ns, size)；目录或内容缺失返回空元组。"""
+    try:
+        return tuple(
+            (p.name, st.st_mtime_ns, st.st_size)
+            for p in partition_parquets(day_dir)
+            if (st := p.stat()) is not None
+        )
+    except OSError:
+        return ()
 
 
 def _partition_day(path: Path) -> date | None:
@@ -781,20 +814,22 @@ class KlineRepository:
             # Step 1: 直接读最新日期的分区文件 (仅 14 列)
             enriched_dir = self.store.data_dir / "kline_daily_enriched"
             ds = latest.isoformat() if hasattr(latest, "isoformat") else str(latest)
-            target_parquet = enriched_dir / f"date={ds}" / "part.parquet"
-            latest_from_live = not target_parquet.exists()
-            if include_live and not target_parquet.exists():
+            target_parquets = partition_day_files(enriched_dir, latest)
+            latest_from_live = not target_parquets
+            if include_live and not target_parquets:
                 # canonical 尚未发布该日 → 读 live；canonical 一旦发布，同一天
                 # 走上面的 canonical 路径，live 自动失效。
-                target_parquet = self.store.data_dir / "kline_daily_enriched_live" / f"date={ds}" / "part.parquet"
+                target_parquets = partition_day_files(
+                    self.store.data_dir / "kline_daily_enriched_live", latest,
+                )
 
-            if not target_parquet.exists():
-                logger.info("enriched refresh skipped: %s not found (%.2fs)", target_parquet, time.perf_counter() - started)
+            if not target_parquets:
+                logger.info("enriched refresh skipped: %s not found (%.2fs)", ds, time.perf_counter() - started)
                 return
 
             step = time.perf_counter()
-            logger.info("enriched refresh step start: read latest parquet %s", target_parquet)
-            df_latest = pl.read_parquet(target_parquet)
+            logger.info("enriched refresh step start: read latest parquet %s", target_parquets)
+            df_latest = pl.read_parquet(target_parquets)
             logger.info("enriched refresh step done: read latest parquet rows=%d (%.2fs)", len(df_latest), time.perf_counter() - step)
             if df_latest.is_empty():
                 logger.info("enriched refresh skipped: latest parquet empty (%.2fs)", time.perf_counter() - started)
@@ -967,19 +1002,14 @@ class KlineRepository:
         """用同日原始日K补齐旧实时快照漏写的正常成交股票。"""
         if self._live_agg_cache is None or self._live_agg_cache.is_empty():
             return df_today
-        daily_path = (
-            self.store.data_dir
-            / "kline_daily"
-            / f"date={latest.isoformat()}"
-            / "part.parquet"
-        )
-        if not daily_path.exists():
+        daily_files = partition_day_files(self.store.data_dir / "kline_daily", latest)
+        if not daily_files:
             return df_today
 
         try:
             from app.indicators.pipeline import compute_enriched_today, filter_halt_days
 
-            daily = filter_halt_days(pl.read_parquet(daily_path))
+            daily = filter_halt_days(pl.read_parquet(daily_files))
             missing = daily.join(
                 df_today.select("symbol").unique(),
                 on="symbol",
@@ -1313,11 +1343,13 @@ class KlineRepository:
                 self._etf_enriched_cache_date = None
                 return
             ds = latest.isoformat()
-            target_parquet = enriched_dir / f"date={ds}" / "part.parquet"
-            latest_from_live = not target_parquet.exists()
-            if include_live and not target_parquet.exists():
-                target_parquet = live_dir / f"date={ds}" / "part.parquet"
-            df_latest = pl.read_parquet(target_parquet)
+            target_parquets = partition_day_files(enriched_dir, latest)
+            latest_from_live = not target_parquets
+            if include_live and not target_parquets:
+                target_parquets = partition_day_files(live_dir, latest)
+            if not target_parquets:
+                return
+            df_latest = pl.read_parquet(target_parquets)
             if df_latest.is_empty():
                 return
 
@@ -1391,11 +1423,13 @@ class KlineRepository:
                 self._index_enriched_cache_date = None
                 return
             ds = latest.isoformat()
-            target_parquet = enriched_dir / f"date={ds}" / "part.parquet"
-            latest_from_live = not target_parquet.exists()
-            if include_live and not target_parquet.exists():
-                target_parquet = live_dir / f"date={ds}" / "part.parquet"
-            df_latest = pl.read_parquet(target_parquet)
+            target_parquets = partition_day_files(enriched_dir, latest)
+            latest_from_live = not target_parquets
+            if include_live and not target_parquets:
+                target_parquets = partition_day_files(live_dir, latest)
+            if not target_parquets:
+                return
+            df_latest = pl.read_parquet(target_parquets)
             if df_latest.is_empty():
                 return
 
@@ -1707,13 +1741,13 @@ class KlineRepository:
             day = self.live_enriched_latest_date(asset_type)
         if day is None:
             return pl.DataFrame(), None
-        path = base / f"date={day.isoformat()}" / "part.parquet"
-        if not path.exists():
+        files = partition_day_files(base, day)
+        if not files:
             return pl.DataFrame(), None
         try:
-            df = pl.read_parquet(path)
+            df = pl.read_parquet(files)
         except Exception as e:  # noqa: BLE001 — 坏分区由自检处理，读取降级
-            logger.warning("读取 live enriched 失败 %s: %s", path, e)
+            logger.warning("读取 live enriched 失败 %s: %s", files, e)
             return pl.DataFrame(), None
         if symbols is not None and not df.is_empty() and "symbol" in df.columns:
             df = df.filter(pl.col("symbol").is_in(symbols))
@@ -1734,8 +1768,10 @@ class KlineRepository:
         base = self.store.data_dir / dirname
         files = [
             str(p)
-            for p in sorted(base.glob("date=*/part.parquet"))
-            if _partition_day(p) is not None and start <= _partition_day(p) <= end  # type: ignore[operator]
+            for entry in sorted(base.glob("date=*"))
+            if (day := _partition_day(entry / "part.parquet")) is not None
+            and start <= day <= end
+            for p in partition_parquets(entry)
         ]
         if not files:
             return pl.DataFrame()
@@ -2310,14 +2346,14 @@ class KlineRepository:
         这样盘中分钟可见，盘后正式数据一旦落盘 live 自动失效。
         """
         base = self._minute_glob_for(asset_type).rsplit("/", 2)[0]
-        p = f"{base}/date={trade_date.isoformat()}/part.parquet"
-        if Path(p).exists():
-            return p
+        files = partition_parquets(Path(base) / f"date={trade_date.isoformat()}")
+        if files:
+            return str(files[0])
         if include_live:
             live_base = self._live_minute_glob_for(asset_type).rsplit("/", 2)[0]
-            live = f"{live_base}/date={trade_date.isoformat()}/part.parquet"
-            if Path(live).exists():
-                return live
+            live = partition_parquets(Path(live_base) / f"date={trade_date.isoformat()}")
+            if live:
+                return str(live[0])
         return None
 
     def get_minute(
@@ -2393,7 +2429,10 @@ class KlineRepository:
             lf = pl.scan_parquet(self._minute_glob_for(asset_type))
             if include_live:
                 live_glob = self._live_minute_glob_for(asset_type)
-                if any(Path(live_glob.rsplit("/", 2)[0]).glob("date=*/part.parquet")):
+                if any(
+                    partition_has_data(d)
+                    for d in Path(live_glob.rsplit("/", 2)[0]).glob("date=*")
+                ):
                     live_lf = pl.scan_parquet(live_glob)
                     lf = pl.concat([lf, live_lf], how="diagonal_relaxed").unique(
                         subset=["symbol", "datetime"], keep="first",
@@ -2437,9 +2476,7 @@ class KlineRepository:
         # 收集存在的分区文件路径, 避免对不存在的文件 scan 报错
         parts: list[str] = []
         for d in dates:
-            p = f"{base}/date={d.isoformat()}/part.parquet"
-            if Path(p).exists():
-                parts.append(p)
+            parts.extend(str(p) for p in partition_parquets(Path(base) / f"date={d.isoformat()}"))
         if not parts:
             return pl.DataFrame()
         try:
@@ -2726,11 +2763,11 @@ class KlineRepository:
             except ValueError:
                 continue
             if symbol is not None:
-                part = entry / "part.parquet"
-                if not part.exists():
+                parts = partition_parquets(entry)
+                if not parts:
                     continue
                 try:
-                    if symbol not in set(pl.read_parquet(part, columns=["symbol"])["symbol"].to_list()):
+                    if symbol not in set(pl.read_parquet(parts, columns=["symbol"])["symbol"].to_list()):
                         continue
                 except Exception:  # noqa: BLE001
                     continue

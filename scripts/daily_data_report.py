@@ -87,21 +87,40 @@ def now() -> datetime:
     return datetime.now(CN)
 
 
+def partition_files(day_dir: Path) -> list[Path]:
+    """单日分区内的数据文件（兼容 part.parquet 与上游流式落盘的 part-stream-*.parquet）。"""
+    if not day_dir.is_dir():
+        return []
+    return sorted(p for p in day_dir.glob("part*.parquet") if p.is_file())
+
+
 def part_path(table: str, day: date | None) -> Path | None:
+    """目标分区的数据文件列表（取首个）；无数据返回 None。
+
+    分区内可能是多个文件（流式落盘 + 合并残留），仍按单一路径返回会让日报漏行,
+    因此只作为「该日是否有数据」的判定与首文件入口, 读取请用 partition_files()。
+    """
     base = DATA_DIR / table
     if day is not None:
-        p = base / f"date={day.isoformat()}" / "part.parquet"
-        return p if p.exists() else None
-    parts = sorted(base.glob("date=*/part.parquet"))
-    return parts[-1] if parts else None
+        files = partition_files(base / f"date={day.isoformat()}")
+        return files[0] if files else None
+    parts = sorted(base.glob("date=*"))
+    for entry in reversed(parts):
+        files = partition_files(entry)
+        if files:
+            return files[0]
+    return None
 
 
 def part_days(table: str) -> list[date]:
+    """有数据文件的分区日期（任一命名都算, 只看目录名会把空分区算成有数据）。"""
     base = DATA_DIR / table
     out: list[date] = []
     if not base.is_dir():
         return out
     for p in base.glob("date=*"):
+        if not partition_files(p):
+            continue
         try:
             out.append(date.fromisoformat(p.name[5:]))
         except ValueError:
@@ -127,6 +146,19 @@ def q(sql: str):
 
 def pp(path: Path) -> str:
     return str(path)
+
+
+def pp_glob(path: Path) -> str:
+    """分区内全部数据文件的 duckdb 读取参数（兼容 part-stream-*.parquet）。
+
+    返回 `read_parquet` 可直接用的字面量：单文件 `'...'`，多文件 `['...', ...]`。
+    """
+    files = partition_files(path.parent)
+    if not files:
+        return f"'{pp(path)}'"
+    if len(files) == 1:
+        return f"'{pp(files[0])}'"
+    return "[" + ", ".join(f"'{pp(p)}'" for p in files) + "]"
 
 
 def fmt_int(n) -> str:
@@ -159,10 +191,10 @@ def daily_stats(day: date) -> dict:
     if p is None:
         return {"exists": False}
     out = {"exists": True}
-    r = q(f"select count(*), count(distinct symbol) from read_parquet('{pp(p)}')")
+    r = q(f"select count(*), count(distinct symbol) from read_parquet({pp_glob(p)})")
     if r:
         out["rows"], out["symbols"] = int(r[0][0]), int(r[0][1])
-    r = q(f"select max(quote_ts), min(quote_ts) from read_parquet('{pp(p)}')")
+    r = q(f"select max(quote_ts), min(quote_ts) from read_parquet({pp_glob(p)})")
     if r:
         out["quote_ts_max"] = ts_to_dt(r[0][0])
         out["quote_ts_min"] = ts_to_dt(r[0][1])
@@ -176,13 +208,13 @@ def minute_stats(day: date) -> dict:
     out = {"exists": True}
     r = q(
         f"select count(*), count(distinct symbol), min(datetime), max(datetime) "
-        f"from read_parquet('{pp(p)}')"
+        f"from read_parquet({pp_glob(p)})"
     )
     if r:
         out["rows"] = int(r[0][0])
         out["symbols"] = int(r[0][1])
         out["dt_min"], out["dt_max"] = r[0][2], r[0][3]
-    r = q(f"select source, count(*) from read_parquet('{pp(p)}') group by 1 order by 2 desc")
+    r = q(f"select source, count(*) from read_parquet({pp_glob(p)}) group by 1 order by 2 desc")
     if r:
         out["sources"] = [(str(a), int(b)) for a, b in r[:4]]
     if out.get("symbols"):
@@ -194,7 +226,7 @@ def table_quick(table: str, day: date) -> dict:
     p = part_path(table, day)
     if p is None:
         return {"exists": False}
-    r = q(f"select count(*), count(distinct symbol) from read_parquet('{pp(p)}')")
+    r = q(f"select count(*), count(distinct symbol) from read_parquet({pp_glob(p)})")
     if not r:
         return {"exists": True}
     return {"exists": True, "rows": int(r[0][0]), "symbols": int(r[0][1])}

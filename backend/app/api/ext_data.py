@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from app.market_time import CN_TZ, cn_today
 from app.services import ext_config_transfer
+from app.tickflow.repository import partition_day_files, partition_has_data, partition_parquets
 from app.services.ext_data import (
     ExtConfig,
     ExtConfigStore,
@@ -286,14 +287,14 @@ def _read_ext_dataframe(
 
     if snapshot_date:
         day = _partition_date(snapshot_date)
-        path = base / f"date={day}" / "part.parquet"
-        if not path.exists():
+        files = partition_parquets(base / f"date={day}")
+        if not files:
             return pl.DataFrame(), day
-        return collect(pl.scan_parquet(path)), day
+        return collect(pl.scan_parquet([str(p) for p in files])), day
 
     partitions = sorted(
         d for d in base.iterdir()
-        if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").exists()
+        if d.is_dir() and d.name.startswith("date=") and partition_has_data(d)
     )
     if not partitions:
         return pl.DataFrame(), None
@@ -314,7 +315,7 @@ def _read_ext_dataframe(
         # 没有它, 范围合并后消费方无法区分行来自哪一天。
         frames = []
         for d in selected:
-            f = pl.scan_parquet(d / "part.parquet")
+            f = pl.scan_parquet([str(p) for p in partition_parquets(d)])
             names = f.collect_schema().names()
             day = d.name[5:]
             if "date" not in names:
@@ -329,7 +330,7 @@ def _read_ext_dataframe(
 
     latest = partitions[-1]
     latest_date = latest.name[5:]
-    return collect(pl.scan_parquet(latest / "part.parquet")), latest_date
+    return collect(pl.scan_parquet([str(p) for p in partition_parquets(latest)])), latest_date
 
 
 def _with_instrument_name(df: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
@@ -448,13 +449,13 @@ def _plate_stats(config: ExtConfig, data_dir: Path) -> dict | None:
         return None
     parts = sorted(
         d.name[5:] for d in base.iterdir()
-        if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").exists()
+        if d.is_dir() and d.name.startswith("date=") and partition_has_data(d)
     )
     if not parts:
         return None
     try:
         col = pl.read_parquet(
-            base / f"date={parts[-1]}" / "part.parquet", columns=[tf]
+            [str(p) for p in partition_parquets(base / f"date={parts[-1]}")], columns=[tf]
         )[tf].cast(pl.Utf8)
     except Exception:  # noqa: BLE001 — 列缺失/文件损坏 → 无多盘信息, 不阻断列表
         return None
@@ -843,15 +844,15 @@ def _prev_daily_close(data_dir: Path, target_date: str) -> pl.DataFrame | None:
     dates = sorted(
         d.name[5:]
         for d in daily.iterdir()
-        if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").exists()
+        if d.is_dir() and d.name.startswith("date=") and partition_has_data(d)
     )
     prevs = [d for d in dates if d < target_date]
     if not prevs:
         return None
-    path = daily / f"date={prevs[-1]}" / "part.parquet"
-    if not path.exists():
+    files = partition_parquets(daily / f"date={prevs[-1]}")
+    if not files:
         return None
-    df = pl.read_parquet(path, columns=["symbol", "close"])
+    df = pl.read_parquet([str(p) for p in files], columns=["symbol", "close"])
     return (
         df.with_columns(_bare_symbol_expr().alias("_bare"))
         .select([pl.col("_bare"), pl.col("close").cast(pl.Float64).alias("prev_close")])
@@ -882,7 +883,7 @@ def _dimension_intraday_compute(
         partitions = sorted(
             d.name[5:]
             for d in minute_dir.iterdir()
-            if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").exists()
+            if d.is_dir() and d.name.startswith("date=") and partition_has_data(d)
         )
     if snapshot_date:
         target = snapshot_date if snapshot_date in partitions else None
@@ -900,7 +901,7 @@ def _dimension_intraday_compute(
 
     try:
         bars = pl.read_parquet(
-            minute_dir / f"date={target}" / "part.parquet",
+            [str(p) for p in partition_parquets(minute_dir / f"date={target}")],
             columns=["symbol", "datetime", "close"],
         )
     except Exception as exc:  # noqa: BLE001
@@ -1388,7 +1389,7 @@ def _daily_series(
     if base.exists():
         partitions = sorted(
             d.name[5:] for d in base.iterdir()
-            if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").exists()
+            if d.is_dir() and d.name.startswith("date=") and partition_has_data(d)
         )
     if date:
         target = _partition_date(date)
@@ -1468,19 +1469,23 @@ def ext_series(
     if not time_field:
         raise HTTPException(400, "仅配置了时间列 (time_field) 的时序扩展表支持序列查询")
 
+    paths: list[str] = []
     if date:
         day = _partition_date(date)
-        path = data_dir / "ext_data" / config_id / "timeseries" / f"date={day}" / "part.parquet"
-        if not path.exists():
+        paths = [
+            str(p) for p in partition_parquets(
+                data_dir / "ext_data" / config_id / "timeseries" / f"date={day}"
+            )
+        ]
+        if not paths:
             return {"config_id": config_id, "field": field, "granularity": "intraday", "date": day, "items": {}}
     else:
         df_all, active = _read_ext_dataframe(config, data_dir)
         day = active
         if df_all.is_empty():
             return {"config_id": config_id, "field": field, "granularity": "intraday", "date": day, "items": {}}
-        path = None
 
-    df = pl.read_parquet(path) if path else df_all
+    df = pl.read_parquet(paths) if paths else df_all
     if df.is_empty() or field not in df.columns or time_field not in df.columns:
         return {"config_id": config_id, "field": field, "granularity": "intraday", "date": day, "items": {}}
 

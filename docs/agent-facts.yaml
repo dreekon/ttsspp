@@ -98,8 +98,14 @@ facts:
   data_source.routing:
     value: "/Users/admin/projects/tsp/data/user_data/preferences.json"
     probe: path
-    verified_at: "2026-11-01"
-    note: "当前生效的数据源路由读自该文件: daily=fuyao, adj_factor=fuyao, realtime=fuyao, financial=fuyao, minute=lgdb, full_minute=lgdb。对应能力注册表见 backend/app/data_providers/capabilities.py 的 CAPABILITY_REGISTRY (7 项: daily/adj_factor/realtime/minute/depth5/financial/full_minute)。已知问题: full_minute 指向 lgdb 语义不匹配 (当日恒空)。"
+    verified_at: "2026-11-10"
+    note: "当前生效的路由**只认该文件**，不要从文档抄 provider 名。2026-11-10 实测: daily/realtime/financial/minute/full_minute/depth5 **六项全为 axdata**（`adj_factor_provider` 键在 preferences 中并不存在，复权随 daily 路由）（11-09 23:57 切完；AGENTS.md 2026-11-10 前写的 fuyao/LGDB 已过期）。对应能力注册表见 backend/app/data_providers/capabilities.py 的 CAPABILITY_REGISTRY。另: realtime_quotes_enabled=False（前端不出实时轮询），ETF/LOF 实时价仍走 gtimg 桥 10.10.10.10:3021/realtime，不受该开关与 axdata 路由影响。"
+  data_source.routing.probe_values:
+    value: "daily=axdata;realtime=axdata;financial=axdata;minute=axdata;full_minute=axdata;depth5=axdata"
+    probe: command
+    command: "backend/.venv/bin/python scripts/ops/probe_data_routing.py"
+    verified_at: "2026-11-10"
+    note: "机器可比对的路由探针: 输出必须与 value 完全一致。改数据源后先跑它再改文档，避免 AGENTS.md 与本文件再次与实况脱节（2026-11-09 切换漏改文档即此坑）。"
   data_source.axdata_api:
     value: "http://127.0.0.1:8666/health"
     probe: http

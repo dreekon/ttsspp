@@ -39,17 +39,22 @@
 
 | 数据 | 来源 | 备注 |
 | :--- | :--- | :--- |
-| 股票实时行情 / 日K / 复权 / 财务 | **fuyao**（aicubes.cn，同花顺官方 API） | 走插件路由 `backend/app/plugins/fuyao/`；密钥 `FUYAO_API_KEY` 已配在 `data/user_data/secrets.json` |
-| **ETF/LOF 实时价** | **gtimg**（qt.gtimg.cn），经桥 `10.10.10.10:3021/realtime` | fuyao 快照只含股票、TickFlow 是 Free 档，两者都拿不到。实现是 `quote_service._fetch_etf_realtime_via_bridge()`（`services/gtimg_realtime.py` 已于 2026-10-26 删除，别再引用）。覆盖数以 `docs/agent-facts.yaml` 和健康检查为准，本表不写死 |
-| 分钟K（股票） | gtimg 盘中 + LGDB 盘后 | 北交所无官方 OHLC，只有 buffer 合成（判缺口看 `source` 不看行数） |
-| 分钟K（ETF/LOF） | gtimg | `kline_etf_minute/` |
-| **ETF 日K（历史）** | **LGDB 回补脚本**（`lgdb_backfill_lof_etf.py`） | **不是 TickFlow**；当日盘中由 `intraday_persist.py` 分钟聚合写 `gtimg_agg`，次日转正 |
-| 历史日K / 净值 / 板块 / 情绪 等 | **LGDB**（NAS `10.10.10.10:7899`，TSP 唯一读源，经 `3021` 适配层） | 端点真源 `services/lgdb_endpoint.py`，**新增取数代码从这里取** |
+| **股票/各资产日K、复权、分钟K、财务、五档** | **axdata**（`127.0.0.1:8666`，本机常驻数据平台） | 2026-11-09 23:57 起六项路由全部切到 axdata，适配层 `backend/app/plugins/axdata/`。**实时报价仍关闭**（`realtime_quotes_enabled=false`） |
+| ETF 日K 历史回补 | LGDB 回补脚本（`lgdb_backfill_lof_etf.py`） | 回补脚本直连 LGDB，不经路由；当日盘中由 `intraday_persist.py` 分钟聚合写 `gtimg_agg`，次日转正 |
+| **ETF/LOF 实时价** | **gtimg**（qt.gtimg.cn），经桥 `10.10.10.10:3021/realtime` | 路由切 axdata 后**这条不变**：ETF 实时仍走桥。实现是 `quote_service._fetch_etf_realtime_via_bridge()`（`services/gtimg_realtime.py` 已于 2026-10-26 删除，别再引用）。覆盖数以 `docs/agent-facts.yaml` 和健康检查为准，本表不写死 |
+| 分钟K | axdata（路由 `minute`/`full_minute`） | 北交所分钟至今为 0 行（axdata 分钟源不返回 BJ），属**数据源缺口**，与 `source` 列是两件事（判缺口看 `source` 不看行数） |
+| 历史日K / 净值 / 板块 / 情绪 / 龙虎榜 / 两融 | **LGDB**（NAS `10.10.10.10:7899`，TSP 唯一读源，经 `3021` 适配层） | TSP 1 分钟 K **不走** LGDB（`full_minute` 自 v0.3.9 起指向的源当日恒空，见遗留待办）；端点真源 `services/lgdb_endpoint.py` |
 | 五档盘口 | **tdxquant**（通达信 TdxAiData） | 需 `TDXQUANT_API_KEY`，**当前未配置 → 灰显不可切换** |
 | 交易日历 | 通达信日历 → `data/trading_calendar/` | 独立表，服务 `backend/app/services/trading_calendar.py` |
 
-**当前生效路由**（`data/user_data/preferences.json`）：`daily`/`adj_factor`/`realtime`/`financial` → fuyao；`minute`/`full_minute` → lgdb。
-注意 `full_minute` 指向 lgdb 语义有问题（当日恒空），见遗留待办。
+**当前生效路由只认 `data/user_data/preferences.json`**，不要从本文件抄 provider 名（2026-11-09 切换 axdata 时正因为文档滞后一周才被审核发现）。一键核对：
+
+```bash
+backend/.venv/bin/python scripts/ops/probe_data_routing.py --check
+```
+
+探针打印实际路由并与 `docs/agent-facts.yaml` 的 `data_source.routing.probe_values` 逐字比对，不一致即退出码 1。
+`full_minute` 曾指向 lgdb、语义上有问题（当日恒空），见遗留待办。
 
 ## 需要细节时读这些
 

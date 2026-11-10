@@ -34,6 +34,19 @@ MAX_STOPPED = 20       # 停复牌最多列几条
 MAX_IPO = 15           # 新股最多列几条
 
 
+def _partition_files(day_dir):
+    """单日分区内的数据文件（兼容 part.parquet 与上游流式落盘的 part-stream-*.parquet）。
+
+    只认 part.parquet 会把「当天只同步了一次」的交易日当成无数据, 盘前事实因此
+    静默少一天 (2026-11-09 实测就是这个原因)。
+    """
+    from pathlib import Path
+
+    if not Path(day_dir).is_dir():
+        return []
+    return sorted(p for p in Path(day_dir).glob("part*.parquet") if p.is_file())
+
+
 def _suspended_by_gap(data_dir, today: date) -> list[tuple[str, str, int]] | None:
     """本地日K口径的停牌名单：上一交易日有行情、今日无行情。
 
@@ -50,7 +63,7 @@ def _suspended_by_gap(data_dir, today: date) -> list[tuple[str, str, int]] | Non
     base = Path(data_dir) / "kline_daily"
     if not base.exists():
         return None
-    parts = sorted(p for p in base.glob("date=*") if (p / "part.parquet").exists())
+    parts = sorted(p for p in base.glob("date=*") if _partition_files(p))
     if len(parts) < 2:
         return None
     today_s = today.isoformat()
@@ -266,7 +279,7 @@ def _recent_limit_stocks(data_dir, lookback_days: int = 12) -> list[tuple[str, s
     base = Path(data_dir) / "ext_data" / "ext_limit_board" / "timeseries"
     if not base.exists():
         return []
-    parts = sorted((p for p in base.glob("date=*") if (p / "part.parquet").exists()), reverse=True)
+    parts = sorted((p for p in base.glob("date=*") if _partition_files(p)), reverse=True)
     if not parts:
         return []
     cutoff = date.today() - timedelta(days=lookback_days)
@@ -279,7 +292,7 @@ def _recent_limit_stocks(data_dir, lookback_days: int = 12) -> list[tuple[str, s
         if d < cutoff:
             break
         try:
-            frames.append(pl.read_parquet(p / "part.parquet"))
+            frames.append(pl.read_parquet(_partition_files(p)))
         except Exception:  # noqa: BLE001
             continue
     if not frames:

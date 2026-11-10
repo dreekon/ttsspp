@@ -2953,11 +2953,11 @@ v0.3.34 新增的 `test_minute_provider_stream.py` 与本仓既有的分钟落�
 
 ### 41. 遗留待办（v0.3.34 升级后）
 
-按优先级排列，均为**已定位、未实施**：
+按优先级排列。T1 已实施，其余**已定位、未实施**：
 
 | # | 问题 | 位置 | 影响 | 建议 |
 |---|---|---|---|---|
-| T1 | `minute_refresh` 读 `kline_minute`（canonical）但写 `kline_minute_live`，盘中 canonical 不存在 → 判据恒为「需全天修复」 | `services/minute_refresh.py:265` vs `:360` | 2026-11-09 实测空转 190 轮，增量轮一次未跑 | 判据改读 live 表（与写入同表）；单独修只止血，不解决延迟 |
+| ~~T1~~ | ~~`minute_refresh` 读 `kline_minute`（canonical）但写 `kline_minute_live`，盘中 canonical 不存在 → 判据恒为「需全天修复」~~ | `services/minute_refresh.py:257` | 2026-11-09 实测空转 190 轮，增量轮一次未跑 | **已完成**：`_today_coverage_lag_minutes()` 改为 live 优先、canonical 回退，`_select_mode()`/阈值语义未动；补 3 个回归测试 |
 | T2 | `minute_refresh` 的数据源 AxData `minute` 表盘中为空（盘后才 ingest） | `plugins/axdata/provider.py:737` `get_intraday_batch` | 即使修好 T1 仍无数据 | 需 AxData 侧提供盘中可读表，或改走 gtimg |
 | T3 | `intraday_persist` 全市场一轮 4.5~5.5 分钟（7330 只 × 单请求） | `services/intraday_persist.py`、`jobs/daily_pipeline.py:1773` | 列表页分钟K延迟 = 一轮耗时 + 5 分钟周期 | 股票段改读 AxData 批量，只保留 ETF/北交所走 gtimg |
 | T4 | TSP 分钟 live 表是否保留 | `schema_registry.py:508`、`data_catalog.py:76` | 决定 T1/T3 的改法 | 待用户决策：回退上游单表模型，还是保留分层 |
@@ -2966,3 +2966,100 @@ v0.3.34 新增的 `test_minute_provider_stream.py` 与本仓既有的分钟落�
 > T1~T3 的实测依据：2026-11-09 日志（`全量分钟[全天修复] 本轮返回空数据` 190 次）、
 > `kline_minute_live` 5573 只 × 241 根、`kline_etf_minute_live` 2173 只 × 241 根、
 > gtimg 单轮 4分48秒~4分55秒（14:01→14:06、14:31→14:36）。
+
+> **T1 验证**（2026-11-09）：`tests/test_minute_refresh.py` 新增 3 例——canonical 无当日
+> 分区 + live 有 → `increment`、live 比 canonical 新 → `increment`、仅 canonical 有 →
+> `increment`；修复前两例失败（`full`），修复后通过。相邻套件 101 passed，全量
+> `5175 passed, 8 skipped, 1 xfailed`；服务已重启（`/health` = 0.3.34）。
+> 盘中 canonical 存在时 `lag` 仍按 live 最新 `datetime` 计算，收盘后为自然滞后 → `full`，符合原语义。
+
+## §39 audit-2026-11-09 修复：分区命名兼容 / 分钟 source / 路由文档 / .env 权限（2026-11-10）
+
+外部审核（audit-2026-11-09）提出 3 个 P1 + 5 个 P2。本节登记**代码与配置层的实际改动**，
+每条都附实测口径；未实施的项与理由见 §39.6。
+
+### 39.1 P1-1 日K分区「首写流命名」导致当天数据不可见
+
+**根因**：`services/kline_sync.py::_persist_daily_chunks` 在分区**首次写入**时直接落
+`part-stream-{i}.parquet`，只有同一分区第二次追加才合并回 `part.parquet`。读取侧
+（`tickflow/repository.py::_partition_dates`、enriched 刷新、分钟分区、扩展表、回测、
+运维脚本）一律只认 `part.parquet`，于是「只同步过一次的交易日」对所有读取点不可见。
+
+**改法（读取侧兼容，写侧不动）**：在 `tickflow/repository.py` 新增统一入口，凡「该分区
+有没有数据」一律走它：
+
+| 函数 | 语义 |
+|---|---|
+| `partition_parquets(day_dir)` | 返回分区内全部 `part*.parquet` |
+| `partition_has_data(day_dir)` | 是否有任意数据文件 |
+| `partition_day_files(base, day)` | 按 `date=` 名称取某日文件 |
+| `partition_signature(day_dir)` | 扩展表缓存签名的按文件元组 |
+
+替换的读取点：`repository.py`（`_partition_dates`、enriched 刷新三处、`_restore_missing_latest_rows`、
+`get_live_enriched_day/range`、分钟分区四段）、`services/mining_preflight.py`、`backtest/factor.py`、
+`factors/ext_factors.py`、`custom/assistant/tools.py`、`api/ext_data.py`（5 处存在性判断 +
+7 处 scan）、`plugins/axdata/provider.py`（新增 `_local_daily_files`）、`scripts/ops/premarket_facts.py`、
+`scripts/daily_data_report.py`、`scripts/trading/scripts/system_health_check.py`。
+
+**坑**：`api/ext_data.py::_partition_date()` 返回的是 **str**，不能传给签名要求 `date` 的
+`partition_day_files`；该处直接用 `partition_parquets(base / f"date={day}")`。
+
+**实测**：用生产函数 `_persist_daily_chunks` 真跑一次首写，磁盘上只有
+`part-stream-0.parquet`，而 `_partition_dates` 立即返回该日、`partition_day_files` 读到 2 行
+—— 修复前这两个读取点均为空。
+
+### 39.2 P1-2 分钟K `source` 列恒为 null
+
+**根因**：`data_providers/minute_normalizer.py::CANONICAL_MINUTE_COLS` 只有 8 列（不含
+`source`），归一函数末尾 `df.select(keep)` 把上游帧里的 `source` **裁掉**；落盘层
+(`_align_minute_columns`) 再补一列 null，于是「来源」信息在归一这一刻永久丢失。
+`AGENTS.md` 与健康检查依赖 `source` 判分钟线缺口，判据随之失效。
+
+**改法**：`CANONICAL_MINUTE_COLS` 补 `source`；`_normalize_minute` 在 `keep` 之前把入参
+`source` 落成实体列（缺列 `pl.lit(source)`，已有则 `fill_null`，不覆盖上游自带值）。
+自定义源侧 `data_providers/custom/provider.py` 的 `_MINUTE_COLUMN_ORDER` / `_MINUTE_SCHEMA`
+同步补 `source`，`_normalize_minute` / `_align_minute_columns` 增加**可选**
+`source` 参数（`_iter_minute_dataset` 与 `_fetch` 传 `self.name`）。
+
+**坑**：不能在 classmethod 里直接读 `cls.name` —— `name` 是实例属性，测试直接调
+classmethod 会抛 `AttributeError: type object 'GenericHTTPProvider' has no attribute 'name'`。
+这正是把 `source` 做成显式参数、默认 `None` 的原因（默认不改行为，类级调用照旧）。
+
+**历史数据**：存量分区里 `source` 仍为 null，`_align_minute_columns` 的补列逻辑不变
+（保行不删列）；本次只保证**新写入**的行带上来源。
+
+### 39.3 P1-3 AGENTS.md 数据源表滞后一周
+
+2026-11-09 23:57 六项路由（`daily`/`realtime`/`financial`/`minute`/`full_minute`/`depth5`）
+已全部切到 axdata，而 `AGENTS.md` 仍写 fuyao/LGDB。已重写该表，并明确「生效路由只认
+`data/user_data/preferences.json`，不要从文档抄 provider 名」，同时给出机器可核对的入口：
+
+```bash
+backend/.venv/bin/python scripts/ops/probe_data_routing.py --check
+```
+
+探针把实际路由与 `docs/agent-facts.yaml` 的 `data_source.routing.probe_values` 逐字比对，
+不一致即退出码 1。`agent-facts.yaml` 同时新增该 `probe_values`（`probe: command`），
+`memory_audit.py` 报 OK。健康检查 `system_health_check.py` 的 G1 原先直接解析 note 文本，
+note 改写后解析 0/6 报 FAIL；已改为优先读 `probe_values.value`（note 仅作 fallback）。
+
+### 39.4 P0 `.env` 权限过宽
+
+仓库根 `.env` 与 `.env.bak-20261013-225208` 原为 `-rwx---r-x`（其他用户可读），均已
+`chmod 600`；二者都在 `.gitignore` 内（`.env`、`*.bak-*`）。`.env.example` 无密钥，保持 644。
+
+### 39.5 验证
+
+- 后端全量：`5186 passed, 8 skipped, 1 xfailed, 0 failed`（464.52s）。
+- 新增 `tests/test_partition_stream_naming.py`（9 例，含两条直接调生产写入函数的端到端）；
+  `tests/test_minute_timezone_contract.py` 增 2 例；`test_minute_routing.py` /
+  `test_minute_provider_stream.py` / `test_intraday_monitor_signals.py` 按新契约调整期望列。
+- 服务重启后 `/health` 返回 `status: ok`。
+
+### 39.6 未实施项（记录理由，避免下次重复争论）
+
+| 项 | 为什么不改 |
+|---|---|
+| 把 `_persist_daily_chunks` 改成首写即写 `part.parquet` | 属上游行为，改它会在下次升级时冲突；读取侧兼容能覆盖所有入口，成本更低、回退更容易 |
+| 回填存量分区的 `source` | 原始来源信息未落盘、无法事后还原；伪造一个值比 null 更糟 |
+| 消除 `full_minute` 指向 lgdb 的语义问题 | 与本次审核无关，属「41. 遗留待办」T2 的范围 |

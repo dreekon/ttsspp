@@ -43,9 +43,11 @@ _REQUIRED = {
     "financial": {"symbol"},
 }
 
-# 分钟K规范列顺序 (与 kline_sync 落盘列一致); amount 可缺, source 由落盘层补。
+# 分钟K规范列顺序 (与 kline_sync 落盘列一致); amount 可缺。source 必须由本层落成
+# 实体列: 只在落盘层补会让自定义源行 source 恒为 null（2026-11-09 全分区为空即此故），
+# 健康检查/AGENTS.md 判分钟线缺口就全靠这一列。
 _MINUTE_COLUMN_ORDER = (
-    "symbol", "datetime", "open", "high", "low", "close", "volume", "amount",
+    "symbol", "datetime", "open", "high", "low", "close", "volume", "amount", "source",
 )
 
 # 小数制下 change_pct 的物理上限: A股最大涨跌停 30% (+容差)。
@@ -388,12 +390,12 @@ class GenericHTTPProvider:
         freq: str = "1m",
         on_chunk_done: Callable[[int, int], None] | None = None,
     ) -> pl.DataFrame:
-        # 每块先按 _MINUTE_SCHEMA 选齐 8 列 (缺列补 null): diagonal_* 只按列名
+        # 每块先按 _MINUTE_SCHEMA 选齐规范列 (缺列补 null): diagonal_* 只按列名
         # 对齐、不按名匹配顺序, 上游偶发漏字段 (如个别源无 amount) 的批次直接
         # concat 仍会抛列宽不匹配。空批次同样补齐, 保证整轮全空时返回的是带
         # schema 的空帧而非零宽帧 (下游落盘/时区守卫不必再判空列)。
         parts = [
-            self._align_minute_columns(df)
+            self._align_minute_columns(df, source=self.name)
             for df in self._iter_minute_dataset(
                 ds_name, symbols, start_time, end_time, asset_type, freq, on_chunk_done,
             )
@@ -401,12 +403,20 @@ class GenericHTTPProvider:
         return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame(schema=self._MINUTE_SCHEMA)
 
     @classmethod
-    def _align_minute_columns(cls, df: pl.DataFrame) -> pl.DataFrame:
-        """按 _MINUTE_SCHEMA 选齐 8 列, 缺列补 null, 保证 concat 恒定安全。"""
-        return df.select(
-            [pl.col(c) if c in df.columns else pl.lit(None, dtype=t).alias(c)
-             for c, t in cls._MINUTE_SCHEMA.items()]
-        )
+    def _align_minute_columns(cls, df: pl.DataFrame, *, source: str | None = None) -> pl.DataFrame:
+        """按 _MINUTE_SCHEMA 选齐规范列, 缺列补 null, 保证 concat 恒定安全。
+
+        `source` 列缺失时按 `source` 参数填本源名（空批次也要带上, 否则下游无从
+        区分来源）; 未给 source 则补 null。
+        """
+        def _fill(col: str, dtype: pl.DataType):
+            if col in df.columns:
+                return pl.col(col)
+            if col == "source" and source is not None:
+                return pl.lit(source, dtype=dtype).alias(col)
+            return pl.lit(None, dtype=dtype).alias(col)
+
+        return df.select([_fill(c, t) for c, t in cls._MINUTE_SCHEMA.items()])
 
     def _iter_minute_dataset(
         self, ds_name: str, symbols: list[str], start_time: datetime | None,
@@ -432,7 +442,7 @@ class GenericHTTPProvider:
             except Exception as exc:  # history failures must reach the task
                 raise ProviderRequestError(f"自定义源 {self.name} 分钟请求失败: {type(exc).__name__}") from exc
             df = self._mapped_frame(cfg, rows)
-            df = self._normalize_minute(df)
+            df = self._normalize_minute(df, source=self.name)
             yield df
             if on_chunk_done:
                 on_chunk_done(i + 1, len(chunks))
@@ -479,11 +489,14 @@ class GenericHTTPProvider:
         "close": pl.Float64,
         "volume": pl.Float64,
         "amount": pl.Float64,
+        "source": pl.String,
     }
 
     @classmethod
-    def _normalize_minute(cls, df: pl.DataFrame) -> pl.DataFrame:
+    def _normalize_minute(cls, df: pl.DataFrame, *, source: str | None = None) -> pl.DataFrame:
         """把映射后的 df 规范成 minute canonical 列。
+
+        `source` 写入 source 列（缺省 None: 保留帧里已有的 source, 全空则不造）。
 
         空批次 (上游对部分标的返回 `{"data": []}`) 也返回**带完整 schema 的空帧**:
         返回无列空帧会被 pl.concat 当作零宽帧, 与宽 8 的正常批次拼接直接抛
@@ -503,6 +516,11 @@ class GenericHTTPProvider:
         for col in ("open", "high", "low", "close", "volume", "amount"):
             if col in df.columns:
                 df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
+        if source is not None:
+            if "source" not in df.columns:
+                df = df.with_columns(pl.lit(source, dtype=pl.String).alias("source"))
+            else:
+                df = df.with_columns(pl.col("source").fill_null(pl.lit(source, dtype=pl.String)))
         keep = [c for c in _MINUTE_COLUMN_ORDER if c in df.columns]
         if not keep:
             return pl.DataFrame(schema=cls._MINUTE_SCHEMA)

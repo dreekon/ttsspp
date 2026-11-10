@@ -8,8 +8,12 @@ import polars as pl
 
 logger = logging.getLogger(__name__)
 
+# 分钟K分区规范列。必须含 `source`：它是「这一行由哪条链路写入」的唯一凭据，
+# AGENTS.md / 健康检查判分钟线缺口都看它。此前只列 8 列, 归一函数末尾的
+# `df.select(keep)` 会把上游帧里的 source **裁掉**, 落盘层再用 null 补齐,
+# 导致自定义源分钟行 source 恒为 null（2026-11-09 全分区 source 为空即此故）。
 CANONICAL_MINUTE_COLS = [
-    "symbol", "datetime", "open", "high", "low", "close", "volume", "amount",
+    "symbol", "datetime", "open", "high", "low", "close", "volume", "amount", "source",
 ]
 
 
@@ -142,6 +146,13 @@ def _normalize_minute(df_in, default_symbol: str | None = None, *, source: str =
     for col in ("volume", "amount"):
         if col in df.columns:
             df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
+
+    # source 是归一函数的入参而非上游帧的列：必须在裁剪前落成实体列, 否则
+    # `keep` 会把它过滤掉, 下游 `_align_minute_columns` 再补成 null。
+    if "source" not in df.columns:
+        df = df.with_columns(pl.lit(source, dtype=pl.String).alias("source"))
+    else:
+        df = df.with_columns(pl.col("source").fill_null(pl.lit(source, dtype=pl.String)))
 
     keep = [c for c in CANONICAL_MINUTE_COLS if c in df.columns]
     return df.select(keep)

@@ -31,6 +31,7 @@ import polars as pl
 
 from app.market_time import cn_today
 from app.services import tool_catalog
+from app.tickflow.repository import partition_has_data
 
 # ----------------------------------------------------------------
 # 快捷指令: label 展示、prompt 为点击后直接发送的完整问题;
@@ -1178,7 +1179,7 @@ def _ext_table_freshness(data_dir: Path, table_id: str, mode: str) -> dict[str, 
         return {"has_data": False}
     dates = sorted(
         d.name[5:] for d in base.iterdir()
-        if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").exists()
+        if d.is_dir() and d.name.startswith("date=") and partition_has_data(d)
     )
     if not dates:
         return {"has_data": False}

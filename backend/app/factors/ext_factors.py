@@ -33,6 +33,7 @@ from typing import Any
 import polars as pl
 
 from app.factors.registry import FactorSpec, get_factor, register_factor, unregister_factor
+from app.tickflow.repository import partition_parquets, partition_signature
 
 logger = logging.getLogger(__name__)
 
@@ -189,14 +190,17 @@ def ensure_synced(data_dir: Path | None = None) -> None:
 
 
 def _timeseries_signature(ts_dir: Path) -> tuple | None:
-    """时序分区签名: (分区目录名, part.parquet mtime_ns, size)。"""
+    """时序分区签名: [(分区目录名, 分区内全部数据文件签名), ...]。
+
+    数据文件按 `partition_parquets()` 取, 兼容 `part.parquet` 与上游流式落盘的
+    `part-stream-*.parquet`; 只认前者会把「只落了 stream 文件」的分区当成不存在。
+    """
     try:
         sig = []
         for d in sorted(ts_dir.glob("date=*")):
-            part = d / "part.parquet"
-            if d.is_dir() and part.exists():
-                st = part.stat()
-                sig.append((d.name, st.st_mtime_ns, st.st_size))
+            files = partition_parquets(d)
+            if files:
+                sig.append((d.name, partition_signature(d)))
         return tuple(sig)
     except OSError:
         return None
@@ -237,11 +241,11 @@ def _timeseries_frame(root: Path, config, fields: list) -> pl.DataFrame:
     parts: list[pl.DataFrame] = []
     if sig is not None:
         for d in sorted(ts_dir.glob("date=*")):
-            part = d / "part.parquet"
-            if not (d.is_dir() and part.exists()):
+            files = partition_parquets(d)
+            if not files:
                 continue
             try:
-                raw = pl.read_parquet(part)
+                raw = pl.read_parquet(files)
             except Exception as e:
                 logger.warning("扩展表 %s 分区 %s 读取失败, 跳过: %s", config.id, d.name, e)
                 continue

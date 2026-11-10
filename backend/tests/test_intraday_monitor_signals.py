@@ -196,5 +196,8 @@ def test_intraday_batch_provider_is_normalized_without_network(monkeypatch):
     result = fetch_intraday_monitor_batch(
         ["600000.SH"], capset, now=datetime(2026, 7, 17, 10, 0, tzinfo=CN_TZ),
     )
-    assert result.columns == ["symbol", "datetime", "open", "high", "low", "close", "volume", "amount"]
+    # source 是归一后的规范列（缺口判据依赖它），此处一并锁住列序
+    assert result.columns == [
+        "symbol", "datetime", "open", "high", "low", "close", "volume", "amount", "source",
+    ]
     assert result["symbol"].to_list() == ["600000.SH"]

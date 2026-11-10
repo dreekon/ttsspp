@@ -14,13 +14,17 @@ from app.data_providers.custom.provider import GenericHTTPProvider
 from app.services import kline_sync
 
 
-def frame(symbols):
-    return pl.DataFrame({
+def frame(symbols, source=None):
+    """构造分钟帧；`source` 非空时带上 source 列（归一后该列恒存在）。"""
+    data = {
         "symbol": symbols, "datetime": [datetime(2026, 11, 6, 9, 31)] * len(symbols),
         "open": [10.0] * len(symbols), "high": [10.2] * len(symbols),
         "low": [9.9] * len(symbols), "close": [10.1] * len(symbols),
         "volume": [100.0] * len(symbols), "amount": [101000.0] * len(symbols),
-    })
+    }
+    if source is not None:
+        data["source"] = [source] * len(symbols)
+    return pl.DataFrame(data)
 
 
 class StreamSource:
@@ -134,7 +138,8 @@ def test_managed_legacy_source_keeps_instance_until_stream_is_closed():
 @pytest.mark.parametrize("result_type", ["none", "pandas"])
 def test_legacy_stream_keeps_existing_empty_and_pandas_normalization(monkeypatch, result_type):
     source = SimpleNamespace(get_minute=lambda *_args, **_kwargs: None)
-    expected = frame(["a"])
+    # _normalize_minute 会把 provider 名落成 source 列, 期望值据此构造
+    expected = frame(["a"], source="stream")
     if result_type == "pandas":
         source.get_minute = lambda *_args, **_kwargs: expected.to_pandas()
     route(monkeypatch, source)
@@ -275,7 +280,9 @@ def test_stream_accepts_missing_amount_and_propagates_job_cancellation(monkeypat
     published = []
     with pytest.raises(JobCancelledError):
         kline_sync.sync_minute_batch(["a", "b"], on_segment=published.append, on_chunk_done=cancel)
-    assert published[0].columns == frame(["a"]).drop("amount").columns
+    # amount 可缺, 但 source 必须由归一函数补成实体列（缺口判据依赖它）
+    assert published[0].columns == frame(["a"]).drop("amount").columns + ["source"]
+    assert published[0]["source"].to_list() == ["stream"]
     assert closed == [True]
 
 

@@ -12,7 +12,7 @@ from app.backtest.mining import (
     required_trading_bars,
     validation_config_for_profile,
 )
-from app.tickflow.repository import enriched_dirname
+from app.tickflow.repository import enriched_dirname, partition_has_data
 
 
 @dataclass(frozen=True)
@@ -54,7 +54,7 @@ def enriched_partition_dates(
             continue
         if end is not None and value > end:
             continue
-        if (partition / "part.parquet").is_file():
+        if partition_has_data(partition):
             values.add(value)
     return sorted(values)
 

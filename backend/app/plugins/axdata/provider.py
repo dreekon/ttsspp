@@ -46,6 +46,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import polars as pl
@@ -57,8 +58,21 @@ from app.market_time import cn_now, cn_today
 from app.plugins.axdata import client as axdata_client
 from app.plugins.axdata import mapping
 from app.plugins.axdata.client import AxDataClient
+from app.tickflow.repository import partition_parquets
 
 logger = logging.getLogger(__name__)
+
+
+def _local_daily_files(root: Path) -> list[str]:
+    """本地 `kline_daily` 全部数据文件（兼容 `part-stream-*.parquet` 流式落盘命名）。
+
+    逐分区取, 不再用 `* / "part.parquet"` 的 glob —— 后者匹配不到上游首写落下的
+    stream 文件, 最新一天的 `close` 会静默缺失 (2026-11-09 实测)。
+    """
+    files: list[str] = []
+    for day_dir in sorted(root.glob("date=*")):
+        files.extend(str(p) for p in partition_parquets(day_dir))
+    return files
 
 # 只声明真实提供的数据集; 未声明 → provider_has_dataset 返回 False → 自动回退原源
 # 插件声明顺序对齐 capabilities.CAPABILITY_REGISTRY (设置页卡片顺序)
@@ -949,9 +963,12 @@ class AxDataProvider:
         root = settings.data_dir / "kline_daily"
         if not symbols or not root.is_dir():
             return pl.DataFrame(schema={"symbol": pl.String, "date": pl.Date, "close": pl.Float64})
+        files = _local_daily_files(root)
+        if not files:
+            return pl.DataFrame(schema={"symbol": pl.String, "date": pl.Date, "close": pl.Float64})
         try:
             return (
-                pl.scan_parquet(str(root / "*" / "part.parquet"), extra_columns="ignore")
+                pl.scan_parquet(files, extra_columns="ignore")
                 .select("symbol", "date", "close")
                 .filter(pl.col("symbol").is_in(symbols))
                 .collect()

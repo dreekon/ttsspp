@@ -202,3 +202,40 @@ def test_custom_provider_garbage_datetime_fails_closed(monkeypatch):
     )
     assert fallback is False
     assert df is not None and df.is_empty()
+
+
+def test_normalize_minute_keeps_source_column(monkeypatch):
+    """回归（audit-2026-11-09 P2-3）：归一后必须保留 source 列。
+
+    此前 `CANONICAL_MINUTE_COLS` 不含 source，`_normalize_minute` 里的
+    `df.select(keep)` 会把上游帧的 source 裁掉，落盘层再用 null 补齐，导致
+    2026-11-09 起全部分钟分区的 source 为空 —— AGENTS.md「判分钟线缺口看 source
+    不看行数」的判据随之失效。
+    """
+    from app.data_providers.minute_normalizer import _normalize_minute
+
+    frame = _minute_frame([datetime(2026, 1, 15, 9, 35)])
+    out = _normalize_minute(frame, source="axdata")
+    assert "source" in out.columns
+    assert out["source"].to_list() == ["axdata"]
+    assert "source" in kline_sync.CANONICAL_MINUTE_COLS
+
+    # 上游自带 source 时不能被覆盖；流式落盘的存量帧同样要直通
+    frame_with_source = frame.with_columns(pl.lit("intraday_buffer").alias("source"))
+    kept = _normalize_minute(frame_with_source, source="axdata")
+    assert kept["source"].to_list() == ["intraday_buffer"]
+
+
+def test_custom_provider_minute_carries_source(monkeypatch):
+    """插件分钟输出要带本源名，否则下游无从判断这一行来自哪条链路。"""
+    mock_provider = MagicMock()
+    mock_provider.get_minute = MagicMock(return_value=_minute_frame(
+        [datetime(2026, 1, 15, 9, 35)]))
+    _setup_custom_provider(monkeypatch, mock_provider)
+
+    df, fallback = kline_sync._try_custom_minute(
+        ["600519.SH"], datetime(2026, 1, 15, 9, 25), datetime(2026, 1, 15, 15, 5), asset_type="stock",
+    )
+
+    assert fallback is False
+    assert df["source"].to_list() == ["mock_src"]

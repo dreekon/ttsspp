@@ -83,7 +83,25 @@ root = sys.argv[1]
 data = os.path.join(root, "data")
 
 
+def part_files(day_dir):
+    """单日分区内的数据文件（兼容 part.parquet 与上游流式落盘的 part-stream-*.parquet）。
+
+    只认 `part.parquet` 会把「当天只同步一次」的交易日算成缺失, 体检就此误报。
+    """
+    if not os.path.isdir(day_dir):
+        return []
+    try:
+        names = sorted(n for n in os.listdir(day_dir) if n.startswith("part") and n.endswith(".parquet"))
+    except OSError:
+        return []
+    return [os.path.join(day_dir, n) for n in names]
+
+
 def part_rows(path):
+    """单文件或文件列表的总行数。"""
+    if isinstance(path, (list, tuple)):
+        rows = [part_rows(p) for p in path]
+        return -1 if any(r < 0 for r in rows) else sum(rows)
     try:
         return int(pq.ParquetFile(path).metadata.num_rows)
     except Exception:
@@ -98,9 +116,9 @@ def parts(rel, limit=8):
     for name in os.listdir(d):
         if not name.startswith("date="):
             continue
-        p = os.path.join(d, name, "part.parquet")
-        if os.path.isfile(p):
-            out.append({"date": name[5:], "rows": part_rows(p)})
+        files = part_files(os.path.join(d, name))
+        if files:
+            out.append({"date": name[5:], "rows": part_rows(files)})
     out.sort(key=lambda x: x["date"])
     return out[-limit:]
 
@@ -111,12 +129,12 @@ def latest_part(rel):
 
 
 def symbols(rel, d):
-    p = os.path.join(data, rel, "date=" + d, "part.parquet")
-    if not os.path.isfile(p):
+    files = part_files(os.path.join(data, rel, "date=" + d))
+    if not files:
         return []
     try:
         return sorted(
-            pl.read_parquet(p, columns=["symbol"])["symbol"].cast(pl.Utf8).to_list()
+            pl.read_parquet(files, columns=["symbol"])["symbol"].cast(pl.Utf8).to_list()
         )
     except Exception:
         return []
@@ -1315,26 +1333,31 @@ def check_g1(ctx: Ctx) -> None:
     except Exception as exc:
         raise AssertionError("读 %s 失败: %s" % (ctx.facts_path, exc))
 
-    match = re.search(r'data_source\.routing:.*?note:\s*"([^"]*)"', facts_text, re.S)
-    if not match:
-        raise AssertionError("agent-facts.yaml 未找到 data_source.routing note")
-    note = match.group(1)
-    expected = {}
-    for key in ("daily", "adj_factor", "realtime", "financial", "minute", "full_minute"):
-        found = re.search(r"\b" + re.escape(key) + r"=([A-Za-z0-9_]+)", note)
-        if found:
-            expected[key] = found.group(1)
-    if len(expected) != 6:
-        raise AssertionError("routing note 只解析到 %d/6 项: %s" % (len(expected), expected))
+    # 优先读机器可比对的 probe_values 行（`k=v;k=v`），它是路由的唯一可比口径；
+    # note 是自然语言说明，2026-11-10 起不再要求 note 里出现 k=v（旧的 G1 因此曾
+    # 只解析到 0/6 项而误判）。
+    match = re.search(
+        r"data_source\.routing\.probe_values:.*?value:\s*\"([^\"]*)\"", facts_text, re.S,
+    )
+    if match:
+        raw = match.group(1)
+        expected = dict(
+            item.split("=", 1) for item in raw.split(";") if "=" in item
+        )
+    else:
+        note_match = re.search(r'data_source\.routing:.*?note:\s*"([^"]*)"', facts_text, re.S)
+        if not note_match:
+            raise AssertionError("agent-facts.yaml 未找到 data_source.routing 路由声明")
+        note = note_match.group(1)
+        expected = {}
+        for key in ("daily", "adj_factor", "realtime", "financial", "minute", "full_minute"):
+            found = re.search(r"\b" + re.escape(key) + r"=([A-Za-z0-9_]+)", note)
+            if found:
+                expected[key] = found.group(1)
+    if not expected:
+        raise AssertionError("routing 声明解析到 0 项")
 
-    mapping = {
-        "daily": "daily_data_provider",
-        "adj_factor": "adj_factor_provider",
-        "realtime": "realtime_data_provider",
-        "financial": "financial_data_provider",
-        "minute": "minute_data_provider",
-        "full_minute": "full_minute_data_provider",
-    }
+    mapping = {key: key + "_data_provider" for key in expected}
     diffs = []
     for key, pref_key in mapping.items():
         actual = prefs.get(pref_key)
@@ -1342,9 +1365,9 @@ def check_g1(ctx: Ctx) -> None:
             diffs.append("%s: preferences=%r facts=%r" % (key, actual, expected[key]))
     if diffs:
         raise AssertionError("; ".join(diffs))
-    ctx.note("6 项路由一致: %s" % ", ".join(
+    ctx.note("%d 项路由一致: %s" % (len(mapping), ", ".join(
         "%s=%s" % (key, expected[key]) for key in mapping
-    ))
+    )))
 
 
 @check("G2 ETF 维表规模")

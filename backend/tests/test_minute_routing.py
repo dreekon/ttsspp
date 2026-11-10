@@ -25,9 +25,13 @@ from app.services import kline_sync
 
 # ---------- 辅助 ----------
 
-def _mock_minute_df(symbol: str = "600519.SH") -> pl.DataFrame:
-    """构造非空分钟 K df, 用于 mock provider.get_minute 返回值。"""
-    return pl.DataFrame({
+def _mock_minute_df(symbol: str = "600519.SH", source: str | None = None) -> pl.DataFrame:
+    """构造非空分钟 K df, 用于 mock provider.get_minute 返回值。
+
+    `source` 传参时显式带上该列: `_normalize_minute` 会把它落成实体列
+    (缺列时按 provider 名补), 期望值必须据此构造。
+    """
+    frame = pl.DataFrame({
         "symbol": [symbol],
         "datetime": [datetime(2026, 1, 15, 9, 35, 0)],
         "open": [100.0],
@@ -37,6 +41,9 @@ def _mock_minute_df(symbol: str = "600519.SH") -> pl.DataFrame:
         "volume": [1000.0],
         "amount": [100500.0],
     })
+    if source is not None:
+        frame = frame.with_columns(pl.lit(source).alias("source"))
+    return frame
 
 
 def _empty_capset():
@@ -197,9 +204,9 @@ def test_asset_type_threaded_to_provider(monkeypatch):
 
 def test_custom_success_skips_tickflow(monkeypatch):
     """§4 测试 6: fetch_minute_single 自定义源成功 → 不调 get_client。"""
-    expected_df = _mock_minute_df()
+    expected_df = _mock_minute_df(source="mock_src")
     mock_provider = MagicMock()
-    mock_provider.get_minute.return_value = expected_df
+    mock_provider.get_minute.return_value = _mock_minute_df()
     _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
 
     # get_client 设为 spy, 若被调说明路由失败
@@ -223,9 +230,9 @@ def test_sync_minute_batch_custom_success_returns_directly(monkeypatch):
 
     传了 on_segment 时走流式落盘分支 (见测试 10), 此处验证未传时的实时补拉契约。
     """
-    expected_df = _mock_minute_df()
+    expected_df = _mock_minute_df(source="mock_src")
     mock_provider = MagicMock()
-    mock_provider.get_minute.return_value = expected_df
+    mock_provider.get_minute.return_value = _mock_minute_df()
     _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
 
     get_client_spy = MagicMock(name="get_client_spy")
@@ -465,9 +472,9 @@ def test_sync_minute_batch_custom_calls_on_segment(monkeypatch):
     """Issue 1: sync_minute_batch 自定义源成功 + 传了 on_segment →
     调 on_segment(df), 返回空 df (数据已落盘)。
     """
-    expected_df = _mock_minute_df()
+    expected_df = _mock_minute_df(source="mock_src")
     mock_provider = MagicMock()
-    mock_provider.get_minute.return_value = expected_df
+    mock_provider.get_minute.return_value = _mock_minute_df()
     _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
 
     get_client_spy = MagicMock(name="get_client_spy")
@@ -547,9 +554,9 @@ def test_sync_and_persist_minute_custom_persists(monkeypatch, tmp_path):
     """Issue 1 端到端: sync_and_persist_minute + 自定义源 →
     _write_minute_partition 被调, written > 0。
     """
-    expected_df = _mock_minute_df()
+    expected_df = _mock_minute_df(source="mock_src")
     mock_provider = MagicMock()
-    mock_provider.get_minute.return_value = expected_df
+    mock_provider.get_minute.return_value = _mock_minute_df()
     _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
 
     # mock sync_and_persist_minute 内部依赖 (通过 monkeypatch kline_sync 模块属性)
@@ -586,9 +593,9 @@ def test_sync_and_persist_minute_custom_persists(monkeypatch, tmp_path):
 
 
 def test_sync_and_persist_minute_holds_repository_write_lock(monkeypatch, tmp_path):
-    expected_df = _mock_minute_df()
+    expected_df = _mock_minute_df(source="mock_src")
     mock_provider = MagicMock()
-    mock_provider.get_minute.return_value = expected_df
+    mock_provider.get_minute.return_value = _mock_minute_df()
     _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
 
     monkeypatch.setattr(kline_sync, "_cleanup_null_datetime_minute", lambda repo: None)
@@ -1397,9 +1404,9 @@ def test_preferences_parallel_saves_do_not_lose_each_other(tmp_path, monkeypatch
 
 
 def _run_minute_sync_with_window(monkeypatch, tmp_path, *, intraday: bool):
-    expected_df = _mock_minute_df()
+    expected_df = _mock_minute_df(source="mock_src")
     mock_provider = MagicMock()
-    mock_provider.get_minute.return_value = expected_df
+    mock_provider.get_minute.return_value = _mock_minute_df()
     _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
 
     monkeypatch.setattr(kline_sync, "_cleanup_null_datetime_minute", lambda repo: None)
