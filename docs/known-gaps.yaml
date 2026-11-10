@@ -160,3 +160,23 @@ gaps:
       LGDB 日K扩展表近期持续返回空（11-04/11-03/10-30 同样为空），属源端
       不覆盖的基金类别。
     mitigation: 等 LGDB 扩类目；或接入其他基金扩展字段源后回填，禁止用昨收伪造。
+
+  - id: bj-minute-missing-2026-11-10
+    table: kline_minute
+    kind: coverage
+    since: "2026-11-10"
+    status: open
+    symbol_prefixes:
+      - "920"
+      - "430"
+      - "830"
+      - "870"
+    reason: >-
+      2026-11-10 复核 date=2026-11-09 分区：1,259,126 行 / 5,203 只，其中
+      .BJ 为 0 行；同日 kline_daily 有 355 只北交所股票。axdata 分钟源
+      （路由 minute/full_minute）不返回北交所，属**数据源缺口**，不是采集失败，
+      也不是 source 列缺失 —— 两者必须分开判：先看 source 再看行数。
+    mitigation: >-
+      暂不补：无可用 BJ 分钟源（gtimg 分钟覆盖也不含 BJ）。若后续接入，按
+      partition_parquets 口径回补并核对 source。注意本项目判分钟缺口的既有
+      判据是「看 source 不看行数」，本项因全部行为 null source 而只能按行数判。
