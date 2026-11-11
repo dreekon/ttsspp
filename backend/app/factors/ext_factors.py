@@ -309,6 +309,11 @@ def attach_ext_columns(
     tmp_date = False
     try:
         for cfg in configs:
+            if cfg.market_level:
+                # 市场级表 (行=全市场每日一条, 无 symbol 列) 无法按标的 join;
+                # 逐轮尝试只会每轮打一条 "unable to find column symbol" WARNING
+                # (2026-11-10 单日 11,339 次)。市场级数据的消费路径不走本函数。
+                continue
             fields = _signal_fields(cfg)
             if not fields:
                 continue

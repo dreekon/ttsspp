@@ -187,6 +187,30 @@ def test_snapshot_gated_off_history_frames(data_dir):
     assert COL in out2.columns and out2[COL].to_list() == [1.5]
 
 
+def test_market_level_config_is_skipped_without_warning(data_dir, caplog):
+    """市场级表 (无 symbol 列) 直接跳过, 不再每轮打 join 失败 WARNING。
+
+    回归: 2026-11-10 单日 11,339 条 "unable to find column symbol"。
+    """
+    _mk_config(data_dir)
+    ExtConfigStore(data_dir).upsert(ExtConfig(
+        id="mood", label="市场情绪", mode="timeseries", market_level=True,
+        fields=[ExtField(name="up", dtype="int"), ExtField(name="down", dtype="int")],
+    ))
+    # 即使磁盘上真有一张无 symbol 的市场级时序表, 也不应尝试 join。
+    write_ext_parquet(
+        pl.DataFrame({"date": ["2026-01-06"], "up": [3000], "down": [2000]}),
+        next(c for c in ExtConfigStore(data_dir).load_all() if c.id == "mood"),
+        data_dir, snapshot_date=date(2026, 1, 6),
+    )
+    frame = _frame([("600000.SH", "2026-01-06", 11.0)])
+    with caplog.at_level("WARNING"):
+        out = ext_factors.attach_ext_columns(frame, include_snapshot=False, data_dir=data_dir)
+
+    assert out.equals(frame)
+    assert not [r for r in caplog.records if "mood" in r.getMessage()]
+
+
 # ── 信号消费 / 评分引用 ───────────────────────────────────
 
 def _save_signal(data_dir, sid="ext_hot", left=COL):
