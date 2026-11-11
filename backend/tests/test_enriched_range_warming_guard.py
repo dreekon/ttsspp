@@ -1,8 +1,8 @@
-"""get_enriched_range 的预热守卫测试 — 预热期间不得触发同步全量重算。
+"""get_enriched_range 的预热守卫测试 — 冷缓存不得在请求线程里同步全量重算。
 
-启动后台预热线程正在 _refresh_enriched (300 天 scan + compute, 低配机 50s+)
-时, 请求线程进入 get_enriched_range 应返回 None (缓存不覆盖语义),
-不能在请求线程里并发跑第二次全量重算。与 get_enriched_latest 守卫对齐。
+冷缓存时 (含预热中) 请求线程进入 get_enriched_range 应返回 None (缓存不覆盖
+语义), 由后台预热补齐; 不能在请求线程里跑 300 天全量重算 (实测 18.1~18.4s、
+峰值 4.3GB)。与 get_enriched_latest 守卫对齐。
 """
 from __future__ import annotations
 
@@ -37,24 +37,38 @@ def test_get_enriched_range_returns_none_while_warming():
     assert refresh_calls == [], "预热期间不得触发 _refresh_enriched"
 
 
-def test_get_enriched_range_rebuilds_when_cold_and_not_warming():
+def test_get_enriched_range_returns_none_and_kicks_warmup_when_cold():
+    """冷缓存: 返回 None 并只发起一次后台预热, 绝不同步重算。"""
     repo = _bare_repo()
     repo._enriched_warming = False
-    built = pl.DataFrame({
-        "symbol": ["600000.SH", "600000.SH"],
-        "date": [date(2026, 1, 1), date(2026, 8, 14)],
-    })
+    refresh_calls: list[int] = []
+    warmup_calls: list[int] = []
 
-    def _fake_refresh():
-        repo._enriched_history_cache = built
+    def _spy_refresh():
+        refresh_calls.append(1)
 
-    repo._refresh_enriched = _fake_refresh  # type: ignore[method-assign]
+    def _spy_warmup():
+        warmup_calls.append(1)
+        repo._enriched_warming = True
+
+    repo._refresh_enriched = _spy_refresh  # type: ignore[method-assign]
+    repo._start_enriched_warmup = _spy_warmup  # type: ignore[method-assign]
 
     result = repo.get_enriched_range(date(2026, 1, 1), date(2026, 8, 14))
 
-    assert result is not None
-    assert result.height == 2
-    assert result["symbol"].unique().to_list() == ["600000.SH"]
+    assert result is None
+    assert refresh_calls == [], "冷缓存不得在请求线程同步重算"
+    assert warmup_calls == [1], "冷缓存应发起一次后台预热"
+
+
+def test_get_enriched_range_does_not_restart_warmup_while_warming():
+    """预热已在进行: 不再重复起线程。"""
+    repo = _bare_repo()
+    warmup_calls: list[int] = []
+    repo._start_enriched_warmup = lambda: warmup_calls.append(1)  # type: ignore[method-assign]
+
+    assert repo.get_enriched_range(date(2026, 1, 1), date(2026, 8, 14)) is None
+    assert warmup_calls == []
 
 
 @pytest.mark.parametrize("symbols", [None, ["600000.SH"], ["missing"], []])

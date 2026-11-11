@@ -160,6 +160,20 @@ def test_canonical_latest_ignores_empty_publish_directory(tmp_path):
     assert repo.canonical_enriched_latest_date("stock") is None
 
 
+def test_latest_partition_date_skips_empty_newer_directory(tmp_path):
+    """最新日期目录为空 (发布中) 时, 回退到上一个有数据的分区。"""
+    from app.tickflow.repository import _latest_partition_date, _partition_dates
+
+    base = tmp_path / "kline_daily_enriched"
+    repo = KlineRepository(DataStore(tmp_path))
+    repo.append_enriched(_daily(date(2026, 11, 5), 10.0), writer="daily_pipeline")
+    (base / "date=2026-11-06").mkdir(parents=True)  # 空目录: 尚未落数据
+
+    assert _partition_dates(base) == ["2026-11-05"]
+    assert _latest_partition_date(base) == "2026-11-05"
+    assert repo.canonical_enriched_latest_date("stock") == date(2026, 11, 5)
+
+
 def test_canonical_refresh_never_merges_live_rows(tmp_path):
     """canonical 已发布日期不得混入 live 行（按日期整体排除）。"""
     repo = KlineRepository(DataStore(tmp_path))
@@ -176,3 +190,53 @@ def test_canonical_refresh_never_merges_live_rows(tmp_path):
     assert cache is not None
     assert cache.filter(pl.col("symbol") == "600000.SH")["close"].to_list() == [10.0]
     assert cache.filter(pl.col("symbol") == "600001.SH").is_empty()
+
+
+def test_canonical_read_does_not_rebuild_live_cache(tmp_path, monkeypatch):
+    """canonical 读与 auto/live 读共用缓存槽位会互相踢掉对方。
+
+    回归: 盘中每 1s 的实时轮询 (auto, 含 live) 与研究路径 (canonical) 交替
+    重建, 2026-11-10 实测 204 次/日、109 次 latest-date 翻转。canonical 读
+    必须从已发布历史缓存切片, 不得改写 auto 的 live 缓存。
+    """
+    repo = KlineRepository(DataStore(tmp_path))
+    published = date(2026, 11, 6)
+    live_day = date(2026, 11, 9)
+    repo.append_enriched(_daily(published, 10.0), writer="daily_pipeline")
+    repo.flush_live_enriched_asset("stock", _daily(live_day, 11.0))
+    # 生产里历史缓存由启动预热建好; 先建一次, 再观察稳定状态下的读行为。
+    repo._refresh_enriched()
+
+    rebuilds: list[bool] = []
+    real_impl = repo._refresh_enriched_impl
+
+    def spy_impl(*, include_live: bool = True):
+        rebuilds.append(include_live)
+        return real_impl(include_live=include_live)
+
+    monkeypatch.setattr(repo, "_refresh_enriched_impl", spy_impl)
+
+    for _ in range(3):
+        auto, auto_day = repo.get_enriched_latest()
+        assert auto_day == live_day
+        assert auto["close"].to_list() == [11.0]
+
+        canonical, canonical_day = repo.get_enriched_latest(phase="canonical")
+        assert canonical_day == published
+        assert canonical["close"].to_list() == [10.0]
+
+        # canonical 读不得改写 auto 持有的 live 缓存。
+        assert repo._enriched_cache_date == live_day
+        assert repo._enriched_cache_from_live is True
+
+    assert rebuilds == [], "canonical 与 auto 交替读不得触发任何重建"
+
+
+def test_canonical_read_fails_closed_without_published_history(tmp_path):
+    """无 canonical 数据时 canonical 读返回空, 不得回退到 live 行。"""
+    repo = KlineRepository(DataStore(tmp_path))
+    repo.flush_live_enriched_asset("stock", _daily(date(2026, 11, 9), 11.0))
+
+    canonical, day = repo.get_enriched_latest(phase="canonical")
+    assert canonical.is_empty()
+    assert day is None

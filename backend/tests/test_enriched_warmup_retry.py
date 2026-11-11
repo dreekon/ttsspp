@@ -102,3 +102,34 @@ def test_refresh_enriched_itself_is_single_shot(tmp_path, monkeypatch):
 
     monkeypatch.setattr(repo, "_refresh_enriched_impl", raise_other)
     assert repo._refresh_enriched() is False
+
+
+def test_refresh_enriched_skips_when_rebuild_in_flight(tmp_path, monkeypatch):
+    """并发读请求只允许一个真正重建; 其余立即返回, 不排队也不返回旧帧。"""
+    import threading
+
+    repo = _repo(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def slow_impl(*, include_live: bool = True):
+        calls.append(1)
+        entered.set()
+        release.wait(5)
+
+    monkeypatch.setattr(repo, "_refresh_enriched_impl", slow_impl)
+
+    worker = threading.Thread(target=repo._refresh_enriched)
+    worker.start()
+    try:
+        assert entered.wait(5), "首个重建未开始"
+        assert repo._refresh_enriched() is False
+        assert calls == [1], "在飞期间不得启动第二个重建"
+    finally:
+        release.set()
+        worker.join(5)
+
+    # 首个重建结束后, 锁已释放, 下一次可以正常重建。
+    assert repo._refresh_enriched() is False
+    assert calls == [1, 1]

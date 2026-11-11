@@ -175,6 +175,22 @@ def _partition_dates(base: Path) -> list[str]:
     return sorted(entry.name[5:] for entry in base.glob("date=*") if partition_has_data(entry))
 
 
+def _latest_partition_date(base: Path) -> str | None:
+    """磁盘上最新的可读分区日期；不存在返回 None。
+
+    与 `_partition_dates(base)[-1]` 等价, 但倒序短路: 目录名是零填充日期,
+    字典序即时间序, 命中第一个有数据的分区即可返回。enriched 有 6500+ 个
+    分区, 逐目录 `partition_has_data` 实测 533ms; 本函数通常只检查 1 个。
+    保留「目录存在但未落数据」的跳过语义 (发布中的空 date= 目录不算已发布)。
+    """
+    if not base.is_dir():
+        return None
+    for entry in sorted(base.glob("date=*"), key=lambda p: p.name, reverse=True):
+        if partition_has_data(entry):
+            return entry.name[5:]
+    return None
+
+
 def partition_day_files(base: Path, day: date) -> list[Path]:
     """按日期取分区数据文件（不要求 `part.parquet` 这个具体名字）。"""
     return partition_parquets(base / f"date={day.isoformat()}")
@@ -534,6 +550,16 @@ class KlineRepository:
         self._enriched_cache_date: date | None = None
         # 缓存是否来自 live 写入：canonical 同日发布后必须重建，不能让 live 继续胜出。
         self._enriched_cache_from_live = False
+        # canonical 读专用切片 (来自 _enriched_history_cache 的 canonical 行)。
+        # 与 _enriched_cache 分开: 两者若共用一个槽位, 每 1s 一次的实时轮询
+        # (auto, 含 live) 与研究路径 (canonical) 会互相踢掉对方, 每轮都触发
+        # 12~30s 全量重算 (2026-11-10 盘中实测 204 次/日, 109 次日期翻转)。
+        self._canonical_latest_cache: pl.DataFrame | None = None
+        self._canonical_latest_source: pl.DataFrame | None = None
+        self._canonical_latest_date: date | None = None
+        # 重建单飞: 并发读请求只允许一个真正跑全量重算, 其余保持各自
+        # fail-closed 返回值 (空/None), 不排队也不返回旧帧。
+        self._rebuild_lock = threading.Lock()
         self._live_agg_cache: pl.DataFrame | None = None       # 预计算聚合表 (~5500行)
         self._live_agg_cache_date: date | None = None
         self._live_agg_check_date: date | None = None          # 上次跨日校验时的 today (快路径节流)
@@ -756,6 +782,9 @@ class KlineRepository:
         self._enriched_cache = None
         self._enriched_cache_date = None
         self._enriched_cache_from_live = False
+        self._canonical_latest_cache = None
+        self._canonical_latest_source = None
+        self._canonical_latest_date = None
         self._enriched_history_cache = None
         self._enriched_history_start = None
         self._enriched_history_generation = None
@@ -783,19 +812,33 @@ class KlineRepository:
 
         返回 False 覆盖两种情形: 成功建成, 或非换代失败 (不重试, 保持降级)。
         现有调用方均不读返回值, 行为不变; 仅后台 warmup 线程用返回值做有界重建。
+
+        单飞: 已有重建在飞时立即返回 False, 由调用方保持当前的 fail-closed
+        返回值 (空表/None)。这里刻意不等待、也不返回旧帧 —— 旧帧会绕过
+        daily_health.assert_usable 的故障信号。
         """
         from app.services.heavy_job_limiter import shared_heavy_job_limiter
 
-        with shared_heavy_job_limiter.slot("exclusive"):
-            try:
-                self._refresh_enriched_impl(include_live=include_live)
-            except EnrichedGenerationUnavailableError as e:
-                logger.warning("enriched 历史缓存因数据换代被丢弃 (可重试): %s", e)
-                return True
-            except Exception as e:  # noqa: BLE001
-                logger.warning("enriched 缓存刷新失败: %s", e)
-                return False
-        return False
+        lock = getattr(self, "_rebuild_lock", None)
+        if lock is None:
+            # 仅 __new__ 构造的裸实例 (测试) 缺该属性; 生产走 __init__。
+            lock = self._rebuild_lock = threading.Lock()
+        if not lock.acquire(blocking=False):
+            logger.info("enriched refresh skipped: another rebuild is in flight")
+            return False
+        try:
+            with shared_heavy_job_limiter.slot("exclusive"):
+                try:
+                    self._refresh_enriched_impl(include_live=include_live)
+                except EnrichedGenerationUnavailableError as e:
+                    logger.warning("enriched 历史缓存因数据换代被丢弃 (可重试): %s", e)
+                    return True
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("enriched 缓存刷新失败: %s", e)
+                    return False
+            return False
+        finally:
+            lock.release()
 
     def _warmup_enriched(self) -> None:
         """仅后台预热线程调用: 世代漂移导致丢弃时以新世代有界重建。
@@ -979,6 +1022,10 @@ class KlineRepository:
                     self._enriched_history_start = df_full["date"].min()
                     self._enriched_history_generation = refresh_generation
                     self._enriched_history_snapshot = (df_full, refresh_snapshot)
+                    # 旧切片持有上一代历史帧的引用, 不释放会拖住整份 300 天缓存。
+                    self._canonical_latest_cache = None
+                    self._canonical_latest_source = None
+                    self._canonical_latest_date = None
                     logger.info("enriched 历史缓存: %d rows, %s ~ %s",
                                 len(df_full), self._enriched_history_start, latest)
 
@@ -1004,6 +1051,9 @@ class KlineRepository:
                             ).sort(["symbol", "date"])
                             self._enriched_history_cache = df_full
                             self._enriched_history_snapshot = (df_full, refresh_snapshot)
+                            self._canonical_latest_cache = None
+                            self._canonical_latest_source = None
+                            self._canonical_latest_date = None
                             self._enriched_cache = repaired_today
                             self._enriched_cache_from_live = latest_from_live
                             df_today = repaired_today
@@ -1570,6 +1620,53 @@ class KlineRepository:
         if root is not None:
             assert_usable(root, asset_type, symbols=symbols, end=end, enriched_only=True)
 
+    def _history_snapshot_is_current(self, end: date) -> bool:
+        """历史缓存是否与磁盘当前世代一致 (按 end 的区间世代比对)。"""
+        data_dir = getattr(getattr(self, "store", None), "data_dir", None)
+        if data_dir is None:
+            return True
+        try:
+            current = self.get_enriched_generation_snapshot("stock")
+        except EnrichedGenerationUnavailableError:
+            return False
+        cache = self._enriched_history_cache
+        snapshot = self._enriched_history_snapshot
+        if snapshot is not None and snapshot[0] is cache:
+            return snapshot[1].through(end) == current.through(end)
+        return self._enriched_history_generation == current.generation
+
+    def _canonical_latest_from_history(
+        self, canonical_latest: date, symbols=None,
+    ) -> pl.DataFrame | None:
+        """从已发布历史缓存切出 canonical 最新日; 不可用时返回 None。
+
+        canonical 读不写 `_enriched_cache`: 那个槽位由实时轮询 (auto, 含 live)
+        持有。共用一个槽位会让两种读交替触发 12~30s 全量重算 (2026-11-10 盘中
+        实测 204 次/日、109 次日期翻转)。历史缓存按世代校验, 已发布日期的行
+        只来自 canonical 分区, 因此切片等价于原 include_live=False 的重建结果。
+        """
+        cache = self._enriched_history_cache
+        if cache is None or cache.is_empty() or "date" not in cache.columns:
+            return None
+        if not self._history_snapshot_is_current(canonical_latest):
+            return None
+        if cache["date"].min() > canonical_latest or cache["date"].max() < canonical_latest:
+            return None
+        if (
+            self._canonical_latest_source is not cache
+            or self._canonical_latest_date != canonical_latest
+        ):
+            frame = cache.filter(pl.col("date") == canonical_latest)
+            if frame.is_empty():
+                return None
+            self._canonical_latest_cache = frame
+            self._canonical_latest_source = cache
+            self._canonical_latest_date = canonical_latest
+        frame = self._canonical_latest_cache
+        if symbols is not None:
+            frame = frame.filter(pl.col("symbol").is_in(symbols))
+        return frame
+
     def get_enriched_latest(
         self, *, symbols=None, end=None, phase: str = "auto",
     ) -> tuple[pl.DataFrame, date | None]:
@@ -1577,6 +1674,10 @@ class KlineRepository:
 
         后台预热期间 (_enriched_warming=True) 返回空表, 不触发同步重算 ——
         否则首次访问会把异步化想避免的 50s+ 计算拉回同步路径。
+
+        phase="canonical" 优先从历史缓存切片 (见 _canonical_latest_from_history),
+        不再为「live 缓存占着槽位」而重建; 拿不到 canonical 行时 fail-closed
+        返回空表, 绝不把 live 行当 canonical 返回。
         """
         self._assert_daily_usable(symbols=symbols, end=end)
         from app.services.data_catalog import normalize_phase
@@ -1586,18 +1687,17 @@ class KlineRepository:
             return self.get_live_enriched_day("stock", symbols=symbols)
         live_latest = self.live_enriched_latest_date("stock")
         canonical_latest = self.canonical_enriched_latest_date("stock")
-        if (
-            phase == "canonical"
-            and canonical_latest is not None
-            and (
-                self._enriched_cache is None
-                or self._enriched_cache_from_live
-                or self._enriched_cache_date is None
-                or self._enriched_cache_date > canonical_latest
-            )
-            and not self._enriched_warming
-        ):
-            self._refresh_enriched(include_live=False)
+        if phase == "canonical":
+            if canonical_latest is None:
+                return pl.DataFrame(), None
+            frame = self._canonical_latest_from_history(canonical_latest, symbols)
+            if frame is not None:
+                return frame, canonical_latest
+            # 历史缓存缺失/世代不符: 请求线程不跑 12~30s 全量重建, 只发起后台
+            # 预热并 fail-closed 返回空 (调用方 kline/quote 均已按空表降级)。
+            if not self._enriched_warming:
+                self._start_enriched_warmup()
+            return pl.DataFrame(), None
         if (
             phase == "auto"
             and canonical_latest is not None
@@ -1629,16 +1729,6 @@ class KlineRepository:
             return pl.DataFrame(), self._enriched_cache_date
         frame = self._enriched_cache
         cache_date = self._enriched_cache_date
-        if phase == "canonical":
-            if canonical_latest is None:
-                return pl.DataFrame(), None
-            if self._enriched_cache_from_live:
-                # 刷新失败/预热中仍拿不到 canonical 缓存时 fail-closed，
-                # 绝不把 live 行当作 canonical 返回给研究/回测。
-                return pl.DataFrame(), None
-            if cache_date is None or cache_date > canonical_latest:
-                frame = frame.filter(pl.col("date") <= canonical_latest)
-                cache_date = canonical_latest
         if symbols is not None:
             frame = frame.filter(pl.col("symbol").is_in(symbols))
         return frame, cache_date
@@ -1755,13 +1845,13 @@ class KlineRepository:
         dirname = LIVE_ENRICHED_DIRNAME.get(asset_type)
         if not dirname:
             return None
-        dates = _partition_dates(self.store.data_dir / dirname)
-        return date.fromisoformat(dates[-1]) if dates else None
+        latest = _latest_partition_date(self.store.data_dir / dirname)
+        return date.fromisoformat(latest) if latest else None
 
     def canonical_enriched_latest_date(self, asset_type: str = "stock") -> date | None:
         dirname = enriched_dirname(asset_type)
-        dates = _partition_dates(self.store.data_dir / dirname)
-        return date.fromisoformat(dates[-1]) if dates else None
+        latest = _latest_partition_date(self.store.data_dir / dirname)
+        return date.fromisoformat(latest) if latest else None
 
     def get_live_enriched_day(
         self,
@@ -1899,15 +1989,18 @@ class KlineRepository:
         symbols: list[str] | None = None,
         columns: list[str] | None = None,
     ) -> pl.DataFrame | None:
-        """从预计算 enriched 历史缓存返回完整区间；缓存不覆盖时返回 None。"""
+        """从预计算 enriched 历史缓存返回完整区间；缓存不覆盖时返回 None。
+
+        冷缓存只发起后台预热并立即返回 None, 不在请求线程里跑 300 天全量重算
+        (实测 18.1~18.4s / 峰值 4.3GB, 由 /api/watchlist/enriched 每请求踩到)。
+        调用方均已按「None → 降级/慢路径」设计。
+        """
         self._assert_daily_usable(symbols=symbols, end=end)
         if self._enriched_history_cache is None:
-            if self._enriched_warming:
-                # 后台预热中: 返回 None (缓存不覆盖), 调用方各自走慢路径;
-                # 否则请求线程会与预热线程并发重复 300 天全量重算
-                # (同 get_enriched_latest 的守卫语义)。
-                return None
-            self._refresh_enriched()
+            # 预热中或刚发起预热都返回 None (缓存不覆盖), 调用方各自走慢路径。
+            if not self._enriched_warming:
+                self._start_enriched_warmup()
+            return None
         cache = self._enriched_history_cache
         data_dir = getattr(getattr(self, "store", None), "data_dir", None)
         if data_dir is not None:
