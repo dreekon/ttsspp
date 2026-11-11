@@ -48,6 +48,38 @@ def test_symbol_loss_is_regression(tmp_path):
     assert "减少" in audit.format_audit([d])
 
 
+def test_stream_named_partition_is_not_read_as_empty(tmp_path):
+    """流式落盘 (part-stream-0.parquet) 的分区不得被当成空分区。
+
+    回归: 2026-11-10 的 kline_daily 只落了 part-stream-0.parquet, 审计只认
+    part.parquet → 读到 0 行 → 误报「较前一交易日少 5573 只」→ enriched 缓存
+    整晚 fail-closed, 接口 409。
+    """
+    syms = [f"{510000 + i:06d}.SH" for i in range(10)]
+    _write(tmp_path, "kline_daily", D1, syms)
+    part = tmp_path / "kline_daily" / f"date={D2}"
+    part.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"symbol": syms, "date": [D2] * len(syms)}).write_parquet(
+        part / "part-stream-0.parquet"
+    )
+
+    d = audit.diff_day(tmp_path, "kline_daily", D2, D1)
+    assert d.rows == len(syms)
+    assert d.lost == []
+    assert audit.is_regression(d) is False
+
+
+def test_stream_and_part_files_are_read_together(tmp_path):
+    """同一分区同时存在 part.parquet 与 part-stream-*.parquet 时合并读取。"""
+    part = tmp_path / "kline_daily" / f"date={D2}"
+    part.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"symbol": ["600000.SH"], "date": [D2]}).write_parquet(part / "part.parquet")
+    pl.DataFrame({"symbol": ["600001.SH"], "date": [D2]}).write_parquet(part / "part-stream-0.parquet")
+
+    syms, _ = audit.partition_symbols(part.glob("part*.parquet"))
+    assert sorted(syms) == ["600000.SH", "600001.SH"]
+
+
 def test_small_churn_is_tolerated(tmp_path):
     """退市/换标带来的零星减少不该天天报警。"""
     syms = [f"{510000 + i:06d}.SH" for i in range(100)]

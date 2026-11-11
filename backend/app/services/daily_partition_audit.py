@@ -35,6 +35,8 @@ from pathlib import Path
 
 import polars as pl
 
+from app.tickflow.repository import partition_parquets
+
 logger = logging.getLogger(__name__)
 
 # 允许的"品种减少"绝对数量。同一交易日两源并存时, 极少数标的可能因停牌/退市
@@ -93,8 +95,15 @@ class DayDiff:
         }
 
 
-def _partition_path(data_dir: Path, table: str, day: str) -> Path:
-    return Path(data_dir) / table / f"date={day}" / "part.parquet"
+def _partition_files(data_dir: Path, table: str, day: str) -> list[Path]:
+    """单日分区的全部数据文件 (兼容流式落盘命名)。
+
+    只认 `part.parquet` 会把「首次写入仍是 part-stream-{i}.parquet」的分区
+    当成空分区: 2026-11-10 的 `kline_daily` 正是这种布局, 审计读到 0 行后
+    误报「较前一交易日少 5573 只」, 进而把 enriched 缓存整晚钉在 fail-closed
+    (接口 409)。仓库其余读取点已统一走 `partition_parquets`, 审计侧同口径。
+    """
+    return partition_parquets(Path(data_dir) / table / f"date={day}")
 
 
 def list_partition_days(data_dir: Path, table: str) -> list[str]:
@@ -105,17 +114,20 @@ def list_partition_days(data_dir: Path, table: str) -> list[str]:
     return sorted(p.name.split("=", 1)[1] for p in base.glob("date=*") if p.is_dir())
 
 
-def partition_symbols(path: Path) -> tuple[list[str], bool]:
+def partition_symbols(path: Path | list[Path]) -> tuple[list[str], bool]:
     """读单个分区的 (symbol 列表, 是否有 source 列)。
 
+    path 可以是分区目录内的单个文件, 也可以是多文件列表 (流式落盘)。
     分区不存在或读不动 → ([], False)。只读 symbol 列, 大分区也很快。
     """
-    if not path.exists():
+    files = [path] if isinstance(path, Path) else list(path)
+    files = [p for p in files if p.exists()]
+    if not files:
         return [], False
     try:
-        df = pl.read_parquet(path)
+        df = pl.read_parquet(files)
     except Exception as e:  # noqa: BLE001 — 审计不能因为单个坏分区中断
-        logger.warning("审计读取失败 %s: %s", path, e)
+        logger.warning("审计读取失败 %s: %s", files, e)
         return [], False
     if "symbol" not in df.columns:
         return [], "source" in df.columns
@@ -124,11 +136,11 @@ def partition_symbols(path: Path) -> tuple[list[str], bool]:
 
 def diff_day(data_dir: Path, table: str, day: str, prev_day: str | None) -> DayDiff:
     """当日分区 vs 前一交易日分区的品种差集。"""
-    cur, cur_has_src = partition_symbols(_partition_path(data_dir, table, day))
+    cur, cur_has_src = partition_symbols(_partition_files(data_dir, table, day))
     if prev_day is None:
         return DayDiff(table=table, day=day, rows=len(cur), prev_day=None,
                        prev_rows=0, has_source_col=cur_has_src)
-    prev, _ = partition_symbols(_partition_path(data_dir, table, prev_day))
+    prev, _ = partition_symbols(_partition_files(data_dir, table, prev_day))
     cur_set, prev_set = set(cur), set(prev)
     return DayDiff(
         table=table,
