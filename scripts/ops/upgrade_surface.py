@@ -211,13 +211,22 @@ def audit(manifest: dict, baseline: str) -> dict:
         if not (ROOT / path).exists():
             failures.append(f"清单登记的新增模块不存在: {path}")
 
+    # baseline 是「上一次升级落地的上游 tag」，HEAD 在它之后有本地二开提交是常态，
+    # 所以「HEAD != baseline」本身不是问题。真正该提醒的是**基线落后于上游**：
+    # baseline 不在 HEAD 的祖先链上，说明清单基线已被改写/不是这个分支的历史。
     head = _git("rev-parse", "HEAD").strip()
     declared = str((manifest.get("baseline") or {}).get("commit", ""))
-    if declared and head != declared:
-        warnings.append(
-            f"当前 HEAD {head[:12]} != 清单 baseline {declared[:12]}；"
-            "升级完成后请更新 baseline 并重跑本脚本"
-        )
+    if declared and declared != head:
+        declared_on_branch = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", declared, head],
+            cwd=ROOT,
+            capture_output=True,
+        ).returncode == 0
+        if not declared_on_branch:
+            warnings.append(
+                f"清单 baseline {declared[:12]} 不在 HEAD {head[:12]} 的祖先链上；"
+                "要么清单基线写错了，要么换了分支，请核对后再升级"
+            )
 
     return {
         "baseline": baseline,

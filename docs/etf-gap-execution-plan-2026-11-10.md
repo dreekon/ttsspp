@@ -14,8 +14,21 @@
 | T3 只读覆盖审计 | 已建 | `scripts/ops/audit_etf_daily_coverage.py` |
 | T4 补数脚本 | 已建，dry-run 通过 | `scripts/ops/backfill_etf_daily_from_tdx.py` |
 | T4b 口径对拍 | 已建，实测 0 不一致 | `scripts/ops/verify_etf_gap_fill.py` |
-| T4 实际写盘 | **待批准** | 1085 行 |
-| T5 enriched 重算 | 待做 | — |
+| T4 实际写盘 | **已执行（2026-11-10 13:22 后）** | 1,085 行 / 36 个交易日，`source='tdx'` |
+| T5 enriched 重算 | **已完成** | `kline_etf_enriched` 与 daily 行数一致（10-08: 2148 = 2148） |
+
+> **2026-11-11 实测复核**（不是转述）：`kline_etf_daily` 在 2026-09-01~11-09 区间内
+> `source == "tdx"` 的行共 **1,085 行 / 36 天**，与本文的补数计划逐行对上；
+> 最近一次覆盖审计 `data/integrity_state/etf_coverage/after3.json`
+> （2026-11-10 13:22 生成）`real_gap_rows = 0`，`totals` 只剩 `no_trade: 3784`。
+> 也就是说第 8 步的验收标准「`real_gap` 从 1085 降到 0」**已经达成**，
+> 本文后续章节保留为**复现手册**（下次再出现同类缺口照此执行），不再是待办。
+>
+> **2026-11-12 补正 —— 本文第 7 步有盲区**：第 7 步只重算 `kline_etf_enriched`，
+> **没有覆盖 `kline_etf_daily_ext`**。实测 ext 侧 508/180 缺 **1,858 行 / 23 天**，
+> 另有 2026-10-22 / 10-23 / 11-02 三天**整日没有 ext 分区**。
+> 下次执行同类补数时，第 7 步之后必须加一步「ext 补齐 + 校验键重合」。
+> 详见 `docs/etf-daily-gap-todo-2026-11-10.md` 的 T6.1~T6.3。
 
 回归基线：`65 passed`（`test_etf_daily_aggregate` / `test_gtimg_minute_volume_unit` / `test_intraday_persist_etf` / `test_data_integrity`）。
 
@@ -201,6 +214,37 @@ backend/.venv/bin/python scripts/ops/recompute_etf_enriched.py --dates 2026-10-0
 ```
 
 通过标准：每天 >= 2080 只，且 508/180 各有 80 只。
+
+### 7.1 补齐 `kline_etf_daily_ext`（2026-11-12 新增，之前漏了）
+
+`kline_etf_enriched` 只是行情聚合，**不含 ext 字段**。ext 是另一张表、另一个写入方
+（`axdata_daily_ext.export_day` 或 `lgdb_daily_ext_backfill`），补完日K 不会自动补它。
+
+补完日K 后必须核对键重合：
+
+```python
+# 只读校验：ext 里有没有整行缺
+import duckdb
+c = duckdb.connect()
+for d in ("2026-10-08", "2026-10-27", "2026-11-05", "2026-11-06", "2026-11-09"):
+    q = f"""
+    with d as (select distinct symbol from read_parquet('data/kline_etf_daily/date={d}/*.parquet')),
+         e as (select distinct symbol from read_parquet('data/kline_etf_daily_ext/date={d}/*.parquet', union_by_name=true))
+    select count(*) from d where d.symbol not in (select symbol from e)
+    """
+    print(d, c.execute(q).fetchone()[0])
+```
+
+通过标准：每天都是 `0`。当前（2026-11-12）实测：10-08 缺 80、10-27 缺 80、
+11-05 / 11-06 / 11-09 各缺 80 —— **T4 补进去的 508/180 在 ext 里一行都没有**。
+
+三个必须一起处理的已知形态（细节见 todo 文档 T6.1~T6.3）：
+
+| 形态 | 表现 | 处置 |
+| :--- | :--- | :--- |
+| 整行缺 | 日K 有、ext 无 | LGDB 源端没有这批品种，**不要用昨收伪造**；要么接受并登记，要么找第二源 |
+| 整日缺分区 | 10-22 / 10-23 / 11-02 两张 ext 表都没目录 | axdata `daily` 当天有全量行，可直接 `export_day` 回补 |
+| 越界行 | ext 有 `axdata:tdx` 行、日K 没有 | 写侧应加「必须与当日日K键重合」的过滤，否则 `ext_symbol_boundary` 永远判红 |
 
 ## 8. 第七步：验收
 

@@ -120,6 +120,21 @@ core_patches:
   - backend/tests/test_factor_snapshot_retry.py
   - backend/tests/test_pipeline_capacity.py
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
+- path: backend/app/factors/ext_factors.py
+  level: L3
+  purpose: >-
+    扩展因子按分区读盘时用 `partition_parquets()` / `partition_signature()`，兼容上游流式落盘的
+    `part-stream-*.parquet`；市场级表（无 `symbol` 列）在 `attach_ext_columns` 里直接跳过。
+  patch_points:
+  - _timeseries_signature
+  - _timeseries_frame
+  - attach_ext_columns
+  tests:
+  - backend/tests/test_ext_factors.py
+  upgrade_action: >-
+    分区读取保留 `partition_parquets()`（别退回 `d / "part.parquet"`，那会把只落了 stream
+    文件的分区当成不存在）；`market_level` 的 continue 是抑制日志爆炸（2026-11-10 单日 11,339
+    次 WARNING），上游若自己处理了市场级表就可以删。
 - path: backend/app/data_providers/custom/loader.py
   level: L3
   purpose: D14/D15：行情数据集在显式 on 模式下切到读模型地址，旁路表保持原 URL。
@@ -131,6 +146,21 @@ core_patches:
   - backend/tests/test_custom_minute_config.py
   - backend/tests/test_config_store_atomic_write.py
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
+- path: backend/app/data_providers/minute_normalizer.py
+  level: L3
+  purpose: >-
+    `CANONICAL_MINUTE_COLS` 补 `source`，并在归一函数里把 `source`（入参，不是上游帧的列）
+    落成实体列再裁剪。少了这步，末尾的 `df.select(keep)` 会把 source 裁掉、落盘层再补 null，
+    导致自定义源分钟行 source 恒为 null（2026-11-09 全分区 source 为空即此故）。
+  patch_points:
+  - CANONICAL_MINUTE_COLS
+  - _normalize_minute
+  tests:
+  - backend/tests/test_minute_provider_stream.py
+  - backend/tests/test_minute_timezone_contract.py
+  upgrade_action: >-
+    上游若也把 `source` 纳入规范列，删本地补丁、只保留 `_normalize_minute` 里的「入参落列」
+    —— 那是入参语义，不是列清单问题。
 - path: backend/app/data_providers/custom/provider.py
   level: L3
   purpose: 分钟K规范列顺序、空池快速返回、ETF 分钟窗口放开。
@@ -159,9 +189,13 @@ core_patches:
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
 - path: backend/app/jobs/daily_pipeline.py
   level: L3
-  purpose: 日更 Step 0 known-gaps 修补、盘后补跑 day_override、调度重试与一次性 job。
+  purpose: >-
+    日更历史缺口修补（**后置到当日日K同步之后、尽力而为**）、ETF 日K缺口驱动续传、
+    盘后补跑 day_override + 连续未就绪熔断、08:00 告警报「最近一个未就绪交易日」、
+    状态登记下沉进 run_now、调度重试与一次性 job。
   patch_points:
   - _invalidate
+  - _etf_daily_sync_start
   - run_now
   - _index_chunk
   - _etf_chunk
@@ -171,12 +205,24 @@ core_patches:
   - progress
   - _scheduled_pipeline_task
   - _record_state
+  - _pipeline_with_state
   - _pipeline_then_refresh
+  - _pipeline_retry
+  - _pipeline_ready_alert
   - _depth_finalize
   tests:
   - backend/tests/test_daily_pipeline_retry_target.py
+  - backend/tests/test_etf_daily_sync_start.py
+  - backend/tests/test_pipeline_state.py
   - backend/tests/test_data_integrity.py
-  upgrade_action: 上游若重排 Step 0，必须保留 repair_known_data + assert_usable 的顺序。
+  upgrade_action: >-
+    三条不可丢的语义（不是位置）：①历史缺口修补必须在**当日日K同步之后**且用 try 包住，
+    失败只 WARN 并计入 result["repair_failures"]，绝不进 stage_errors —— 上游把它放回
+    Step 0 或去掉 try，就会复现 2026-11-10「历史补不回来 → 今天也没跑」；
+    ②状态登记在 `run_now` 内部完成，上游若把 `run_now` 拆成多个入口，每个入口都要调
+    `_record_state`（`_run_tracked` 上**不要**恢复 `on_result` 钩子，手动/修补路径不走那里）；
+    ③`_etf_daily_sync_start` 的起点只能是「缺口续传」，不能退回
+    `min(earliest_point, today-365)` —— 那会每晚重拉 22 年（57 分钟/晚）。
 - path: backend/app/main.py
   level: L3
   purpose: 挂载 s10_premium/moneyflow/trades 路由；默认把 httpx/httpcore 降到 WARNING 防日志爆炸。
@@ -442,6 +488,26 @@ core_patches:
   - backend/tests/test_auto_mining.py
   - backend/tests/test_mining_manager.py
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
+- path: backend/app/services/minute_gaps.py
+  level: L3
+  purpose: >-
+    分钟缺口体检的分区枚举改为 `_partition_files()`：canonical + 可选 live（同日 canonical 优先），
+    并用 `part*.parquet` 而不是 `date=*/part.parquet`。只扫 canonical 会让盘中体检看不到今天。
+  patch_points:
+  - _partition_files
+  - scan_minute_gaps
+  tests:
+  - backend/tests/test_minute_gaps.py
+  upgrade_action: >-
+    `include_live` 默认 False 是给回测/回放用的（只读已发布数据），别改成默认 True；
+    枚举保持 `part*.parquet`，上游若统一了分区文件命名再简化。
+- path: backend/app/services/mining_preflight.py
+  level: L3
+  purpose: 挖掘前置的 enriched 分区存在性改用 `partition_has_data()`，兼容流式落盘命名。
+  patch_points:
+  - enriched_partition_dates
+  tests: []
+  upgrade_action: 保持走 `partition_has_data()`；退回 `(partition / "part.parquet").is_file()` 会把只有 stream 文件的分区判成不存在。
 - path: backend/app/services/minute_adjust.py
   level: L3
   purpose: 分钟复权迁移替换分区时复用分钟分区锁并声明 canonical owner。
@@ -518,6 +584,24 @@ core_patches:
   - writer
   tests: []
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
+- path: backend/app/services/screener.py
+  level: L3
+  purpose: 盘中选股的分钟取数带 `include_live=True`（canonical 当日未发布时由 live 分区补缺）。
+  patch_points:
+  - _minute_frame
+  tests:
+  - backend/tests/test_canonical_live_layering.py
+  upgrade_action: 回测/回放路径必须保持默认 `include_live=False`；只有盘中选股这一个入口能读 live。
+- path: backend/app/services/screener_work.py
+  level: L3
+  purpose: >-
+    分钟周期的缓存签名与读取路径同口径（canonical 优先、live 补缺），并给指数返回空签名
+    （指数无本地分钟存储）。签名不随 live 滚动变化会让缓存键恒定、一直返回上一轮结果。
+  patch_points:
+  - source_version
+  tests:
+  - backend/tests/test_screener_cache_api.py
+  upgrade_action: 保持 `asset_type == "index"` 早返回；签名必须覆盖 live 分区，否则盘中缓存不失效。
 - path: backend/app/services/sector_rotation.py
   level: L3
   purpose: 板块资金流与 ext 读取原语同口径取每标的最后一行。
@@ -883,7 +967,11 @@ new_modules:
   wired_into: []
 - path: backend/app/services/known_gaps.py
   kind: runtime
-  purpose: known-gaps.yaml 的读取与匹配（table/kind/date/symbol/prefix）。
+  purpose: >-
+    known-gaps.yaml 的读取与匹配（table 精确 / kind 必填 / since·until 含端点 /
+    symbols·symbol_prefixes 全部命中才豁免）。`until` 的推导顺序是
+    `gap_effective_until` → `until` → `review_by` → 单日(`since`)，**不提供无限开区间**：
+    一条缺口必须有到期日，否则会永久豁免掉新的同类故障。
   wired_into:
   - backend/app/services/data_integrity.py
   - backend/app/services/daily_health.py
@@ -919,8 +1007,14 @@ new_modules:
   wired_into: []
 - path: backend/app/services/pipeline_state.py
   kind: runtime
-  purpose: ETF 覆盖审计（1% 容差）、缺失摘要、分母口径；日更就绪判定不再只看股票 enriched。
-  wired_into: []
+  purpose: >-
+    日更就绪状态（`data/pipeline_state/<day>.json`）：core_ready/ext_ready 判据、ETF 覆盖审计
+    （1% 容差）、缺失摘要；连续未就绪熔断（`RETRY_MAX_CONSECUTIVE_FAILURES` / `consecutive_failures`
+    / `claim_escalation`）；`last_unready_trading_day`（08:00 告警报上一交易日而非今天）。
+    分区读取一律 glob `part*.parquet`，不拼死 `part.parquet` —— 首写分区会落在
+    `part-stream-{i}.parquet` 上，拼字面量会把「盘上已有数据」读成 0 行。
+  wired_into:
+  - backend/app/jobs/daily_pipeline.py
 - path: backend/app/services/read_model.py
   kind: runtime
   purpose: 读模型地址切换（apply_to_config），供自定义源显式 on 模式使用。

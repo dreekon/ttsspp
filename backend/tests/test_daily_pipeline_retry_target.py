@@ -29,13 +29,20 @@ def test_pipeline_job_accepts_optional_day_override(monkeypatch, tmp_path):
     两种调用形态必须都成立:
     - cron 任务: APScheduler 直接调, 0 个位置参数;
     - 补跑任务: `_pipeline_retry` 传目标交易日, 1 个位置参数。
+
+    另外断言「补跑哪天 / 谁触发的」能一路传到 `run_now`（这里用 `fake_pipeline`
+    代表它）—— 2026-11-10 的事故是这条链路只在调度路径的 `on_result` 上存在,
+    `/api/pipeline/run` 和 `repair_daily` 直接调 run_now 就完全没有状态留痕。
     """
     from app.market_time import cn_today
 
     calls = []
 
-    def fake_task(pipeline_fn, *, on_result=None):
-        on_result("RESULT")
+    def fake_pipeline(*, on_progress=None, state_day=None, trigger="cron"):
+        # run_now 现在自己登记状态, 所以这里模拟它记一次
+        from app.services.pipeline_state import record_attempt
+
+        record_attempt(tmp_path, state_day or cn_today(), "RESULT", trigger=trigger)
         return "ran"
 
     class _Store:
@@ -44,19 +51,43 @@ def test_pipeline_job_accepts_optional_day_override(monkeypatch, tmp_path):
     class _Repo:
         store = _Store()
 
+    def fake_task(pipeline_fn, *, state_day=None, trigger="cron"):
+        return pipeline_fn(state_day=state_day, trigger=trigger)
+
     monkeypatch.setattr(
         "app.services.pipeline_state.record_attempt",
         lambda data_dir, day, result, trigger: calls.append((day, trigger, result)),
     )
 
     cron_job = daily_pipeline._pipeline_with_state(
-        fake_task, lambda: None, _Repo(), "cron"
+        fake_task, fake_pipeline, _Repo(), "cron"
     )
     assert cron_job() == "ran"  # 0 参形态
     assert calls[-1] == (cn_today(), "cron", "RESULT")
 
     retry_job = daily_pipeline._pipeline_with_state(
-        fake_task, lambda: None, _Repo(), "retry"
+        fake_task, fake_pipeline, _Repo(), "retry"
     )
     assert retry_job(date(2026, 11, 5)) == "ran"  # 1 参形态
     assert calls[-1] == (date(2026, 11, 5), "retry", "RESULT")
+
+
+def test_scheduled_task_forwards_state_day_and_trigger(monkeypatch):
+    """`_scheduled_pipeline_task` 必须把补跑日/触发来源透传到 pipeline_fn。"""
+    seen = {}
+
+    def fake_pipeline(*, on_progress=None, state_day=None, trigger="cron"):
+        seen["state_day"] = state_day
+        seen["trigger"] = trigger
+        return {}
+
+    monkeypatch.setattr(
+        daily_pipeline, "_run_tracked",
+        lambda fn, label, **kwargs: (fn(**kwargs), True)[1],
+    )
+    monkeypatch.setattr("app.services.mining_schedule.run_weekly_mining", lambda s: None)
+
+    daily_pipeline._scheduled_pipeline_task(
+        fake_pipeline, state_day=date(2026, 11, 5), trigger="retry",
+    )
+    assert seen == {"state_day": date(2026, 11, 5), "trigger": "retry"}

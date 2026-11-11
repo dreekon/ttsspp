@@ -81,7 +81,34 @@ def _key(entry: dict):
     return entry["asset_type"], entry["day"], entry["symbol"]
 
 
+def _closed_day_keys(root: Path, entries: list[dict]) -> set[tuple]:
+    """状态里落在权威日历休市日的条目。
+
+    2026-05-04/05 的股票/ETF `missing` 就是这类条目: 指数表混有港股指数,
+    它们在 A 股劳动节仍有行情, 旧扫描把该分区当成「当天开市」的证据,
+    于是登记了永远补不回来的缺口并锁死计算。日历明确休市时必须丢弃,
+    不能只靠修补队列反复取数。
+    """
+    from app.services.data_integrity import _scan_calendar
+
+    # 与自检共用同一日历口径 (fuyao → 本地 parquet, 按 stat 缓存),
+    # 避免「扫描说不开市、状态清理却认为开市」这类分叉。
+    calendar = _scan_calendar(Path(root))
+    if not calendar:
+        return set()
+    lo, hi = min(calendar), max(calendar)
+    closed = set()
+    for entry in entries:
+        day = date.fromisoformat(entry["day"])
+        if lo <= day <= hi and day not in calendar:
+            closed.add(_key(entry))
+    return closed
+
+
 def _save(root: Path, old: dict, entries: list[dict]) -> None:
+    closed = _closed_day_keys(root, entries)
+    if closed:
+        entries = [e for e in entries if _key(e) not in closed]
     entries.sort(key=lambda e: (e["asset_type"], e["day"], e["symbol"] or ""))
     if entries == old["entries"]:
         return
@@ -298,7 +325,7 @@ def prune_stale_state(
     stale_days: int = 7,
     dry_run: bool = False,
 ) -> dict:
-    """一次性清理存量状态：accepted 缺口 + 过期 symbol_regression。
+    """一次性清理存量状态：accepted 缺口 + 过期 symbol_regression + 休市日条目。
 
     `dry_run=True` 只返回统计，不写盘。真正写盘前会保留一份
     `daily_integrity_state.json.bak-<时间>` 备份。
@@ -310,6 +337,15 @@ def prune_stale_state(
         kept, stats = _prune_entries(
             old["entries"], today=today, stale_days=stale_days, gaps=gaps,
         )
+        closed = _closed_day_keys(root, kept)
+        if closed:
+            stats["closed"] = len(closed)
+            stats["closed_sample"] = [
+                {"asset_type": e["asset_type"], "day": e["day"], "symbol": e["symbol"],
+                 "kind": e["kind"], "reason": "closed"}
+                for e in kept if _key(e) in closed
+            ][:20]
+            kept = [e for e in kept if _key(e) not in closed]
         result = {
             "before": len(old["entries"]),
             "after": len(kept),

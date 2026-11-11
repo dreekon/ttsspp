@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -112,3 +113,36 @@ def test_real_raw_issue_still_blocks(tmp_path):
     _write(tmp_path, [_entry(kind="snapshot")])
     with pytest.raises(daily_health.DailyIntegrityError):
         daily_health.assert_usable(tmp_path, "etf")
+
+
+def test_state_entries_on_closed_days_are_dropped(tmp_path, monkeypatch):
+    """日历确认休市日的存量 missing 必须自愈, 否则修补队列永远修不完。
+
+    2026-05-04/05 劳动节的股票/ETF missing 来自「指数表有港股指数分区」的
+    误判; 数据源不可能返回这两天, 只能靠日历判定丢弃。
+    """
+    import polars as pl
+
+    import app.data_providers
+    from app.services import data_integrity as di
+
+    fake = SimpleNamespace(is_custom_provider=lambda name: False)
+    monkeypatch.setattr(app.data_providers, "custom", fake)
+    di._CAL = (0.0, None)
+    calendar_dir = tmp_path / "trading_calendar"
+    calendar_dir.mkdir()
+    pl.DataFrame({
+        "date": [date(2026, 4, 30), date(2026, 5, 6)],
+        "is_open": [True, True],
+    }).write_parquet(calendar_dir / "all.parquet")
+
+    _write(tmp_path, [
+        _entry(asset_type="stock", symbol=None, day="2026-05-04", kind="missing"),
+        _entry(asset_type="stock", symbol=None, day="2026-05-06", kind="missing"),
+    ])
+
+    daily_health.record_scan(
+        tmp_path, [], assets=["stock"], start=date(2026, 5, 1), end=date(2026, 5, 7),
+        today=date(2026, 11, 10),
+    )
+    assert [e["day"] for e in daily_health.snapshot(tmp_path)["entries"]] == ["2026-05-06"]

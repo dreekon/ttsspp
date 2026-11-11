@@ -267,3 +267,124 @@ def test_missing_summary_ok_when_etf_complete(tmp_path):
     _write_enriched(tmp_path, DAY, 5570)
     ps.record_attempt(tmp_path, DAY, _result(), trigger="cron")
     assert ps.missing_summary(tmp_path, DAY) == []
+
+
+# ---- 熔断与告警口径 (0-2) ------------------------------------------------
+# 2026-11-10 那一夜: 20:00~07:00 每小时一轮, 共 10 轮失败, 每轮都真跑完整条
+# 管道(75 分钟), 没有任何机制在连续失败后停手, 也没有告警升级。
+
+def test_consecutive_failures_counts_only_trailing_streak(tmp_path):
+    """中间成功过一次就清零 —— 「19:00 没就绪 → 20:00 补跑成功」不算 2 次失败。"""
+    _write_enriched(tmp_path, DAY, 0)  # 空分区 → 未就绪
+    ps.record_attempt(tmp_path, DAY, _result(), trigger="cron")
+    assert ps.consecutive_failures(tmp_path, DAY) == 1
+
+    _write_enriched(tmp_path, DAY, 5570)
+    ps.record_attempt(tmp_path, DAY, _result(), trigger="retry")
+    assert ps.consecutive_failures(tmp_path, DAY) == 0
+
+
+def test_consecutive_failures_reaches_breaker_threshold(tmp_path):
+    _write_enriched(tmp_path, DAY, 0)
+    for _ in range(ps.RETRY_MAX_CONSECUTIVE_FAILURES):
+        ps.record_attempt(tmp_path, DAY, _result(), trigger="retry")
+    assert ps.consecutive_failures(tmp_path, DAY) == ps.RETRY_MAX_CONSECUTIVE_FAILURES
+
+
+def test_consecutive_failures_without_state_is_zero(tmp_path):
+    """从没跑过 ≠ 连续失败。没状态时该由重试去跑一次, 不该直接熔断。"""
+    assert ps.consecutive_failures(tmp_path, DAY) == 0
+
+
+def test_claim_escalation_only_once(tmp_path):
+    """每小时都会撞到熔断, 但告警只能推一次; 标记落在状态文件里, 重启也不重推。"""
+    _write_enriched(tmp_path, DAY, 0)
+    ps.record_attempt(tmp_path, DAY, _result(), trigger="retry")
+    assert ps.claim_escalation(tmp_path, DAY) is True
+    assert ps.claim_escalation(tmp_path, DAY) is False
+    # 标记不污染 attempts
+    assert len(ps.load_state(tmp_path, DAY)["attempts"]) == 1
+
+
+def _write_calendar(data_dir, days: list[date]) -> None:
+    path = data_dir / "trading_calendar" / "all.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "date": days,
+            "is_open": [True] * len(days),
+            "source": ["test"] * len(days),
+            "updated_at": [None] * len(days),
+        }
+    ).write_parquet(path)
+
+
+def test_last_unready_trading_day_reports_yesterday_not_today(tmp_path):
+    """08:00 该报 11-10 未就绪, 不该报「11-11 完全没有运行记录」。
+
+    2026-11-11 08:00 的真实告警是「2026-11-11 管道完全没有运行记录;
+    ETF 日K (2026-11-11 分区不存在)」—— 而 11-11 当天 19:00 才该跑,
+    08:00 当然没有记录。告警把「昨天的失败」报成了「今天的缺席」。
+    """
+    from app.services import trading_calendar
+
+    yesterday, today = date(2026, 11, 10), date(2026, 11, 11)
+    _write_calendar(tmp_path, [date(2026, 11, 6), yesterday, today])
+    trading_calendar.load(tmp_path, force=True)
+
+    _write_enriched(tmp_path, yesterday, 0)  # 11-10 未就绪
+    ps.record_attempt(tmp_path, yesterday, _result(), trigger="retry")
+
+    assert ps.last_unready_trading_day(tmp_path, today) == yesterday
+
+
+def test_last_unready_trading_day_none_when_all_ready(tmp_path):
+    from app.services import trading_calendar
+
+    yesterday, today = date(2026, 11, 10), date(2026, 11, 11)
+    _write_calendar(tmp_path, [yesterday, today])
+    trading_calendar.load(tmp_path, force=True)
+
+    _write_enriched(tmp_path, yesterday, 5570)
+    ps.record_attempt(tmp_path, yesterday, _result(), trigger="cron")
+
+    assert ps.last_unready_trading_day(tmp_path, today) is None
+
+
+def test_last_unready_trading_day_skips_non_trading_days(tmp_path):
+    """周末不该被当成「未就绪的交易日」报出来。"""
+    from app.services import trading_calendar
+
+    friday, saturday, sunday = date(2026, 11, 6), date(2026, 11, 7), date(2026, 11, 8)
+    _write_calendar(tmp_path, [friday])
+    trading_calendar.load(tmp_path, force=True)
+
+    _write_enriched(tmp_path, friday, 5570)
+    ps.record_attempt(tmp_path, friday, _result(), trigger="cron")
+
+    assert ps.last_unready_trading_day(tmp_path, sunday) is None
+
+
+def test_enriched_rows_counts_stream_only_partition(tmp_path):
+    """分区首写落在 `part-stream-{i}.parquet` 时, 就绪判定必须仍然看到数据。
+
+    2026-11-10 那一夜的直接机制: 23:23 那轮把 11-10 的数据写成了
+    `part-stream-0.parquet`, 而 `enriched_rows_for` 只读 `part.parquet`,
+    读到 0 行 → core_ready=False → 凌晨 8 轮重试全部判「未就绪」并真跑了一遍
+    完整管道(每轮 75 分钟)。数据一直在盘上, 只是名字不对。
+    """
+    day_dir = tmp_path / "kline_daily_enriched" / f"date={DAY.isoformat()}"
+    day_dir.mkdir(parents=True)
+    pl.DataFrame(
+        {"symbol": [f"{i:06d}.SZ" for i in range(5570)], "quote_ts": [None] * 5570}
+    ).write_parquet(day_dir / "part-stream-0.parquet")
+
+    assert ps.enriched_rows_for(tmp_path, DAY) == 5570
+    assert ps.compute_readiness(_result(), tmp_path, DAY)["core_ready"] is True
+    assert ps.close_basis_ratio(tmp_path, DAY) == 0.0
+
+
+def test_enriched_rows_ignores_empty_directory(tmp_path):
+    (tmp_path / "kline_daily_enriched" / f"date={DAY.isoformat()}").mkdir(parents=True)
+    assert ps.enriched_rows_for(tmp_path, DAY) == 0
+    assert ps.close_basis_ratio(tmp_path, DAY) is None

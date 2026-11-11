@@ -8,10 +8,10 @@
 > **关联文档：**
 > [`data-contract-health-handoff-2026-11-06.md`](data-contract-health-handoff-2026-11-06.md)、
 > [`todo-priority-2026-11-06.md`](todo-priority-2026-11-06.md)、
-> [`data-structure.md`](data-structure.md)、
-> [`data-dictionary.md`](data-dictionary.md)、
-> [`data-source-landing-map.md`](data-source-landing-map.md)、
-> [`data-consumption-map.md`](data-consumption-map.md)。
+> [`data-structure.md`](../data-structure.md)、
+> [`data-dictionary.md`](../data-dictionary.md)、
+> [`data-source-landing-map.md`](../data-source-landing-map.md)、
+> [`data-consumption-map.md`](../data-consumption-map.md)。
 
 ## 施工状态（2026-11-07）
 

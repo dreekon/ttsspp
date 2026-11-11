@@ -122,7 +122,7 @@
 | X3 | 财务三表要不要接？ | 接了还要再做一层 T0xx → 五表派生指标映射（独立工作量），建议单独立项 |
 | X4 | 资金流：eltdx `money_flow.daily` 主净额能否替代现在 `api/moneyflow.py` 走的 LGDB 桥 3021？ | 待用户定 |
 | X5 | LGDB mydb：改成「ext_data 落 Parquet + 可选只读镜像过去」是否同意？ | 待用户定 |
-| X6 | **AxData（`electkismet/AxData`）要不要接、接哪几个域？** 实测：256 接口 / 8 源，纯 Python，代码 Apache-2.0（数据侧声明禁商用）。LGDB 空表的域（财务三表、分红、股本股东、公告、研报、龙虎榜/两融/北向）它都能补 | 见 [`docs/data-source-capability-matrix.md`](data-source-capability-matrix.md)。建议 P0 只接「LGDB 空表」的 6 个域，以 sidecar(8666) 方式部署，复用 eltdx 网关模式；**不替换 LGDB 全市场日更** |
+| X6 | **AxData（`electkismet/AxData`）要不要接、接哪几个域？** 实测：256 接口 / 8 源，纯 Python，代码 Apache-2.0（数据侧声明禁商用）。LGDB 空表的域（财务三表、分红、股本股东、公告、研报、龙虎榜/两融/北向）它都能补 | 见 [`docs/data-source-capability-matrix.md`](../data-source-capability-matrix.md)。建议 P0 只接「LGDB 空表」的 6 个域，以 sidecar(8666) 方式部署，复用 eltdx 网关模式；**不替换 LGDB 全市场日更** |
 
 ---
 

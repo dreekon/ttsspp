@@ -987,3 +987,29 @@ def test_scan_no_false_missing_when_etf_lags_over_holiday(tmp_path, monkeypatch)
     for day in (date(2026, 9, 22), date(2026, 9, 23), date(2026, 9, 24)):
         _write_daily_partition(tmp_path, "kline_etf_daily", day, None)
     assert scan_recent_integrity(tmp_path, today=date(2026, 9, 28)) == []
+
+
+def test_closed_day_partition_in_other_asset_is_not_a_candidate(tmp_path, monkeypatch):
+    """指数表里的港股指数在 A 股休市日仍有分区, 不能证明股票/ETF 当天该有日K。
+
+    2026-05-04/05 劳动节: kline_index_daily 有 000867.SH/000869.SH 两行,
+    旧逻辑把它们并入候选日 → 股票/ETF 被判 missing, 修补永远取不到数,
+    连续 daily_pipeline 失败并锁死计算 (2026-11-10 实证)。
+    """
+    calendar = {
+        date(2026, 4, 29), date(2026, 4, 30),
+        date(2026, 5, 6), date(2026, 5, 7),
+    }
+    _patch_fuyao_calendar(monkeypatch, calendar)
+    for table in ("kline_daily", "kline_etf_daily", "kline_index_daily"):
+        for day in calendar:
+            _write_daily_partition(tmp_path, table, day, None)
+    for day in (date(2026, 5, 4), date(2026, 5, 5)):
+        _write_daily_partition(
+            tmp_path, "kline_index_daily", day, None, symbols=("000867.SH", "000869.SH"),
+        )
+
+    issues = scan_recent_integrity(
+        tmp_path, today=date(2026, 5, 8), lookback_days=7, deep=True,
+    )
+    assert [i for i in issues if i.kind == "missing"] == []

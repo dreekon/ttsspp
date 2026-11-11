@@ -71,14 +71,23 @@ def _atomic_write_json(path: Path, value: dict[str, Any]) -> None:
 
 
 def enriched_rows_for(data_dir: Path, day: date) -> int:
-    """读某日 enriched 分区的行数, 分区不存在返回 0。"""
-    path = Path(data_dir) / "kline_daily_enriched" / f"date={day.isoformat()}" / "part.parquet"
-    if not path.exists():
+    """读某日 enriched 分区的行数, 分区不存在返回 0。
+
+    读**整个分区目录**, 不拼死 `part.parquet`。2026-11-10 那一夜就是被这个字面量
+    坑的: 数据 23:23 已经落盘, 但落在 `part-stream-0.parquet` 上, 这里读到 0 行 →
+    `core_ready=False` → 凌晨 8 轮重试全部判「未就绪」并真跑了一遍完整管道。
+    就绪判定读的是「盘上有没有数据」, 不是「有没有按我预期的名字命名」。
+    """
+    day_dir = Path(data_dir) / "kline_daily_enriched" / f"date={day.isoformat()}"
+    if not day_dir.is_dir():
+        return 0
+    files = sorted(p for p in day_dir.glob("part*.parquet") if p.is_file())
+    if not files:
         return 0
     try:
-        return int(pl.scan_parquet(path).select(pl.len()).collect().item())
+        return int(pl.scan_parquet(files).select(pl.len()).collect().item())
     except Exception as e:  # noqa: BLE001 — 读不动就当没有, 交由重试补
-        logger.warning("读 enriched 分区失败 %s: %s", path, e)
+        logger.warning("读 enriched 分区失败 %s: %s", day_dir, e)
         return 0
 
 
@@ -115,11 +124,12 @@ def close_basis_ratio(data_dir: Path, day: date) -> float | None:
     实测参照: 2026-10-30 = 1.0 (5570 行全 15:00:07), 2026-11-02 = 1.0 (全 15:00:58),
     2026-11-03 盘中 = 0.0 (5569 行 quote_ts 全空)。
     """
-    path = Path(data_dir) / "kline_daily_enriched" / f"date={day.isoformat()}" / "part.parquet"
-    if not path.exists():
+    day_dir = Path(data_dir) / "kline_daily_enriched" / f"date={day.isoformat()}"
+    files = sorted(p for p in day_dir.glob("part*.parquet") if p.is_file()) if day_dir.is_dir() else []
+    if not files:
         return None
     try:
-        df = pl.scan_parquet(path).select(
+        df = pl.scan_parquet(files).select(
             pl.len().alias("total"),
             pl.col("quote_ts").drop_nulls().alias("ts"),
         ).collect()
@@ -133,7 +143,7 @@ def close_basis_ratio(data_dir: Path, day: date) -> float | None:
         after = sum(1 for v in ts if v is not None and v >= floor_ms)
         return round(after / total, 4)
     except Exception as e:  # noqa: BLE001
-        logger.warning("读 enriched quote_ts 失败 %s: %s", path, e)
+        logger.warning("读 enriched quote_ts 失败 %s: %s", day_dir, e)
         return None
 
 
@@ -279,6 +289,87 @@ def core_ready(data_dir: Path, day: date) -> bool:
     return bool(state.get("core_ready"))
 
 
+# 同一交易日连续多少轮未就绪就停止自动重试。
+# 2026-11-10 那一夜撞了 10 轮(20:00~07:00 每小时一次), 每轮都真跑完整条管道
+# (单轮 75 分钟), 日志里每轮一行 `ERROR scheduled daily_pipeline failed`,
+# 但**没有任何机制在看这个信号** —— 它一直撞到窗口结束。3 轮足够区分
+# 「源端数据晚了」和「管道坏了」: 前者通常在 1~2 轮内自愈。
+RETRY_MAX_CONSECUTIVE_FAILURES = 3
+
+
+def consecutive_failures(data_dir: Path, day: date) -> int:
+    """某交易日尾部连续「未就绪」的轮次数。
+
+    只看 attempts 的**尾部连续段**: 中间成功过一次就清零。这样「晚上 19:00 没就绪
+    → 20:00 补跑成功」不会被算成 2 次失败, 而 11-10 那种「每轮都跑完但每轮都
+    未就绪」会稳定累加。
+
+    注意判据是 `core_ready` 而不是「有没有抛异常」: 11-10 的 10 轮里有几轮是
+    抛了 PipelineStageError 的, 但更多轮是**跑完、没抛、只是数据不全**。
+    两种都该计入, 因为对下游来说结果一样 —— 拿不到当天的收盘数据。
+    """
+    state = load_state(data_dir, day)
+    if not state:
+        return 0
+    streak = 0
+    for attempt in reversed(list(state.get("attempts") or [])):
+        if attempt.get("core_ready"):
+            break
+        streak += 1
+    return streak
+
+
+def claim_escalation(data_dir: Path, day: date) -> bool:
+    """认领「这一天的熔断告警」; 返回 True 表示本次由调用方发出。
+
+    重试 job 每小时跑一次, 同一个故障不该推 10 条告警。标记写进状态文件而不是
+    放进程内变量: 服务重启后仍记得今天已经报过, 否则重启一次就重推一轮。
+    只写这一个键, 不动 attempts —— 熔断后不再产生新的运行记录。
+    """
+    path = _state_path(data_dir, day)
+    state: dict[str, Any] = {}
+    if path.exists():
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("pipeline_state 读取失败(升级告警标记): %s", e)
+            state = {}
+    if state.get("retry_escalated_at"):
+        return False
+    state["retry_escalated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    state.setdefault("date", day.isoformat())
+    _atomic_write_json(path, state)
+    return True
+
+
+def last_unready_trading_day(
+    data_dir: Path, today: date, *, lookback: int = 10,
+) -> date | None:
+    """从 `today` 的**上一交易日**往回找, 最近一个「未就绪」的交易日; 全就绪返回 None。
+
+    **08:00 的告警必须报这个, 不能报「今天」。** 2026-11-11 08:00 的真实情况是
+    11-10 的数据没到, 而 11-11 根本还没收盘 —— 旧文案报的是「2026-11-11 管道完全
+    没有运行记录; ETF 日K (2026-11-11 分区不存在)」, 看告警的人会去查一个当天还
+    没发生的事情, 根因(11-10)反而没被提到。同理凌晨重试补的也是上一交易日。
+
+    因此 `today` 本身**不参与判定**: 它的管道要到当天盘后才会跑, 早上没有状态
+    是正常形态, 不是「未就绪」。要判断今天, 用 `core_ready` 而不是这个函数。
+
+    只看最近 `lookback` 个交易日: 更早的日子即使缺数也已经过了处置窗口,
+    每天重复报旧账会让告警失去信噪比。
+    """
+    from app.services.trading_calendar import previous_trading_day
+
+    day = previous_trading_day(today, data_dir)
+    for _ in range(max(1, lookback)):
+        if day is None:
+            return None
+        if not core_ready(data_dir, day):
+            return day
+        day = previous_trading_day(day, data_dir)
+    return None
+
+
 def etf_coverage(data_dir: Path, day: date) -> dict[str, Any]:
     """当日 ETF 日K分区的品种覆盖情况。
 
@@ -299,8 +390,9 @@ def etf_coverage(data_dir: Path, day: date) -> dict[str, Any]:
     )
 
     days = [d for d in list_partition_days(data_dir, "kline_etf_daily") if d < day.isoformat()]
-    path = Path(data_dir) / "kline_etf_daily" / f"date={day.isoformat()}" / "part.parquet"
-    if not path.exists():
+    day_dir = Path(data_dir) / "kline_etf_daily" / f"date={day.isoformat()}"
+    # 同样不拼死 `part.parquet`: 首写分区会落在 `part-stream-{i}.parquet` 上。
+    if not (day_dir.is_dir() and any(day_dir.glob("part*.parquet"))):
         return {"available": False, "rows": 0, "prev_rows": 0,
                 "lost": 0, "ratio": 0.0, "ok": False}
     d = diff_day(data_dir, "kline_etf_daily", day.isoformat(), days[-1] if days else None)

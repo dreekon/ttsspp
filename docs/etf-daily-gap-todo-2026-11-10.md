@@ -194,6 +194,16 @@ delta = cum_amt - prev_amt if (prev_min is not None and cum_amt >= prev_amt) els
 
 ## 6. 待办清单
 
+> **2026-11-11 状态复核**（逐条实测，不转述）：T4 已 `--apply` 且 `T5` 已重算 ——
+> `kline_etf_daily` 在 09-01~11-09 有 **1,085 行 `source='tdx'`（36 天）**，
+> 与计划的 1085 行逐行对上；`after3.json` 的 `real_gap_rows = 0`。
+> 剩余未做项见各条目的勾选状态。
+>
+> **2026-11-12 补正**：日K 侧的 1,085 行是干净的（上面结论不变），但**ext 侧没跟上** ——
+> 同一天查 `kline_etf_daily_ext`，508/180 缺 **1,858 行 / 23 天**，另有 3 天整日缺 ext 分区、
+> 76 只 TDX 行越界写进 ext。T6 已按实测重写为 T6.1~T6.3。**「日K 补完了」不等于「ext 补完了」**，
+> 这是本轮最容易漏掉的一步。
+
 ### P0（阻断性，先做）
 
 - [x] **T1** 修 `_aggregate_minute_to_daily`：`amount` 改为只累加 `volume>0` 的行。
@@ -215,12 +225,53 @@ delta = cum_amt - prev_amt if (prev_min is not None and cum_amt >= prev_amt) els
       （默认 dry-run，`--apply` 才写）。已实测 dry-run：**1085 行全部可取**，
       TDX 无缺失数据。写入前 `volume=round()`、`amount=round(/1e4)*1e4`、
       `source='tdx'`、只补不存在键、先备份。
-      **待用户确认后才执行 `--apply`。**
-- [ ] **T5** 同步重算 `kline_etf_enriched`（`compute_enriched(hist, factors, instruments=None)`），
-      否则页面/回测读 enriched 仍缺。
-- [ ] **T6** `kline_etf_daily_ext` 的 `pre_close/ref_close/pct_chg/turnover`
-      这批 REIT/LOF 本来就是 NULL，TDX 也没有；补不到就如实留空并登记，
-      禁止用 `close` 反推。
+      2026-11-10 13:22 后已执行 `--apply`：**1,085 行 / 36 天已入库**（`source='tdx'`）。
+- [x] **T5** 同步重算 `kline_etf_enriched`（`compute_enriched(hist, factors, instruments=None)`）。
+      实测 2026-10-08 enriched 2148 行 = daily 2148 行；10-27 差 3 行、11-09 差 2 行
+      （当日盘中写入的尾部差异，非缺口）。
+- [ ] **T6** `kline_etf_daily_ext` 的缺口。**原表述是错的，2026-11-12 重写**：
+      这条原本写「`pre_close/ref_close/pct_chg/turnover` 这批 REIT/LOF 本来就是 NULL」，
+      实测不成立 —— 见下面 T6.1 / T6.2，真正的缺口是**整行缺失**和**列缺失**，不是字段为 NULL。
+
+#### T6.1 508/180 在 ext 里缺 1,858 行（23 个交易日）
+
+2026-11-12 实测（`kline_etf_daily` 左连 `kline_etf_daily_ext`，`(symbol,date)` 键）：
+
+| 项 | 数值 |
+| :--- | ---: |
+| 508/180 在 `kline_etf_daily` 的行（09-01~11-11） | 3,784 |
+| 其中 ext 里**整行没有** | **1,858 行 / 23 天** |
+| ext 里存在的 2,098 行，`pre_close` / `pct_chg` 为 NULL | **0** |
+
+所以「这批品种 ext 字段天生为 NULL」是误读。真相分两段：
+
+- **2026-10-08 ~ 11-09（20 天 × 80 只 = 1,600 行）**：这 80 只（508×57 + 180×23）的行情是
+  **T4 从 TDX 补进 `kline_etf_daily` 的**（`source='tdx'`），而 `kline_etf_daily_ext` 的
+  LGDB 源端本来就没有它们（axdata `daily` 同日也只有 6 只 lgdb 行）。ext 缺的不是字段，是行。
+- **2026-10-22 / 10-23 / 11-02（3 天，全部品种）**：`kline_daily_ext` 与 `kline_etf_daily_ext`
+  **两个分区目录都不存在**，而 `kline_daily` / `kline_etf_daily` 当天有 7,738 / 7,742 / 7,748 行。
+  这不是「源端没数据」——axdata `daily` 这三天分别有 7,592 / 7,595 / 7,595 行，且 ext 列
+  零 NULL。`data_health` 的 `_common_day(daily, ext)` 会退回上一个有 ext 的日期，
+  所以健康检查**不会**报这三天的 ext 空洞（盲区）。
+
+#### T6.2 ext 表有三代 schema，读端必须 `union_by_name`
+
+| 起始分区 | 列数 | 缺的列 |
+| :--- | ---: | :--- |
+| 2014-01-15 / 2000-01-04 | 13 | `turnover`、`ref_close`、`volume_hand`、`source` |
+| 2026-10-26 | 16 | `ref_close` |
+| 2026-10-29 | 17 | — |
+
+对 2026-09-30 的 508/180 行按字面量读 `turnover` 会直接抛 `BinderException`。
+任何跨分区的 ext 读取都必须 `union_by_name=true` + 缺列补 NULL，否则会在老分区上崩。
+
+#### T6.3 `axdata:tdx` 行会越界写进 ext
+
+2026-11-11 的 `kline_etf_daily_ext` 有 **76 只 `axdata:tdx` 行，`kline_etf_daily` 里没有对应的日K**
+（其中 16 只在前一交易日有）。`axdata_daily_ext.rows_to_ext` 只过滤
+`close is null / vol is null`，TDX 行两列都有，所以照样落盘。
+后果是 ext 与 daily 键不重合，`ext_symbol_boundary` 判红 —— 今天 ETF 健康检查 `status=red`
+的两个 issue 之一就是它（另一个是 `kline_etf_enriched` 少 27 只 LOF）。
 
 ### P2（分钟链路）
 

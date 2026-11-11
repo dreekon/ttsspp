@@ -186,12 +186,55 @@ def run_instruments_sync(repo: KlineRepository) -> dict:
     return {"instruments_rows": rows}
 
 
+def _etf_daily_sync_start(
+    today: _date,
+    enriched_dates: list[str],
+    daily_dates: list[str],
+) -> _date:
+    """ETF 日K本轮取数起点。缺口驱动, 不是「每次都从最早历史重拉」。
+
+    2026-11-11 实测: 19:00 那轮总共 69 分钟, 其中 57m46s(83%) 是 ETF 日K回填,
+    182 个取数窗口、249 万行, 单批 20-24 秒; 5457 个分区的 mtime 每晚被刷一遍。
+    原因就是旧写法 `min(earliest_point, today-365)`: earliest_point 是库里最早的
+    那个分区(2004-03-22), 于是起点恒等于 2004, 每晚重拉 22 年历史。
+
+    正确语义只有两条:
+
+    - 历史已够 1 年 → 从**已有分区里更靠前的那个末日**往后补。`append_etf_daily`
+      是 merge 语义, 与末日重叠是幂等的, 顺带修掉末日的残缺行;
+    - 历史不足 1 年(新装/换库) → 才回补到 1 年前。
+
+    中间的历史空洞不归这里管 —— 那是完整性扫描(`etf_stale_day`)的职责,
+    在这里顺手扫全历史只会把每晚的固定开销放大 80%。
+    """
+    from datetime import date as _date_t
+    from datetime import timedelta as _td_t
+
+    min_start = today - _td_t(days=365)
+    if not enriched_dates and not daily_dates:
+        # 完全空库: 回补至少 3 年 (二开保留, 上游为 1 年)
+        return today - _td_t(days=365 * 3)
+
+    # 「历史有多老」要看两张表里**最早**的那个分区: 只看其中一张会在另一张被
+    # 清理过时误判成「历史不足」, 于是每晚做一次 1 年回填。
+    firsts = [_date_t.fromisoformat(d[0]) for d in (enriched_dates, daily_dates) if d]
+    if min(firsts) > min_start:
+        # 历史不满 1 年(新装/换库): 从 1 年前开始补齐
+        return min_start
+
+    # 历史够用: 从两张表里更靠前的末日续传 (enriched 落后 raw daily 时补中间段)
+    lasts = [_date_t.fromisoformat(d[-1]) for d in (enriched_dates, daily_dates) if d]
+    return min(lasts)
+
+
 def run_now(
     repo: KlineRepository,
     capset: CapabilitySet,
     on_progress: ProgressCb | None = None,
     override_start_date: _date | None = None,
     override_symbols: list[str] | None = None,
+    trigger: str = "manual",
+    state_day: _date | None = None,
 ) -> dict:
     """立即执行一次盘后管道,支持进度回调。
 
@@ -203,6 +246,15 @@ def run_now(
     override_symbols: 数据修正时只重拉这些股票的日K (issue #514: 修复只补坏标的,
         不再全市场重拉)。None = 全标的池。仅作用于日K (kline_daily) 阶段;
         ETF/指数族沿用各自的全量口径。
+
+    trigger: 触发来源 ("cron" / "retry" / "manual" / "repair"), 只用于状态留痕。
+
+    **本函数自己登记 `pipeline_state`, 不依赖调用方。** 2026-11-10 那一夜
+    11-10 的数据在 23:23 就已入库, 但 `core_ready` 一直报 False —— 因为写状态
+    只挂在调度路径的 `on_result` 上, 而 `/api/pipeline/run` 和 `repair_daily`
+    直接调 run_now, 没有 on_result。于是「手动跑成功」反而让状态保持未就绪,
+    凌晨继续按未就绪补跑, 白让掉两个调度槽位。状态是管道的产物, 不该由调用方
+    负责转述。
     """
     emit = on_progress or _noop
     skipped: list[str] = []
@@ -221,10 +273,6 @@ def run_now(
     emit("resolve_universe", 9, "解析标的池…")
     universe = _resolve_universe(capset, repo)
     emit("resolve_universe", 10, f"标的池规模:{len(universe)} 只")
-
-    # 已知异常不能先进入指标计算, 再在末尾才报失败。修补与自检页面共用链路。
-    from app.services.integrity_check import repair_known_data
-    repair_known_data(repo, capset, on_progress=emit)
 
     # Step 1: 日 K 同步
     #   override_start_date 传入 → 强制 batch 拉取 [override_start_date ~ today] (数据修正)
@@ -376,6 +424,31 @@ def run_now(
         emit("sync_daily", 45, "日K 完成")
         logger.info("sync_daily: [%s ~ %s] done", start_date, today)
     _invalidate("daily")
+
+    # 历史缺口修补: **必须放在当日日K同步之后**, 且**尽力而为**。
+    #
+    # 2026-11-10 事故: 这一步原来在 run_now 最前面、无 try 包裹。一次针对
+    # 2026-05-04 的 ETF 修补抛 ValueError, 整个 run_now 立刻中止 —— 当日日K /
+    # enriched / 分钟 / regime 全部没跑, 且每小时的补跑都在同一处再炸, 12 个
+    # 调度槽位失败 10 次, 11-10 的收盘数据晚了一天才入库。
+    #
+    # 修补的是历史, 当日行情才是新鲜度最高、优先级最高的数据。历史补不回来
+    # 只能让历史继续缺, 不能让今天也缺。所以:
+    #   - 顺序后移: 先确认当日数据源是通的, 再花时间修历史;
+    #   - 失败只 WARN + 计数, 记进 result["repair_failures"], 不进 stage_errors
+    #     (进了就会在管道末尾抛 PipelineStageError → job 标 failed, 又变成
+    #     「历史缺口让今天显示失败」的同一种错觉);
+    #   - 中断 (JobCancelledError) 不吞, 让取消语义照常生效。
+    repair_failures: list[str] = []
+    try:
+        from app.services.integrity_check import repair_known_data
+        repair_known_data(repo, capset, on_progress=emit)
+    except Exception as e:  # noqa: BLE001 — 历史修补失败不得阻断当日数据
+        repair_failures.append(f"{type(e).__name__}: {e}")
+        logger.warning(
+            "repair_known_data failed (soft, 当日数据不受影响): %s: %s",
+            type(e).__name__, e, exc_info=True,
+        )
 
     # 完整性修复时删除股票 enriched 的坏分区: 增量重算只算 enriched 里不存在
     # 的日期, 盘中快照日分区已存在(虽是错的), 不删永远不会被重算。删除后
@@ -649,24 +722,14 @@ def run_now(
                     # 拉到一年前 (更早), 后续 `etf_start > etf_stale_day` 的前移条件
                     # 永不成立, 修复场景退化成盲扫一年 (2253 只 ETF 全量重拉)。
                     etf_start = etf_stale_day
-                elif etf_dates:
-                    latest_enriched = _date.fromisoformat(etf_dates[-1])
-                    # 二开保留: 同时检查 raw daily 最早交易日, 取较早者作为起点
+                else:
+                    # 二开保留: 同时看 raw daily 的最早/最晚分区, 判断「历史够不够 1 年」。
                     etf_daily_dir = repo.store.data_dir / "kline_etf_daily"
                     etf_daily_dates = sorted(
                         d.name[5:] for d in etf_daily_dir.glob("date=*")
                         if d.is_dir() and d.name.startswith("date=") and len(d.name) == 15
                     ) if etf_daily_dir.exists() else []
-                    earliest_point = (
-                        min(_date.fromisoformat(etf_daily_dates[0]), latest_enriched)
-                        if etf_daily_dates else latest_enriched
-                    )
-                    # 当覆盖不足 1 年时强制回补至少 1 年
-                    min_start = today - _td(days=365)
-                    etf_start = min(earliest_point, min_start)
-                else:
-                    # 首次空: 回补至少 3 年 (二开保留, 上游为 1 年)
-                    etf_start = today - _td(days=365 * 3)
+                    etf_start = _etf_daily_sync_start(today, etf_dates, etf_daily_dates)
                 # 同指数: 完整性修复时把 ETF 起点提前到最早坏日
                 if etf_stale_day is not None and etf_start > etf_stale_day:
                     etf_start = etf_stale_day
@@ -921,6 +984,7 @@ def run_now(
         "skipped_stages": skipped,
         "ext_backfill_rows": ext_backfill_rows,
         "ext_backfill_error": ext_backfill_error,
+        "repair_failures": repair_failures,
         "stage_errors": stage_errors,
     }
 
@@ -950,6 +1014,9 @@ def run_now(
 
     # 有阶段软失败: 进度协议已走完(done/100, 前端进度条正常收尾), 但数据可能陈旧,
     # 抛出让上层 job_store 把终态标记为 failed —— 不再"部分失败却报成功"。
+    # 状态登记放在抛错之前: 这一轮**确实跑过**, 「跑到哪一步、缺什么」正是排障
+    # 最需要的信息, 失败轮次不留痕会让下一次重试失去上下文。
+    _record_state(repo, trigger, result, state_day=state_day or today)
     if stage_errors:
         raise PipelineStageError(stage_errors)
 
@@ -1128,12 +1195,19 @@ def _push_phase_change_alert(data_dir) -> None:
     logger.info("phase change alert: %s (severity=%s)", msg, severity)
 
 
-def _run_tracked(fn, job_label: str, *, on_result=None) -> bool:
+def _run_tracked(fn, job_label: str, **fn_kwargs) -> bool:
     """调度触发时包装 JobStore 跟踪，确保同步历史有记录。
 
     单飞: 若已有活跃(pending∨running)任务(手动同步中), 本次调度直接跳过, 不并发。
     重任务执行槽: 再挡一层僵尸并发(reap 后线程仍活时不得并行写 parquet)。
     返回 True 仅表示任务已成功并且执行槽已释放。
+
+    `fn_kwargs` 只在非 None 时向下传: `_instruments_task` 这类任务只认
+    `on_progress`, 多传一个 kwargs 就是 TypeError。补跑日与触发来源
+    （`state_day` / `trigger`）就靠它透传给 `run_now`。
+
+    这里**没有** `on_result` 钩子: 状态登记已下沉进 `run_now`（见其 docstring），
+    留一个「跑完再回调写状态」的入口只会让下一处调用方再次漏记。
     """
     from app.services.pipeline_jobs import (
         JobCancelledError,
@@ -1156,13 +1230,14 @@ def _run_tracked(fn, job_label: str, *, on_result=None) -> bool:
                  skip_log: bool = False) -> None:
         job_store.progress(job_id, stage, pct, msg, stage_pct=stage_pct, skip_log=skip_log)
 
+    extra = {k: v for k, v in fn_kwargs.items() if v is not None}
+
+    def _invoke():
+        return fn(on_progress=progress, **extra) if extra else fn(on_progress=progress)
+
     succeeded = False
     try:
-        result = run_with_capacity(
-            job_id,
-            lambda: fn(on_progress=progress, on_result=on_result) if on_result is not None
-            else fn(on_progress=progress),
-        )
+        result = run_with_capacity(job_id, _invoke)
         job_store.succeed(job_id, result)
         succeeded = True
         logger.info("scheduled %s completed: job_id=%s", job_label, job_id)
@@ -1177,14 +1252,16 @@ def _run_tracked(fn, job_label: str, *, on_result=None) -> bool:
     return succeeded
 
 
-def _scheduled_pipeline_task(pipeline_fn, *, on_result=None) -> None:
-    """Run the scheduled lab cycle (weekly mining + daily guardian) after pipeline success."""
-    # 只有一个入口时直接调（也便于测试打桩只接受位置参数）；
-    # on_result 仅在需要登记「当日数据是否就绪」时传入。
-    if on_result is None:
-        ok = _run_tracked(pipeline_fn, "daily_pipeline")
-    else:
-        ok = _run_tracked(pipeline_fn, "daily_pipeline", on_result=on_result)
+def _scheduled_pipeline_task(pipeline_fn, *, state_day=None, trigger="cron") -> None:
+    """Run the scheduled lab cycle (weekly mining + daily guardian) after pipeline success.
+
+    `state_day` / `trigger` 原样透传给 `pipeline_fn`（最终落到 `run_now`），
+    由它自己登记 `pipeline_state`。None 的 kwargs 不会被传下去，所以
+    `_instruments_task` 那种只认 `on_progress` 的任务不受影响。
+    """
+    ok = _run_tracked(
+        pipeline_fn, "daily_pipeline", state_day=state_day, trigger=trigger,
+    )
     if not ok:
         return
     try:
@@ -1199,9 +1276,12 @@ def _scheduled_pipeline_task(pipeline_fn, *, on_result=None) -> None:
 
 
 def _record_state(repo_obj, trigger: str, result, state_day=None) -> None:
-    """每次管道跑完登记「当日数据到了没有」(见 services/pipeline_state.py)。
+    """登记「当日数据到了没有」(见 services/pipeline_state.py)。
 
     用管道实际产出判定, 不列数据源清单, 新增数据源自动纳入。
+
+    调用方已下沉到 `run_now` 自身（见其 docstring）: 这里保留独立函数只是为了让
+    状态写盘失败可以被单独吞掉 —— 它绝不能阻断管道。
     """
     try:
         from app.market_time import cn_today
@@ -1217,8 +1297,9 @@ def _record_state(repo_obj, trigger: str, result, state_day=None) -> None:
 def _pipeline_with_state(
     scheduled_task, pipeline_fn, repo_obj, trigger: str, state_day=None
 ):
-    """把「跑管道 + 登记状态」包成 APScheduler 可调用的函数。
+    """把「跑管道」包成 APScheduler 可调用的函数。
 
+    状态登记已下沉到 `run_now`, 这里只负责「补跑哪一天」的位置参数适配:
     `_pipeline_retry` 补跑上一交易日时会传一个日期（位置参数），cron 任务由
     APScheduler 直接调用则不传 —— 所以 `_inner` 必须接受 0 或 1 个位置参数。
     2026-11-06 00:00~07:00 的 8 次补跑全部死在 `_inner()` 不收参数（TypeError），
@@ -1229,11 +1310,14 @@ def _pipeline_with_state(
         # 复用 _scheduled_pipeline_task 的单飞/执行槽 + pipeline_fn 的 qs.paused()
         # 与 refresh_cache —— 不能自己直接调 run_now, 否则重试会与实时行情写同一批
         # parquet 造成竞态。
+        #
+        # 补跑日通过 `state_day` 传给 run_now（它自己登记状态），不再靠 on_result
+        # 转发 —— on_result 只在调度路径存在，手动/修补路径没有，那正是
+        # 2026-11-10 状态断更的成因。
         return scheduled_task(
             pipeline_fn,
-            on_result=lambda r: _record_state(
-                repo_obj, trigger, r, day_override or state_day
-            ),
+            state_day=day_override or state_day,
+            trigger=trigger,
         )
 
     return _inner
@@ -1503,7 +1587,9 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     )
 
     # 盘后: 日 K + enriched（时间由偏好决定）
-    def _pipeline_then_refresh(on_progress=None, on_result=None, override_start_date=None):
+    def _pipeline_then_refresh(
+        on_progress=None, override_start_date=None, state_day=None, trigger="cron",
+    ):
         # 与手动触发 (/api/pipeline/run) 对齐: 管道落盘后重建 Polars 内存缓存,
         # 否则 live_agg 的昨日连板数等基准列会停留在旧交易日, 次日开盘连板梯队
         # 整体少算一档 (仅手动触发或重启才会刷缓存, cron 调度路径此前漏了这步)。
@@ -1517,17 +1603,17 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
             if qs:
                 with qs.paused():
                     result = run_now(repo, capset_live, on_progress=on_progress,
-                                     override_start_date=override_start_date)
+                                     override_start_date=override_start_date,
+                                     trigger=trigger, state_day=state_day)
             else:
                 result = run_now(repo, capset_live, on_progress=on_progress,
-                                 override_start_date=override_start_date)
+                                 override_start_date=override_start_date,
+                                 trigger=trigger, state_day=state_day)
         finally:
             # 即便有阶段软失败(run_now 末尾抛 PipelineStageError), 已落盘的日K/enriched
             # 仍需刷进内存缓存, 否则 live_agg 基准列停留在旧交易日。放 finally 保证部分
             # 成功也生效; 随后异常继续上抛, 由 _run_tracked 标记任务 failed。
             repo.refresh_cache()
-        if on_result is not None:
-            on_result(result)
         return result
 
     scheduler.add_job(
@@ -1549,11 +1635,12 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     # 数据就绪; 次日 08:00 仍未就绪则报警(列出缺哪些)。
     def _pipeline_retry():
         from app.market_time import cn_today
-        from app.services.pipeline_state import core_ready, load_state
+        from app.services import pipeline_state
         from app.services.trading_calendar import previous_trading_day
 
+        data_dir = repo.store.data_dir
         day = cn_today()
-        if core_ready(repo.store.data_dir, day):
+        if pipeline_state.core_ready(data_dir, day):
             logger.info("pipeline retry: %s 核心数据已就绪, 跳过", day)
             return
 
@@ -1563,11 +1650,39 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         # 空转 8 轮, 每轮都从 00:00 跑到 01:45 (真跑完了一整条管道)。
         # 所以: 今天没就绪、但上一交易日也没就绪时, 补跑的是上一交易日。
         target = day
-        if not core_ready(repo.store.data_dir, day):
-            prev = previous_trading_day(day, repo.store.data_dir)
-            if prev is not None and not core_ready(repo.store.data_dir, prev):
-                target = prev
-        logger.info("pipeline retry: %s 核心数据未就绪, 补跑管道", target)
+        prev = previous_trading_day(day, data_dir)
+        if prev is not None and not pipeline_state.core_ready(data_dir, prev):
+            target = prev
+
+        # 熔断: 同一交易日连续 N 轮未就绪就停手。
+        # 2026-11-10 那一夜撞了 10 轮(20:00~07:00 每小时一次), 每轮都真跑完整条
+        # 管道(单轮 75 分钟), 日志里每轮一行 `ERROR scheduled daily_pipeline
+        # failed`, 但没有任何机制在看这个信号 —— 它一直撞到窗口结束。
+        # 继续撞下去只有两个后果: 白烧一整夜的算力, 以及把「源端晚了」和
+        # 「管道坏了」混成同一个现象。停手 + 报一次, 让人来看。
+        streak = pipeline_state.consecutive_failures(data_dir, target)
+        if streak >= pipeline_state.RETRY_MAX_CONSECUTIVE_FAILURES:
+            # 每小时都会走到这里, 告警只推一次(标记落在状态文件里, 重启也不重推)。
+            if pipeline_state.claim_escalation(data_dir, target):
+                msg = (
+                    f"⚠️ 管道连续 {streak} 轮未就绪, 已停止自动补跑: {target} "
+                    f"({'; '.join(pipeline_state.missing_summary(data_dir, target)) or '原因未记录'})"
+                )
+                logger.error(msg)
+                try:
+                    from app.services.news_analysis import _push_wb
+
+                    _push_wb(f"管道熔断 {target}", msg[:600])
+                except Exception as e:  # noqa: BLE001 — 报警失败不影响调度
+                    logger.warning("pipeline retry escalation push failed: %s", e)
+            else:
+                logger.error(
+                    "pipeline retry: %s 连续 %d 轮未就绪, 已熔断(告警此前已发), 跳过",
+                    target, streak,
+                )
+            return
+
+        logger.info("pipeline retry: %s 核心数据未就绪(连续 %d 轮), 补跑管道", target, streak)
         _pipeline_with_state(
             _scheduled_pipeline_task, _pipeline_then_refresh, repo, "retry"
         )(
@@ -1597,14 +1712,23 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         from app.services.trading_day import is_trading_day
 
         # 周末 cn_today() 不是交易日 —— 直接跳过非交易日, 避免对没跑管道的日子报警。
-        day = cn_today()
+        today = cn_today()
         if is_trading_day() is False:
             return
-        missing = pipeline_state.missing_summary(repo.store.data_dir, day)
+
+        # **报「最近一个未就绪的交易日」, 不是「今天」。** 2026-11-11 08:00 的
+        # 真实情况是 11-10 的数据没到, 而 11-11 根本还没收盘 —— 旧文案报的是
+        # 「2026-11-11 管道完全没有运行记录; ETF 日K 分区不存在」, 看告警的人会去
+        # 查一个当天还没发生的事情, 根因(11-10)反而没被提到。
+        data_dir = repo.store.data_dir
+        day = pipeline_state.last_unready_trading_day(data_dir, today) or today
+        missing = pipeline_state.missing_summary(data_dir, day)
         if not missing:
             logger.info("pipeline ready check: %s 无缺口", day)
             return
-        msg = f"⚠️ {day} 数据未完整: " + "; ".join(missing)
+        streak = pipeline_state.consecutive_failures(data_dir, day)
+        suffix = f" [连续 {streak} 轮未就绪]" if streak else ""
+        msg = f"⚠️ {day} 数据未完整{suffix}: " + "; ".join(missing)
         logger.warning(msg)
         try:
             from app.services.news_analysis import _push_wb

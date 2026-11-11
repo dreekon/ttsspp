@@ -194,7 +194,7 @@
       `--write` 原地替换 `docs/data-dictionary.md` §四。
     - 已 `--write`：§四 26 个表头，`--check` 返回 `✅ 覆盖完整`。
 15. `N2` `full_minute=lgdb` 当日恒空、financials 空、交易日历 `is_open`、AxData sidecar。
-    - 2026-11-06 新增 [`data-consumption-map.md`](data-consumption-map.md)：接入新维度前先查消费方。
+    - 2026-11-06 新增 [`data-consumption-map.md`](../data-consumption-map.md)：接入新维度前先查消费方。
     - `financials` 不是没能力（`available=true`），是手动同步从没跑过；
       AxData 的财务三表有现成消费方（财务页 + 回测基本面），公告/研报当前零消费方。
     - 2026-11-06 17:28 起财务全量同步改由 launchd 一次性 job 跑

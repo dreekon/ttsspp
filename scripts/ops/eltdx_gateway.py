@@ -305,7 +305,7 @@ class EltdxSource:
         if not summary:
             raise RuntimeError(f"{day} 无市场汇总数据（summary 为空）")
         # 口径实测（54 个交易日 × 本地全量日K+理论涨跌停价，见
-        # docs/data-remediation-plan-2026-11-05.md §8.1）：
+        # docs/archive/data-remediation-plan-2026-11-05.md §8.1）：
         #   N005 = 收盘涨停家数（MAE 0.69）、N006 = 收盘跌停家数（MAE 1.07）
         #   N004 语义未证实（对「盘中触板」MAE 48.94），**不落库**
         # summary 里没有「炸板」字段，只能由明细行派生（对「触板−收盘涨停」MAE 1.13）。

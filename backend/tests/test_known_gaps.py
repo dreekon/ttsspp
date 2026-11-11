@@ -58,6 +58,51 @@ def test_symbols_must_all_match():
     ) is None
 
 
+def test_open_ended_gap_no_longer_covers_future_days():
+    """只写 since 的登记只覆盖当天，不再无限期向后覆盖。
+
+    2026-11-10 的整日断更就是被 `etf-lof-sparse-2026-10-30`（只写 since）
+    降级成「已接受」的：一条为 10-30 那几只低流动性 LOF 写的登记，12 天后
+    自动成了 11-10 的通行证。
+    """
+    gap = _gap(since="2026-10-30")  # 无 until、无 review_by
+    assert known_gaps.matching_gap(
+        "kline_etf_daily", date(2026, 10, 30), "symbol_regression", gaps=[gap],
+    ) == gap
+    assert known_gaps.matching_gap(
+        "kline_etf_daily", date(2026, 10, 31), "symbol_regression", gaps=[gap],
+    ) is None
+    assert known_gaps.matching_gap(
+        "kline_etf_daily", date(2026, 11, 10), "symbol_regression", gaps=[gap],
+    ) is None
+
+
+def test_review_by_bounds_a_structural_gap():
+    """结构性缺口用 review_by 表达「到期必须复审」，而不是无限期。"""
+    gap = _gap(since="2026-10-30", review_by="2026-12-11")
+    assert known_gaps.matching_gap(
+        "kline_etf_daily", date(2026, 11, 10), "symbol_regression", gaps=[gap],
+    ) == gap
+    assert known_gaps.matching_gap(
+        "kline_etf_daily", date(2026, 12, 11), "symbol_regression", gaps=[gap],
+    ) == gap
+    assert known_gaps.matching_gap(
+        "kline_etf_daily", date(2026, 12, 12), "symbol_regression", gaps=[gap],
+    ) is None
+
+
+def test_gap_without_kind_does_not_apply():
+    """缺 kind 的登记不再等于「匹配该表所有问题类型」。"""
+    gap = _gap()
+    gap.pop("kind")
+    assert known_gaps.matching_gap(
+        "kline_etf_daily", date(2026, 10, 30), "symbol_regression", gaps=[gap],
+    ) is None
+    assert known_gaps.matching_gap(
+        "kline_etf_daily", date(2026, 10, 30), "snapshot", gaps=[gap],
+    ) is None
+
+
 def test_until_is_inclusive():
     gap = _gap(until="2026-10-30")
     assert known_gaps.matching_gap(
@@ -110,12 +155,18 @@ def _prepare_regression(tmp_path, monkeypatch, *, end: date | None = None):
 
 
 def _write_gap(path, *, prefixes: str = "60000") -> None:
+    """写一条「结构性缺口」登记：since + review_by（覆盖到复审日）。
+
+    必须带 review_by/until —— 只写 since 的登记现在只覆盖 since 当天
+    （见 known_gaps.gap_effective_until 与 2026-11-10 的事故说明）。
+    """
     path.write_text(
         "version: 1\ngaps:\n"
         "  - id: test-gap\n"
         "    table: kline_daily\n"
         "    kind: symbol_regression\n"
         "    since: '2026-10-28'\n"
+        "    review_by: '2026-12-31'\n"
         "    status: accepted\n"
         f"    symbol_prefixes: ['{prefixes}']\n",
         encoding="utf-8",

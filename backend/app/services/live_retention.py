@@ -1,6 +1,6 @@
 """live 分层数据生命周期：热保留、归档、过期删除。
 
-规则（与 docs/data-architecture-todo-2026-11-07.md D16 对齐）：
+规则（与 docs/archive/data-architecture-todo-2026-11-07.md D16 对齐）：
 - 最近 N 个交易日：热保留，读取端可直接使用；
 - 超过热窗口但未超过归档窗口：移到 `data/archive/live/<table>/`；
 - 超过归档窗口：删除归档副本。

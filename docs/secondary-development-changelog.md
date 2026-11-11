@@ -7,15 +7,19 @@
 
 | 项 | 值 |
 | --- | --- |
-| 二开基线上游 commit | `fa42005` |
-| 已合并的上游 commit | `469fd31` |
-| 二开分支 | `port/nas-a-tier` |
-| **硬约束** | `data/` 必须保持纯 `date=YYYY-MM-DD/` 分区；**不得引入 `partition_layout.py`（`year=` 分区）** |
+| 当前 `VERSION` | `v0.3.34` |
+| 二开基线（上游） | `78def8bc`（tag `v0.3.34`） |
+| 上游远端 | `upstream` = `https://github.com/shy3130/tick-stock-panel.git` |
+| 二开分支 | `main`（`port/nas-a-tier` 是迁移前的旧名，见 §9.1） |
+| 升级冲突面清单 | [`upgrade-manifest.yaml`](upgrade-manifest.yaml)（`scripts/ops/upgrade_surface.py` 校验） |
+| **硬约束 1** | `data/` 必须保持纯 `date=YYYY-MM-DD/` 分区；**不得引入 `partition_layout.py`（`year=` 分区）** |
+| **硬约束 2** | **不动上游功能与结构**：官方文件只在「非改不可」时改，且必须登记进 `upgrade-manifest.yaml` 的 `core_patches`；能在本地独占模块里等价实现的，一律不改官方文件（理由见 §48.3） |
 
 升级前先提交工作区（未提交内容不进入预演），再执行只读预检：
 
 ```bash
-python3 scripts/upgrade_check.py <目标Tag或分支>
+python3 scripts/upgrade_check.py <目标Tag或分支>   # 冲突预演（git merge-tree）
+python3 scripts/ops/upgrade_surface.py             # 升级面审计：官方文件改动是否都已登记
 ```
 
 ## 1. 已落地的外挂能力（A 档）
@@ -306,7 +310,7 @@ python3 scripts/upgrade_check.py <目标Tag或分支>
 
 | 项 | 位置 |
 | --- | --- |
-| 30 条自动化完整快照（含 prompt 全文） | `docs/workbuddy-automations-archive-2026-10-20.md`（36 KB） |
+| 30 条自动化完整快照（含 prompt 全文） | `docs/archive/workbuddy-automations-archive-2026-10-20.md`（36 KB） |
 | WorkBuddy 数据库备份 | `~/workbuddy.db.bak-20261020-2233-offline`（22 MB） |
 | 调度注册文件备份 | `backend/app/jobs/trading_scripts.py.bak-20261020-2235` |
 
@@ -2656,14 +2660,14 @@ git revert bb8f9f95
   补齐（`daily_bootstrap`）、ext 按日/日内粒度、开放个股详情 `ctx.ui`、
   `data_updated` SSE。
 - **待办覆盖**：不解决 T1~T16 的数据完整性/覆盖根因；逐项评估见
-  [`upgrade-v0.3.31-impact-2026-11-06.md`](upgrade-v0.3.31-impact-2026-11-06.md)。
+  [`upgrade-v0.3.31-impact-2026-11-06.md`](archive/upgrade-v0.3.31-impact-2026-11-06.md)。
 - **验证**：后端全量 `4758 passed, 8 skipped, 1 xfailed`；前端
   `tsc --noEmit` 通过、`vitest run` 643 条通过、`vite build` 通过。
 - **提交**：`e0d59133`（升级与冲突收敛）+ `649ae519`（baseline）；
   `upgrade-manifest.yaml` baseline 已更新为 `e0d59133` / `v0.3.31`，
   `upgrade_surface.py` `failures=0`。
 - **遗留**：官方 tag 尚未进入 `main` 祖先链；后续待办与新发现 bug 见
-  [`handoff-2026-11-06-v0.3.31.md`](handoff-2026-11-06-v0.3.31.md)。
+  [`handoff-2026-11-06-v0.3.31.md`](archive/handoff-2026-11-06-v0.3.31.md)。
 
 ### 40. 上游 v0.3.33 升级（2026-11-07）
 
@@ -3400,3 +3404,229 @@ AxData 不可用时 `_fund_symbols_from_axdata()` 返回 `{}` 并记 WARNING，
 偏好 `fund_nav_source=local` 或 `lgdb`、`moneyflow_source=lgdb` 即恢复旧路径，
 **无需改代码、无需重启**（`fund_nav` 有 600s 进程内缓存，最迟 10 分钟生效）。
 
+## §47 休市日被误判成缺失交易日：候选日不再由跨资产分区反推（2026-11-10）
+
+### 47.1 现象
+
+2026-11-10 的盘后管道连续失败，界面报
+「股票日K在 2026-05-04 有未完成修补或重算, 请到 数据→自检/修补 完成后再计算」。
+`daily_pipeline` 每次都先跑 Step 0 修补，修补对 `2026-05-04` 取数拿到空，
+抛 `数据源未返回 2026-05-04 的修补日K ()`，管道以 `failed` 结束（作业
+`68fc183058` / `26f693a676` / `8b358029a0` / `d946055766` 均为此）。
+
+### 47.2 根因
+
+`2026-05-04`、`05-05` 是 A 股劳动节休市日（本地 `trading_calendar/all.parquet`
+里 04-30 之后直接是 05-06）。但 `kline_index_daily` 有这两天的分区，各 2 行
+`000867.SH` / `000869.SH`（港股指数，港股当天开市）。
+
+`scan_recent_integrity(deep=True)` 原先把「任一资产族存在的分区」并入候选日：
+
+```python
+candidates |= {d for d in known_days if window_start <= d < today}
+```
+
+`known_days` 是三张日K表分区的并集，于是港股指数把 05-04/05 变成了
+股票/ETF 的「应有交易日」→ 判 `missing` → 写进 `daily_integrity_state.json` →
+`assert_usable` 锁死全部计算。数据源永远不可能返回这两天，修补只能失败，
+形成死循环。
+
+### 47.3 修复
+
+1. **候选日以日历为准**（`data_integrity.py`）
+   有权威日历时，跨资产分区只在「该日确实是交易日」时才并入候选；
+   日历之外的日期仍按原逻辑进 `unconfirmed` 报告，不冒充缺口。
+   无日历时行为不变（仍用分区证明开市）。
+2. **休市日状态自愈**（`daily_health.py`）
+   `_save()` 写盘前丢弃落在日历休市日的条目，`prune_stale_state()` 也把它
+   计入 `closed` 统计并清理。这样即使旧版本写进过错误条目，升级后也会自动
+   消解，不必人工改 JSON。
+
+### 47.4 数据处置（一次性）
+
+- `scripts/ops/prune_integrity_state.py` dry-run 显示 4 条全部命中 `closed`
+  （stock/etf × 05-04/05-05），`--apply` 后状态条目 `4 → 0`；
+  备份 `data/user_data/daily_integrity_state.json.bak-20261110231922`。
+- 30 天自检重跑：`status=observed / repairable=0 / report_only=5`
+  （5 条均为 ETF 少品种观测，不阻断计算）。
+- 365 天 deep 扫描：`missing` 为 0，5 月无任何问题。
+
+### 47.5 验证
+
+- 新增 `tests/test_data_integrity.py::test_closed_day_partition_in_other_asset_is_not_a_candidate`
+  （港股指数休市日分区不得让股票/ETF 判 missing）与
+  `tests/test_daily_health_state.py::test_state_entries_on_closed_days_are_dropped`
+  （存量休市日条目自愈）。
+- 受影响模块：`test_data_integrity` / `test_daily_health_state` /
+  `test_integrity_symbol_repair` / `test_precise_daily_repair` / `test_known_gaps`
+  共 110 项通过。
+- 生产验证：`assert_usable(stock/etf/index)` 全部放行；服务重启后 `/health`
+  `status=ok`；盘后管道 `7c1ab04bec` 通过 Step 0 修补并正常进入同步阶段。
+
+### 47.6 未做
+
+| 项 | 为什么不改 |
+|---|---|
+| 删除 `kline_index_daily` 的 05-04/05 分区 | 港股指数当天确有行情，删除等于丢真实数据；问题在判定口径，不在数据 |
+| 把港股指数从指数族剔除 | 属数据源/维表范围调整，与本次故障无关，需单独评估 |
+
+
+## §48 盘后管道可用性整治：ETF 起点、状态登记、熔断与告警口径（2026-11-11）
+
+### 48.1 现象（都是同一晚被看见的）
+
+2026-11-10 19:00 的管道跑到 20:09，**69 分钟**；随后 20:00~07:00 的补跑
+**10 轮全部判「未就绪」**，每轮又真跑一整条管道（单轮 75 分钟）。次日 08:00 的
+告警推的是「**2026-11-11** 管道完全没有运行记录；ETF 日K (2026-11-11 分区不存在)」——
+而真正没到的数据是 **11-10** 的，11-11 当时还没收盘。
+
+四个独立缺陷叠在一起，任何一个都会让那一晚白烧：
+
+| # | 缺陷 | 实测证据 |
+| --- | --- | --- |
+| a | ETF 日K起点恒等于 2004 | 69 分钟里 **57m46s（83%）** 是 ETF 日K回填：182 个取数窗口、2,492,576 行，单批 20–24 秒；5,457 个 ETF 分区的 mtime 每晚被刷一遍（同期 `kline_daily` 只有 1–2 个分区在动） |
+| b | 就绪判定把「盘上有数据」读成「没有」 | 数据 23:23 已落盘，但落在 `part-stream-0.parquet`，`pipeline_state` 拼死读 `part.parquet` → 0 行 → `core_ready=False` |
+| c | 未就绪没有任何止损 | 10 轮里既有抛 `PipelineStageError` 的，也有**跑完、不抛、只是数据不全**的；日志每小时一行 `ERROR scheduled daily_pipeline failed`，没有任何机制在看这个信号 |
+| d | 08:00 告警报错日子 | 见上；看告警的人会去查一件当天还没发生的事，根因（11-10）反而没被提到 |
+
+### 48.2 改法
+
+**48.2.1 ETF 日K起点改为「缺口续传」（`_etf_daily_sync_start`）**
+
+旧写法 `min(earliest_point, today-365)` 里 `earliest_point` 是库里最早的分区
+（2004-03-22），于是「历史不足 1 年则回补」这条判断**永远走不到它想走的那一支**，
+起点恒为 2004。新语义只有两条：
+
+- 历史已够 1 年 → 从 `kline_etf_enriched` / `kline_etf_daily` 两张表里**更靠前的那个末日**
+  往后补。`append_etf_daily` 是 merge 语义，与末日重叠是幂等的，顺带修掉末日的残缺行；
+- 历史不足 1 年（新装/换库）→ 才回补到 1 年前；**完全空库**仍回补 3 年（二开保留，上游为 1 年）。
+
+中间的历史空洞**不在这里扫** —— 那是完整性扫描（`etf_stale_day`）的职责。在这里顺手扫全历史，
+就是每晚固定多烧 57 分钟。
+
+**48.2.2 状态登记下沉进 `run_now`，并删掉 `on_result` 钩子**
+
+`pipeline_state` 原先只在调度路径通过 `_run_tracked(on_result=...)` 登记，
+于是 `/api/pipeline/run` 和 `repair_daily` 直接调 `run_now` 时**完全没有留痕**。
+现在 `_record_state` 在 `run_now` 末尾自己调用，`state_day` / `trigger` 通过
+`_run_tracked` 的 `**fn_kwargs` 一路透传（只在非 None 时下传，`_instruments_task`
+这类只认 `on_progress` 的任务不受影响）。
+
+`on_result` 是**删除**而不是保留：留一个「跑完再回调写状态」的入口，下一处调用方
+迟早还会漏记。`_run_tracked` 的 docstring 里写明了这一点。
+
+**48.2.3 连续未就绪熔断（`RETRY_MAX_CONSECUTIVE_FAILURES = 3`）**
+
+同一交易日连续 3 轮未就绪 → 停止自动补跑，并通过 wb 推一次告警。3 轮足够区分
+「源端数据晚了」（通常 1–2 轮自愈）和「管道坏了」。告警标记写在状态文件
+（`retry_escalated_at`）而不是进程内变量 —— 服务重启后仍记得今天已经报过。
+
+判据用 `core_ready` 而不是「有没有抛异常」：11-10 的 10 轮里多数是跑完、不抛、
+只是数据不全，对下游来说结果一样。
+
+**48.2.4 08:00 告警报「最近一个未就绪的交易日」（`last_unready_trading_day`）**
+
+从 `today` 的**上一交易日**往回找，最多看 10 个交易日。`today` 本身不参与判定：
+它的管道要到当天盘后才会跑，早上没有状态是正常形态，不是「未就绪」。
+更早的日子即使缺数也已过处置窗口，每天重复报旧账会让告警失去信噪比。
+
+**48.2.5 历史缺口修补后置 + 尽力而为**
+
+`repair_known_data` 从 `run_now` 最前面（无 try 包裹）移到**当日日K同步之后**，并包在
+try 里：失败只 `WARN` + 计入 `result["repair_failures"]`，**不进 `stage_errors`**
+（进了就会在管道末尾抛 `PipelineStageError` → job 标 failed，又变成「历史缺口让今天显示失败」）。
+`JobCancelledError` 不吞，取消语义照常。
+
+这是 §47 的纵深防御：§47 修的是那次的具体根因（休市日被跨资产分区反推成候选缺口），
+本条保证**下一次**任何修补失败都不会把当日数据一起拖下去。
+
+### 48.3 关键取舍：分区命名问题在**读侧**修，不动 `kline_sync.py`
+
+`part-stream-{i}.parquet` 这个首写命名是上游写入路径的既有行为。最直接的做法是
+把 `kline_sync.py` 的写入改成 `part.parquet`，但 **`kline_sync.py` 恰好是自 baseline
+（`78def8bc`，v0.3.34）以来上游唯一改过的后端文件**（上游新增
+`from app.parquet import scan_daily_parquet`，把 `pl.scan_parquet(existing)` 换掉）。
+在它上面加改动，等于把「升级时唯一的一处冲突」从 1 个变成 2 个，且新冲突落在写路径上。
+
+所以改读侧，全部落在本地独占模块里：
+
+- `pipeline_state.py` 三处读点（`enriched_rows_for` / `close_basis_ratio` / `etf_coverage`）
+  改为 glob `part*.parquet`；
+- `tickflow/repository.py::partition_parquets` 本来就 glob `part*.parquet`（本地新增，
+  上游 0 处），`indicators/pipeline.py` 按 `date=*` 目录扫 —— 主链路已容忍两种命名。
+
+**残余风险（明确记录）**：`app/` 下仍有约 151 处拼死 `part.parquet` 的读点，
+集中在 `services/ext_data.py`、`tickflow/repository.py`、`api/ext_data.py`。
+但 enriched 分区由 `indicators/pipeline.py` 写成 `part.parquet`，首写流命名的风险实际
+只集中在 `kline_daily` / `kline_etf_daily`，而这两张表的主读点已容忍两种命名。
+真要彻底消除，应在上游接受「写入恒为 `part.parquet`」之后随版本升上来，而不是在这里打补丁。
+
+### 48.4 验证
+
+- `test_etf_daily_sync_start.py`（6 条）：历史够 1 年续传、两张表末日取更早、
+  历史不足回补 1 年、空库 3 年、`kline_etf_daily` 目录缺失时不得退回 2004。
+- `test_pipeline_state.py`：熔断计数（尾部连续段，中间成功一次即清零）、
+  一次性告警（重启不重推）、`last_unready_trading_day` 不含今天、周末跳过、
+  只有 `part-stream-*.parquet` 的分区也要读到行数。
+- `test_daily_pipeline_retry_target.py`：cron（0 参）与补跑（1 参）两种调用形态，
+  以及 `state_day` / `trigger` 一路透传到 `record_attempt`。
+- 影响面回归：`test_pipeline_state` / `test_daily_pipeline_retry_target` /
+  `test_known_gaps` / `test_mining_schedule` / `test_pipeline_capacity` /
+  `test_daily_health_state` / `test_data_integrity` / `test_etf_daily_sync_start`
+  共 144 项通过；`test_partition_stream_naming` / `test_daily_partition_quote_ts` /
+  `test_enriched_partial_partition` / `test_integrity_self_check` 共 55 项通过。
+
+### 48.5 未做
+
+| 项 | 为什么不改 |
+|---|---|
+| 改 `kline_sync.py` 写入名为 `part.parquet` | 上游唯一改动文件，见 48.3；代价是把升级冲突从 1 处变成 2 处，收益可由读侧等价取得 |
+| 把 ETF 覆盖并进 `core_ready` | 会让重试整夜重跑整条管道（`pipeline_state.etf_coverage` 的 docstring 记了这条）；现在只单独报，由 08:00 告警说出 |
+| 熔断后自动降级为「只补关键表」 | 缺一张表是不是「可接受」是业务判断，不该由调度器替人决定；停手 + 报一次更诚实 |
+
+## §49 文档治理：过期归档、清单补登记、ext 侧缺口实测（2026-11-12）
+
+本轮不改业务代码，只做三件事：把**说错的**改对、把**结束的**归档、把**漏登记的**补上。
+记在这里是因为其中两项会影响升级复核的判断。
+
+### 49.1 归档
+
+23 份已结束的施工文档移入 [`docs/archive/`](archive/README.md)（一次性交接、当次审核报告、
+专项待办、历史盘点）。`archive/README.md` 逐份写了「是什么 / 为什么归档」。
+留在 `docs/` 根的是活文档（`data-structure.md`、`data-dictionary.md`、`upgrade-manifest.yaml`、
+`known-gaps.yaml`、本台账）与设计文档（`axdata-integration-design.md` 等）。
+
+被代码注释按**章节号**引用的两份（`data-remediation-plan-2026-11-05.md` 的 `R3`/`§8.1`/`§8.2`、
+`data-architecture-todo-2026-11-07.md` 的 `D16`）是**归档而不是删除**，4 处注释路径已同步改到
+`docs/archive/`。归档后全仓 Markdown 链接 0 断链。
+
+### 49.2 升级面清单补登记 6 个隐性分叉
+
+`scripts/ops/upgrade_surface.py` 之前一直报 6 个 `[FAIL] 官方文件被修改但未登记`：
+`data_providers/minute_normalizer.py`、`factors/ext_factors.py`、`services/minute_gaps.py`、
+`services/mining_preflight.py`、`services/screener.py`、`services/screener_work.py`。
+现在全部登记进 `core_patches`（72 条），脚本输出 `OK: 所有官方文件改动都已登记`。
+
+同时修了脚本自身一个错误语义：它把「`HEAD` != 清单 `baseline`」报成 WARN，但 baseline 是
+**上次落地的上游 tag**，本地二开提交本来就在它后面（当前 133 个）。改成只在
+「baseline 不在 `HEAD` 祖先链上」时才 WARN —— 那才说明清单基线写错了或换了分支。
+
+`upgrade-playbook.md` 的「基线」一段此前还写着 `v0.3.33` / `4f63c6cc`（v0.3.34 升级前的旧值），已改。
+
+### 49.3 ext 侧缺口：三处实测（改的是文档，缺陷仍在）
+
+治理 ETF 缺口文档时核对数字，发现「日K 补完了」被当成了「补完了」：
+
+| # | 事实 | 性质 |
+|---|---|---|
+| N-1 | `kline_etf_daily_ext` 缺 508/180 **1,858 行 / 23 天**；存在的 2,098 行 `pre_close`/`pct_chg` 零 NULL | 补数流程漏一步：`export_day` 只从 axdata `daily` 取数，而 LGDB 断供的那 80 只在 axdata 里也没有 |
+| N-2 | 2026-10-22 / 10-23 / 11-02 **两张 ext 表都没有分区**，日K 有 7,738 / 7,742 / 7,748 行 | `data_health._common_day(daily, ext)` 会退回上一个有 ext 的日子，**健康检查看不见** |
+| N-3 | 2026-11-11 `kline_etf_daily_ext` 有 76 行 `axdata:tdx`，`kline_etf_daily` 无对应日K | 写侧缺「与日K键重合」守卫；ETF 健康检查因此 `status=red` |
+
+三处均**未修**，只把事实写进 `docs/etf-daily-gap-todo-2026-11-10.md`（T6.1~T6.3）与
+`docs/etf-gap-execution-plan-2026-11-10.md`（新增 7.1 节），并把 `known-gaps.yaml` 的
+`etf-ext-fund-classes-2026-11-05` 从「字段持续返回空」改成按 `(symbol,date)` 键重测的准确描述。
+
+另外 ext 表有**三代 schema**（13 / 16 / 17 列，2026-10-26 与 10-29 各变一次），
+跨分区读必须 `union_by_name=true`，否则在 2026-10-26 之前的分区上读 `turnover` 直接抛
+`BinderException`。

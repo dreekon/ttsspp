@@ -31,6 +31,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
+from functools import lru_cache
 from pathlib import Path
 
 import polars as pl
@@ -458,6 +459,19 @@ def _trading_calendar() -> set[date] | None:
         return _CAL[1]
 
 
+@lru_cache(maxsize=8)
+def _local_open_days(path: str, mtime: int, size: int) -> frozenset[date]:
+    """本地日历按 stat 缓存: 自检与状态写入都调它, 不能每次重读 parquet。"""
+    try:
+        df = pl.read_parquet(path, columns=["date", "is_open"])
+    except Exception:  # noqa: BLE001 — 交给调用方按「日历不可用」退化
+        logger.warning("本地交易日历读取失败: %s", path, exc_info=True)
+        return frozenset()
+    if df.is_empty():
+        return frozenset()
+    return frozenset(df.filter(pl.col("is_open"))["date"].to_list())
+
+
 def _scan_calendar(data_dir: Path) -> set[date] | None:
     """自检用交易日历：fuyao 优先，不可用时读本地 `trading_calendar/all.parquet`。
 
@@ -471,18 +485,13 @@ def _scan_calendar(data_dir: Path) -> set[date] | None:
     calendar = _trading_calendar()
     if calendar is not None:
         return calendar
+    path = Path(data_dir) / "trading_calendar" / "all.parquet"
     try:
-        path = Path(data_dir) / "trading_calendar" / "all.parquet"
-        if not path.exists():
-            return None
-        df = pl.read_parquet(path, columns=["date", "is_open"])
-        if df.is_empty():
-            return None
-        opened = set(df.filter(pl.col("is_open"))["date"].to_list())
-        return opened or None
-    except Exception:  # noqa: BLE001 — 本地日历坏了仍回退原逻辑
-        logger.warning("本地交易日历读取失败: %s", data_dir, exc_info=True)
+        info = path.stat()
+    except OSError:
         return None
+    opened = _local_open_days(str(path), info.st_mtime_ns, info.st_size)
+    return set(opened) or None
 
 
 def scan_recent_integrity(
@@ -535,7 +544,14 @@ def scan_recent_integrity(
         else:
             unconfirmed = weekdays - known_days
             candidates = weekdays & known_days
-        candidates |= {d for d in known_days if window_start <= d < today}
+        # 有权威日历时, 日历之外的分区不能反过来证明「当天开市」。指数表混有
+        # 港股指数 (000867.SH/000869.SH), 它们在 A 股劳动节仍有行情; 旧逻辑把
+        # 这类分区并入候选日, 于是 2026-05-04/05 被当成股票/ETF 的缺失交易日,
+        # 反复登记 missing 并锁死计算 — 数据源永远不可能返回这两天。
+        candidates |= {
+            d for d in known_days
+            if window_start <= d < today and (calendar is None or d in calendar)
+        }
         candidates |= unconfirmed
 
     total = max(1, len(selected) * len(candidates))

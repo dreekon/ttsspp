@@ -1,4 +1,4 @@
-"""除权参考价口径（2026-11-05 实测结论，见 docs/data-remediation-plan-2026-11-05.md §8.2）。
+"""除权参考价口径（2026-11-05 实测结论，见 docs/archive/data-remediation-plan-2026-11-05.md §8.2）。
 
 `kline_daily_ext.pre_close` 是「原始昨收」，`pct_chg` 的分母是「交易所除权参考价」，
 两者只在非除权日相等。任何用 `close/pre_close-1` 算涨跌幅的代码都会在除权日错。

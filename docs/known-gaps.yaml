@@ -5,17 +5,33 @@
 # 观测日期与处置方式。
 #
 # 匹配语义（data_integrity / daily_health 共用）：
-#   - table 精确相等；kind 可选（字符串或列表）；
+#   - table 精确相等；
+#   - kind **必填**（字符串或列表）；缺 kind 的登记项不生效 ——
+#     否则一次登记会顺手吞掉该表日后出现的任何新问题；
 #   - since / until 为含端点的日期区间；
+#   - **没有 until 时不再无限期向后覆盖**（见 services/known_gaps.py
+#     gap_effective_until）：写了 review_by 就覆盖到 review_by，两者都没写
+#     就只覆盖 since 当天，并打 WARN；
 #   - symbols 为精确代码列表，symbol_prefixes 为代码前缀列表；
 #   - 多品种 issue 必须全部命中才算 accepted（避免掩盖新增品种）；
 #   - 只有 status: accepted 参与降级；open / closed 仍按普通问题处理。
+#
+# 为什么强制写截止日：2026-11-10 的整日断更，就是被 `etf-lof-sparse-2026-10-30`
+# 这条只写了 since 的登记降级成「已接受」的 —— 一条为 10-30 那几只低流动性 LOF
+# 写的登记，在 12 天后自动成了 11-10 的通行证。开区间的覆盖长度等于「你下次
+# 再打开这个文件的时间」，这个默认值不能接受。
+#
+# 两类缺口两种写法：
+#   - 单次事故（某天某些代码缺数）→ 写 until，精确到那天；
+#   - 结构性缺口（源端长期不覆盖某类品种）→ 写 review_by，到期自动失效，
+#     强制重新评估。**不要**用无限期登记来「先让它绿着」。
 version: 1
 gaps:
   - id: index-fuyao-unsupported
     table: kline_index_daily
     kind: coverage
     since: "2026-11-04"
+    review_by: "2026-12-11"
     status: accepted
     reason: >-
       fuyao 指数接口固定缺少约 30 只中证/债券/外汇指数，另有 899050.BJ
@@ -29,6 +45,7 @@ gaps:
     table: kline_index_daily
     kind: symbol_regression
     since: "2026-11-04"
+    review_by: "2026-12-11"
     status: accepted
     symbols:
       - 000013.SH
@@ -73,6 +90,7 @@ gaps:
     table: kline_etf_daily
     kind: symbol_regression
     since: "2026-10-30"
+    review_by: "2026-12-11"
     status: accepted
     symbol_prefixes:
       - "160"
@@ -142,6 +160,7 @@ gaps:
     table: adj_factor_etf
     kind: coverage
     since: "2026-07-01"
+    review_by: "2026-12-11"
     status: accepted
     reason: >-
       LGDB 的 ETF ext 在 2026-07-01 之前不提供 pre_close/pct_chg，
@@ -152,6 +171,7 @@ gaps:
     table: instruments_etf
     kind: denominator
     since: "2026-11-05"
+    review_by: "2026-12-11"
     status: accepted
     reason: 维表含少量“认购款”占位行，不是可交易 ETF。
     mitigation: 2026-11-06 已落 status=placeholder + is_tradable=false。
@@ -173,6 +193,7 @@ gaps:
     table: fund_nav
     kind: coverage
     since: "2026-11-05"
+    review_by: "2026-12-11"
     status: accepted
     reason: 净值采集池仍是 S8 的 15 只，LGDB 也只覆盖同一小池。
     mitigation: 扩 eastmoney 采集池后再计算全市场 ETF 溢价率。
@@ -181,6 +202,7 @@ gaps:
     table: kline_daily_ext
     kind: consistency
     since: "2026-11-05"
+    review_by: "2026-12-11"
     status: open
     reason: >-
       50 只 2026-05 之后上市的新股/北交所股票已在 kline_daily，但 LGDB 日K
@@ -198,17 +220,28 @@ gaps:
     table: kline_etf_daily_ext
     kind: coverage
     since: "2026-11-05"
+    review_by: "2026-12-11"
     status: open
     reason: >-
-      508 沪 REIT、180 封闭基金、158 新 ETF 等 106 只在 ETF 日K中存在，但
-      LGDB 日K扩展表近期持续返回空（11-04/11-03/10-30 同样为空），属源端
-      不覆盖的基金类别。
-    mitigation: 等 LGDB 扩类目；或接入其他基金扩展字段源后回填，禁止用昨收伪造。
+      508 沪 REIT、180 封闭基金、158 新 ETF 等基金类别在 ETF 日K中存在，但
+      LGDB 日K扩展表整行不返回，属源端不覆盖的基金类别。**2026-11-12 按
+      (symbol,date) 键重测**：2026-09-01~11-11 区间 508/180 在 kline_etf_daily
+      有 3,784 行，ext 里整行缺 1,858 行 / 23 天；ext 里存在的 2,098 行
+      pre_close / pct_chg 均为 0 个 NULL —— 所以是「缺行」不是「字段为空」，
+      原先写的「字段持续返回空」不准确。
+      其中 10-08~11-09 的 1,600 行是 T4 从 TDX 补进日K、ext 未同步；
+      10-22 / 10-23 / 11-02 三天是两张 ext 表整日没有分区（axdata 有数据，
+      可回补，属待修不属本登记）。本登记只覆盖「LGDB 源端确实没有」的部分。
+    mitigation: >-
+      等 LGDB 扩类目；或接入其他基金扩展字段源后回填，禁止用昨收伪造。
+      复核方法：同日 kline_etf_daily 与 kline_etf_daily_ext 的 symbol 差集，
+      再与 axdata `daily` 当日同码段行数对照（axdata 有 → 可回补；没有 → 源端缺）。
 
   - id: bj-minute-missing-2026-11-10
     table: kline_minute
     kind: coverage
     since: "2026-11-10"
+    review_by: "2026-12-11"
     status: open
     symbol_prefixes:
       - "920"
