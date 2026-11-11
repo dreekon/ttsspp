@@ -51,7 +51,10 @@ _SCHEMA = {
 _RELOAD_TTL_S = 300.0  # 日历每天只变一次，5 分钟够用；避免每次判定都读盘
 
 _lock = threading.Lock()
-_cache: tuple[float, pl.DataFrame | None] = (0.0, None)
+# (取数时刻, 来源文件, 表)。**必须带来源路径**：同一进程内测试/多数据目录部署会
+# 交替读不同 data_dir，只按时间缓存会把上一个目录的日历当成这个目录的答案
+# （2026-11 实测：助手覆盖率检查在 tmp 数据目录里读到了仓库根的日历）。
+_cache: tuple[float, Path | None, pl.DataFrame | None] = (0.0, None, None)
 
 
 def _calendar_path(data_dir: Path) -> Path:
@@ -69,25 +72,25 @@ def load(data_dir: Path, *, force: bool = False) -> pl.DataFrame | None:
     import time as _time
 
     now = _time.monotonic()
+    path = _calendar_path(data_dir).resolve()
     with _lock:
-        at, df = _cache
-        if not force and at and (now - at) < _RELOAD_TTL_S:
+        at, cached_path, df = _cache
+        if not force and at and cached_path == path and (now - at) < _RELOAD_TTL_S:
             return df
 
-    path = _calendar_path(data_dir)
     if not path.exists():
         with _lock:
-            _cache = (now, None)
+            _cache = (now, path, None)
         return None
     try:
         df = pl.read_parquet(path).select(list(_SCHEMA))
     except Exception:  # noqa: BLE001 — 日历坏了不能拖垮调用方
         logger.warning("交易日历读取失败: %s", path, exc_info=True)
         with _lock:
-            _cache = (now, None)
+            _cache = (now, path, None)
         return None
     with _lock:
-        _cache = (now, df)
+        _cache = (now, path, df)
     return df
 
 
@@ -228,7 +231,7 @@ def upsert(data_dir: Path, dates: list[date], *, source: str) -> int:
     tmp.replace(path)
 
     with _lock:
-        _cache = (0.0, None)  # 让下次读盘拿到新内容
+        _cache = (0.0, None, None)  # 让下次读盘拿到新内容
     return added
 
 

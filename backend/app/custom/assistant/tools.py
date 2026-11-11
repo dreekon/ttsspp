@@ -1010,10 +1010,12 @@ def _partition_dates(data_dir: Path, subdir: str) -> list[str]:
     return sorted(dates)
 
 
-def _biz_days_behind(latest_iso: str | None, today: date) -> int:
-    """数据最新日落后今天约多少个工作日 — 无交易日历, 按周一~周五近似, 节假日会高估。
+def _biz_days_behind(latest_iso: str | None, today: date, data_dir: Path | None = None) -> int:
+    """数据最新日落后今天多少个交易日; 日历缺失时退回周一~周五近似。
 
-    数的是最新日之后、截至今天 (含) 的工作日: 周五的数据在周六/周日不算落后。
+    数的是最新日之后、截至今天 (含) 的交易日: 周五的数据在周六/周日不算落后。
+    `data_dir` 应传被检查的数据目录 —— 部署可用 `DATA_DIR` 指向别处, 写死仓库
+    根目录会读错日历 (测试里则是根本读不到)。
     """
     if not latest_iso:
         return 0
@@ -1024,11 +1026,21 @@ def _biz_days_behind(latest_iso: str | None, today: date) -> int:
     from app.services import trading_calendar
 
     # backend/app/custom/assistant/tools.py -> 上溯 4 级才是仓库根
-    cal_dir = Path(__file__).resolve().parents[4] / "data"
-    days = trading_calendar.trading_days(latest + timedelta(days=1), today, cal_dir)
-    if days or trading_calendar.load(cal_dir) is not None:
-        # 有日历就按真交易日数（节假日不该算作「落后」）
-        return len(days)
+    cal_dir = Path(data_dir) if data_dir is not None else Path(__file__).resolve().parents[4] / "data"
+    df = trading_calendar.load(cal_dir)
+    if df is not None and not df.is_empty():
+        # 有日历就按真交易日数（节假日不该算作「落后」）；日历止于最近已收盘
+        # 交易日，超出表尾的部分仍按周几近似，不能当成「没落后」。
+        horizon = min(today, df["date"].max())
+        count = 0
+        if horizon > latest:
+            count = len(trading_calendar.trading_days(latest + timedelta(days=1), horizon, cal_dir))
+        cur = horizon
+        while cur < today:
+            cur += timedelta(days=1)
+            if cur.weekday() < 5:
+                count += 1
+        return count
     count = 0
     cur = latest
     while cur < today:
@@ -1101,8 +1113,8 @@ def _check_data_coverage(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
     issues: list[str] = []
     if not daily:
         issues.append("本地没有任何股票日线数据, 请先执行数据同步(盘后管道)。")
-    elif _biz_days_behind(daily_latest, today) >= 1:
-        behind = _biz_days_behind(daily_latest, today)
+    elif _biz_days_behind(daily_latest, today, ctx.data_dir) >= 1:
+        behind = _biz_days_behind(daily_latest, today, ctx.data_dir)
         issues.append(f"日线停留在 {daily_latest}, 落后最近工作日约 {behind} 天(节假日可能高估), 建议补全。")
     if daily and not enriched:
         issues.append("指标数据(enriched)尚未生成, 多数分析页与策略依赖它, 建议运行盘后管道。")

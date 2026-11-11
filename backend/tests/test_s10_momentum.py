@@ -258,6 +258,54 @@ def test_is_contiguous_detects_missing_trading_day():
     assert m._is_contiguous([date(2026, 10, 22)]) is False
 
 
+def test_is_contiguous_uses_calendar_holidays(monkeypatch):
+    """长假不是缺日：国庆前后两个交易日必须判为连续（按周几会误判为不连续）。"""
+    import polars as pl
+
+    from app.services import trading_calendar
+
+    # 2026 国庆休市 10-01 ~ 10-07，10-08 复市
+    opened = [date(2026, 9, 30), date(2026, 10, 8), date(2026, 10, 9)]
+    fake = pl.DataFrame(
+        {
+            "date": opened,
+            "is_open": [True] * len(opened),
+            "source": ["test"] * len(opened),
+            "updated_at": [None] * len(opened),
+        },
+        schema={"date": pl.Date, "is_open": pl.Boolean, "source": pl.Utf8,
+                "updated_at": pl.Datetime("us")},
+    )
+    monkeypatch.setattr(trading_calendar, "load", lambda *_a, **_kw: fake)
+
+    assert m._is_contiguous([date(2026, 9, 30), date(2026, 10, 8)]) is True
+    # 跳过 10-08（复市首日）则确属缺日
+    assert m._is_contiguous([date(2026, 9, 30), date(2026, 10, 9)]) is False
+
+
+def test_is_contiguous_falls_back_to_weekdays_outside_calendar_range(monkeypatch):
+    """日历覆盖不到的日期仍按周几判定，不能因为表里没有就放过。"""
+    import polars as pl
+
+    from app.services import trading_calendar
+
+    fake = pl.DataFrame(
+        {
+            "date": [date(2026, 1, 5)],
+            "is_open": [True],
+            "source": ["test"],
+            "updated_at": [None],
+        },
+        schema={"date": pl.Date, "is_open": pl.Boolean, "source": pl.Utf8,
+                "updated_at": pl.Datetime("us")},
+    )
+    monkeypatch.setattr(trading_calendar, "load", lambda *_a, **_kw: fake)
+
+    # 2026-11-10(周二) → 11-12(周四) 中间 11-11 是工作日，表外也要判缺日
+    assert m._is_contiguous([date(2026, 11, 10), date(2026, 11, 12)]) is False
+    assert m._is_contiguous([date(2026, 11, 13), date(2026, 11, 16)]) is True
+
+
 def test_symbol_of_maps_exchange_suffix():
     assert m._symbol_of("159915") == "159915.SZ"
     assert m._symbol_of("588000") == "588000.SH"

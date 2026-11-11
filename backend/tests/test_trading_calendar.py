@@ -20,7 +20,7 @@ from app.services import trading_calendar as tc
 @pytest.fixture()
 def data_dir(tmp_path, monkeypatch):
     """隔离的数据目录，并清掉模块级缓存，避免用例之间互相污染。"""
-    monkeypatch.setattr(tc, "_cache", (0.0, None))
+    monkeypatch.setattr(tc, "_cache", (0.0, None, None))
     return tmp_path
 
 
@@ -141,7 +141,7 @@ def test_corrupt_table_degrades_to_none(data_dir, monkeypatch):
     path = tc.calendar_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"not a parquet file")
-    monkeypatch.setattr(tc, "_cache", (0.0, None))
+    monkeypatch.setattr(tc, "_cache", (0.0, None, None))
     assert tc.load(data_dir, force=True) is None
 
 
@@ -153,3 +153,22 @@ def test_cache_returns_same_object_until_forced(data_dir, monkeypatch):
     tc.upsert(data_dir, [date(2026, 10, 29)], source="eltdx")
     third = tc.load(data_dir)
     assert third is not None and third.height == 2
+
+
+def test_cache_is_keyed_by_data_dir(tmp_path, monkeypatch):
+    """不同数据目录必须各自读盘：只按时间缓存会把 A 目录的日历当成 B 目录的答案。"""
+    monkeypatch.setattr(tc, "_cache", (0.0, None, None))
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    _seed(a, [date(2026, 10, 30)])
+
+    assert tc.load(a) is not None
+    # b 没有日历表 → 必须是 None，而不是复述 a 的结果
+    assert tc.load(b) is None
+    assert tc.is_trading_day(date(2026, 10, 30), b) is None
+
+    _seed(b, [date(2026, 10, 29)])
+    df_b = tc.load(b)
+    assert df_b is not None and df_b.height == 1
+    assert df_b["date"].to_list() == [date(2026, 10, 29)]

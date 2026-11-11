@@ -313,9 +313,23 @@ def test_summarize_action_results() -> None:
 
 # ── 数据完整性检查 + 数据补全 ─────────────────────────────────────
 
-def _make_partitions(data_dir: Path, subdir: str, dates: list[str]) -> None:
+def _make_partitions(
+    data_dir: Path, subdir: str, dates: list[str], *, with_data: bool = False,
+) -> None:
+    """建 date= 分区目录。`with_data=True` 时落一个最小 parquet。
+
+    分钟K 的覆盖判定走 `partition_has_data`（目录存在但没落文件 = 尚未发布），
+    只建空目录不算「有分钟数据」—— 需要模拟已发布的用例必须显式写文件。
+    """
+    import polars as pl
+
     for d in dates:
-        (data_dir / subdir / f"date={d}").mkdir(parents=True, exist_ok=True)
+        part = data_dir / subdir / f"date={d}"
+        part.mkdir(parents=True, exist_ok=True)
+        if with_data:
+            pl.DataFrame({"symbol": ["600519.SH"], "close": [1.0]}).write_parquet(
+                part / "part.parquet"
+            )
 
 
 def test_check_data_coverage_reports_gaps(tmp_path: Path) -> None:
@@ -344,7 +358,7 @@ def test_check_data_coverage_fresh_data_has_few_issues(tmp_path: Path) -> None:
     today_str = assistant_tools.cn_today().isoformat()
     _make_partitions(tmp_path, "kline_daily", [today_str])
     _make_partitions(tmp_path, "kline_daily_enriched", [today_str])
-    _make_partitions(tmp_path, "kline_minute", [today_str])
+    _make_partitions(tmp_path, "kline_minute", [today_str], with_data=True)
     fin = tmp_path / "financials" / "metrics" / "part.parquet"
     fin.parent.mkdir(parents=True, exist_ok=True)
     pl.DataFrame({"symbol": ["600519.SH"], "period_end": ["2026-06-30"]}).write_parquet(fin)
@@ -356,7 +370,33 @@ def test_check_data_coverage_fresh_data_has_few_issues(tmp_path: Path) -> None:
     assert result["financials"]["metrics"]["latest_period"] == "2026-06-30"
 
 
-def test_biz_days_behind_counts_workdays_after_latest_up_to_today() -> None:
+def _write_calendar(data_dir: Path, start: str, end: str, holidays: list[str] = ()) -> None:
+    """写最小交易日历表：区间内每天一行，周末与 `holidays` 标休市。"""
+    import polars as pl
+    from datetime import date as date_cls
+    from datetime import timedelta as td
+
+    closed = set(holidays)
+    d0, d1 = date_cls.fromisoformat(start), date_cls.fromisoformat(end)
+    rows = []
+    for i in range((d1 - d0).days + 1):
+        d = d0 + td(days=i)
+        rows.append({
+            "date": d,
+            "is_open": d.weekday() < 5 and str(d) not in closed,
+            "source": "test",
+        })
+    path = data_dir / "trading_calendar" / "all.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        rows,
+        schema={"date": pl.Date, "is_open": pl.Boolean, "source": pl.Utf8},
+    ).with_columns(
+        pl.lit(None, dtype=pl.Datetime("us")).alias("updated_at"),
+    ).select("date", "is_open", "source", "updated_at").write_parquet(path)
+
+
+def test_biz_days_behind_counts_workdays_after_latest_up_to_today(tmp_path: Path) -> None:
     """落后天数按**交易日历**计，不是按周一~周五。
 
     2026-09-25 是中秋节休市，所以「9-24 的数据在 9-26 落后 1 天」这个直觉
@@ -365,13 +405,16 @@ def test_biz_days_behind_counts_workdays_after_latest_up_to_today() -> None:
     """
     from datetime import date as date_cls
 
+    _write_calendar(tmp_path, "2026-09-01", "2026-10-31", holidays=["2026-09-25"])
+
     thu, sat, sun, mon = (date_cls(2026, 9, d) for d in (24, 26, 27, 28))
     mid_autumn = date_cls(2026, 9, 25)
-    assert assistant_tools._biz_days_behind("2026-09-24", sat) == 0  # 9-25 休市，9-24 即当周尾
-    assert assistant_tools._biz_days_behind("2026-09-24", sun) == 0
-    assert assistant_tools._biz_days_behind("2026-09-24", mon) == 1  # 9-28 周一的日K还没有
-    assert assistant_tools._biz_days_behind("2026-09-24", thu) == 0
-    assert assistant_tools._biz_days_behind("2026-09-25", mid_autumn) == 0  # 休市日本身不算落后
+    behind = lambda latest, today: assistant_tools._biz_days_behind(latest, today, tmp_path)
+    assert behind("2026-09-24", sat) == 0  # 9-25 休市，9-24 即当周尾
+    assert behind("2026-09-24", sun) == 0
+    assert behind("2026-09-24", mon) == 1  # 9-28 周一的日K还没有
+    assert behind("2026-09-24", thu) == 0
+    assert behind("2026-09-25", mid_autumn) == 0  # 休市日本身不算落后
 
 
 def test_check_data_coverage_weekend_with_friday_data_has_no_lag_issue(

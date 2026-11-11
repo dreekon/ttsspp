@@ -23,8 +23,10 @@ import logging
 import math
 import time
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import httpx
+import polars as pl
 
 from app.services import lgdb_fetch
 from app.services.symbol_codec import symbol_from_bare
@@ -49,6 +51,9 @@ _CACHE: dict[str, tuple[float, list[dict]]] = {}
 _LOCAL_LOOKBACK_DAYS = 180
 # 本地最后一根日K 距今超过该天数 → 视为本地停更，回落 LGDB
 _LOCAL_STALE_DAYS = 7
+# 交易日历默认位置：backend/app/services/s10_momentum.py → parents[3] 才是仓库根。
+# 有 repo 时优先用 `repo.store.data_dir`（测试/多数据目录部署才拿得到正确日历）。
+_DEFAULT_CALENDAR_DIR = Path(__file__).resolve().parents[3] / "data"
 
 # 加权线性回归预计算常量（指数权重，与脚本 _W/_X/_WS/_WX/_W_DENOM 同式）
 _W = [math.exp(i / (SLOPE_PERIOD - 1)) for i in range(SLOPE_PERIOD)]
@@ -171,7 +176,8 @@ def _rows_from_local(code: str, repo, today: date | None = None) -> list[dict] |
         return None
     # 完整性：末尾窗口内缺交易日 → 本地不可靠，回落 LGDB
     window = [_to_date(r.get("date")) for r in rows[-SLOPE_PERIOD:]]
-    if any(d is None for d in window) or not _is_contiguous(window):  # type: ignore[arg-type]
+    data_dir = getattr(getattr(repo, "store", None), "data_dir", None)
+    if any(d is None for d in window) or not _is_contiguous(window, data_dir):  # type: ignore[arg-type]
         logger.debug("S10 动量: 本地日K %s 末尾窗口存在缺日，回落 LGDB", code)
         return None
     # 本地表无 pct_chg：按相邻 close 反推涨跌幅，供 adjust_for_ex_dividend 识别拆分断崖
@@ -191,30 +197,40 @@ def _rows_from_local(code: str, repo, today: date | None = None) -> list[dict] |
     return out
 
 
-def _is_contiguous(days: list[date]) -> bool:
+def _is_contiguous(days: list[date], data_dir: Path | None = None) -> bool:
     """days（升序）内是否**没有缺失交易日**。
 
-    只用交易日历判断：日历不可用时退化为「间隔 ≤ 4 自然日」（覆盖周末 + 单日休市），
-    宁可放过一次长假误判，也不因为日历故障把整个本地源关掉。
+    以本地交易日历表（`data/trading_calendar/all.parquet`）为准 —— 只跳周末的近似
+    会把节假日判成缺日、也会把「周中缺一天」误判成连续（2026-10-22 空洞即此故，
+    错位的 15 日窗口会让斜率偏移约 0.1）。
+
+    日历不可用时退化为「中间只允许周末」：长假后的窗口会被判为不连续并回落 LGDB。
+    这是刻意的保守取舍 —— 少用几天本地数据只是慢一点，把缺日当连续会直接算错动量。
     """
     if len(days) < 2:
         return False
-    gaps = [(days[i] - days[i - 1]).days for i in range(1, len(days))]
     try:
-        from app.services.data_integrity import _trading_calendar
+        from app.services import trading_calendar
 
-        cal = _trading_calendar()
-    except Exception:  # noqa: BLE001
-        cal = None
-    if cal:
-        for i in range(1, len(days)):
-            d = days[i - 1] + timedelta(days=1)
-            while d < days[i]:
-                if d in cal:
-                    return False
-                d += timedelta(days=1)
-        return True
-    return all(g <= 4 for g in gaps)
+        df = trading_calendar.load(Path(data_dir or _DEFAULT_CALENDAR_DIR))
+        if df is not None and not df.is_empty():
+            opened = set(df.filter(pl.col("is_open"))["date"].to_list())
+            lo, hi = df["date"].min(), df["date"].max()
+        else:
+            opened, lo, hi = None, None, None
+    except Exception:  # noqa: BLE001 — 日历坏了按无日历处理，不拖垮动量面板
+        opened, lo, hi = None, None, None
+    for i in range(1, len(days)):
+        d = days[i - 1] + timedelta(days=1)
+        while d < days[i]:
+            # 日历覆盖不到该日（超出表的起止范围）时仍按周几兜底，不静默放过
+            is_open = (d in opened) if opened is not None and lo <= d <= hi else None
+            if is_open is None:
+                is_open = d.weekday() < 5
+            if is_open:
+                return False
+            d += timedelta(days=1)
+    return True
 
 
 def _to_date(v) -> date | None:
