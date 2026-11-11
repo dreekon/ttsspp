@@ -3483,7 +3483,10 @@ class KlineRepository:
             ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
             out = base / f"date={ds}" / "part.parquet"
             out.parent.mkdir(parents=True, exist_ok=True)
-            self._optimistic_upsert_partition(out, date_df, publication)
+            # canonical: quote_ts 不跨帧继承，见 _optimistic_upsert_partition 文档。
+            self._optimistic_upsert_partition(
+                out, date_df, publication, inherit_quote_ts=False
+            )
 
     @staticmethod
     def _partition_fingerprint(path: Path) -> tuple[int, int] | None:
@@ -3501,6 +3504,7 @@ class KlineRepository:
         publication: EnrichedPublication | None,
         *,
         retries: int = 3,
+        inherit_quote_ts: bool = True,
     ) -> None:
         """单分区 merge-upsert: polars 读/合并/排序在 _write_lock 外, 锁内只做
         指纹校验 + 原子替换 + commit。
@@ -3509,6 +3513,14 @@ class KlineRepository:
         _write_lock 内悬死, 全局写锁被永久持有, 所有写路径排队冻结。乐观模式
         把读/算移出锁外; 锁内用指纹确认基底未被其他写入者改动, 失配则重试,
         重试耗尽退回锁内直读直写 (正确性优先, 牺牲隔离性)。
+
+        `inherit_quote_ts` 区分两种表的语义:
+        - live 表 (True): 盘中反复 upsert, 新帧常只带价格/成交量, 必须继承
+          已有的 `quote_ts`, 否则每次合并都会把「这是几点抓的」抹掉;
+        - canonical 表 (False): `quote_ts` 是「这一行是不是盘中快照」的判定
+          依据。权威批次行按契约不带它 (= null), 若从旧盘中行继承, 数值已是
+          收盘定版却仍被判成 snapshot, 整分区反复触发重算与 409
+          (2026-11-10 实测 2,149 行全部中招)。
         """
         def _merge(existing: pl.DataFrame) -> pl.DataFrame:
             if existing.is_empty():
@@ -3517,10 +3529,13 @@ class KlineRepository:
                 subset=["symbol", "date"], keep="last"
             )
             # 新写入帧可能没有 source/quote_ts（例如只更新价格/成交量的补数帧）。
-            # upsert 后 null 不应把已有溯源/行情时间戳抹掉；新行仍保持 null。
+            # upsert 后 null 不应把已有溯源抹掉；新行仍保持 null。
             preserve = [
-                column for column in ("source", "quote_ts")
-                if column in existing.columns and column in merged.columns
+                column
+                for column in ("source", "quote_ts")
+                if column in existing.columns
+                and column in merged.columns
+                and (inherit_quote_ts or column != "quote_ts")
             ]
             if preserve:
                 old_meta = (
