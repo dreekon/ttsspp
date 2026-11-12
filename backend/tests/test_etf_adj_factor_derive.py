@@ -212,3 +212,44 @@ def test_classify_review_moves_only_splits():
 
     assert splits["symbol"].to_list() == ["159320.SZ"]
     assert remaining["symbol"].to_list() == ["510300.SH"]
+
+
+# ── 事件源接线：旁路失败不得阻断 ext 反推 ────────────────────────────
+
+
+def test_event_source_failure_is_reported_not_raised(tmp_path, monkeypatch):
+    """AxData 不可用 → 返回 (空表, 错误)，而不是抛异常。
+
+    事件源只补 2014–2025 的历史；它挂了不该让当日全市场因子一起停摆。
+    但「源不可用」必须显式返回，否则会被误读成「这段时间没有除权」。
+    """
+    from app.services import etf_adj_factor_from_events as from_events
+    from app.services.etf_adj_factor_derive import _event_rows
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("axdata down")
+
+    monkeypatch.setattr(from_events, "derive", _boom)
+    rows, stats = _event_rows(tmp_path)
+
+    assert rows.is_empty()
+    assert "axdata down" in stats["error"]
+
+
+def test_event_source_rows_are_returned_on_success(tmp_path, monkeypatch):
+    from app.services import etf_adj_factor_from_events as from_events
+    from app.services.etf_adj_factor_derive import _event_rows
+
+    expected = pl.DataFrame(
+        {
+            "symbol": ["159558.SZ"],
+            "trade_date": [dt.date(2026, 7, 9)],
+            "ex_factor": [3.0],
+            "source": ["derived"],
+        }
+    )
+    monkeypatch.setattr(from_events, "derive", lambda *a, **k: expected)
+    rows, stats = _event_rows(tmp_path)
+
+    assert stats == {}
+    assert rows["ex_factor"].to_list() == [3.0]

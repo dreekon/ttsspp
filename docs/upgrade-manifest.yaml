@@ -1030,7 +1030,24 @@ new_modules:
 - path: backend/app/services/etf_adj_factor_derive.py
   kind: runtime
   purpose: ETF 复权因子事件推导（独立 CLI，不参与服务启动）。
-  wired_into: []
+  wired_into:
+  - scripts/ops/etf_adj_factor_daily.sh
+- path: backend/app/services/etf_adj_factor_from_events.py
+  kind: runtime
+  purpose: >-
+    ETF 复权因子第三条来源：从 AxData `fund_etf_dividend` 事件表换算 `ex_factor`，
+    补 2014–2025 的历史缺口。另两条都补不了那段 —— 扶摇 `adj_factor` dump 明确
+    不含 ETF/LOF/REIT，`etf_adj_factor_derive` 依赖的 `kline_etf_daily_ext.pre_close`
+    在 2024 年之前 100% 为空（AxData `daily.pre_close` 对 ETF 在 2025 年之前同样
+    全为空，换源也救不了）。口径是 `ref = 前收 × s_前/s_当 − (u_当−u_前)`，两个
+    累计值取差分；首条事件必须从 `s=1, u=0` 基线起算（新浪 1900-01-01 哨兵行被
+    解析器丢弃）。按代码段分流：ETF 走双通道，`16xxxx` LOF 只走分红通道，因为
+    LOF 的 `s` 是单位换算不是折算。同一 `(s,u)` 连续重复只认最后一行 —— 新浪把
+    `510500` 2022 年的折算值重复挂在 08-26 与 08-29 两天，不去重会产出 +14.3% 的
+    假因子（落在正常拆分区间，阈值分不开；全库 2,715 条里仅此 1 行命中）。
+    与权威 provider 对打 196/267 命中，相对误差中位 0.006%、0 条 >0.1%。
+  wired_into:
+  - backend/app/services/etf_adj_factor_derive.py
 - path: backend/app/services/gtimg_minute.py
   kind: runtime
   purpose: 腾讯 gtimg 分钟K拉取层（1 分钟 OHLC）。

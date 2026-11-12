@@ -321,6 +321,25 @@ def merge_with_existing(existing: pl.DataFrame, clean: pl.DataFrame) -> pl.DataF
     return adj_factor_store.merge(existing, clean, prefer="existing")
 
 
+def _event_rows(data_dir: Path) -> tuple[pl.DataFrame, dict]:
+    """读 AxData 事件表并换算成 `(symbol, trade_date, ex_factor)`。
+
+    失败**不**阻断 ext 反推：事件源只是补历史的一条旁路，它挂了不该让当日
+    全市场因子一起停摆。错误写进 `stats["error"]` 由调用方打印，而不是静默
+    吞掉 —— 「源不可用」和「没有除权」是两件事。
+
+    惰性 import：`app.plugins.axdata.client` 会拉起 httpx，而本模块要能在
+    trading venv（无 httpx）里被导入。
+    """
+    try:
+        from app.services import etf_adj_factor_from_events as from_events
+
+        rows = from_events.derive(data_dir)
+        return rows, {}
+    except Exception as exc:  # noqa: BLE001 — 旁路失败不阻断主链路，但要可见
+        return pl.DataFrame(), {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="ETF 复权因子反推")
     ap.add_argument("--apply", action="store_true", help="写入 adj_factor_etf（默认 dry-run）")
@@ -332,6 +351,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--recompute-start", default=None,
         help="重算起点 ISO 日期；缺省取受影响标的在日K里的最早一根K线",
+    )
+    ap.add_argument(
+        "--no-events", action="store_true",
+        help="只跑 ext 反推，不读 AxData 事件表（离线/排障用）",
     )
     args = ap.parse_args(argv)
 
@@ -350,6 +373,21 @@ def main(argv: list[str] | None = None) -> int:
     if splits.height:
         splits = splits.with_columns(pl.lit("derived_split").alias("source"))
         clean = pl.concat([clean.with_columns(pl.lit("derived").alias("source")), splits])
+
+    # 第三条来源：AxData `fund_etf_dividend` 事件表。ext 反推只能覆盖 ext 有
+    # pre_close 的年份（2026 起），事件表能一直落到 2005 —— 2014–2025 的缺口
+    # 只有它能补。两者都标 `derived`，同键冲突由 `prefer="existing"` 保留 ext 值
+    # （ext 用的是交易所除权参考价，比事件换算更贴近原始口径）。
+    event_stats: dict = {}
+    event_rows = pl.DataFrame()
+    if not args.no_events:
+        event_rows, event_stats = _event_rows(data_dir)
+        if event_rows.height:
+            clean = pl.concat(
+                [clean, event_rows.with_columns(pl.lit("derived").alias("source"))],
+                how="diagonal_relaxed",
+            )
+
     merged = merge_with_existing(existing, clean)
 
     missing = ext_missing_dates(data_dir)
@@ -372,6 +410,17 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  可自动落库         : {clean.height} 行")
     print(f"  其中份额折算       : {splits.height} 行（整数倍，自动落库）")
     print(f"  需人工复核         : {review.height} 行")
+    if not args.no_events:
+        if event_stats.get("error"):
+            print(f"  事件源（AxData）  : 不可用 —— {event_stats['error']}")
+        elif event_rows.height:
+            print(
+                f"  事件源（AxData）  : {event_rows.height} 行 / "
+                f"{event_rows['symbol'].n_unique()} 只 "
+                f"({event_rows['trade_date'].min()} → {event_rows['trade_date'].max()})"
+            )
+        else:
+            print("  事件源（AxData）  : 无事件（表为空或未同步）")
     print(f"合并后               : {merged.height} 行 / {merged['symbol'].n_unique()} 只")
 
     review_path = data_dir / "adj_factor_etf" / "review_needed.json"
