@@ -19,6 +19,7 @@ from pathlib import Path
 
 import polars as pl
 
+from app.core_rules import schema as core_schema
 from app.data_providers.base import AssetType, ProviderRequestError
 from app.data_providers.minute_normalizer import (
     CANONICAL_MINUTE_COLS as CANONICAL_MINUTE_COLS,
@@ -875,11 +876,11 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
 # ===== 分钟 K 同步 =====
 
 # 分钟K分区规范列 (与 custom provider `_normalize_minute` 的 keep 列表一致)。
-# 盘后同步/分时缓冲/单股补齐三条写入链都隐含这 8 列 + source, 缺列即残缺分区。
-_MINUTE_CANONICAL_COLUMNS = (
-    "symbol", "datetime", "open", "high", "low", "close", "volume", "amount",
-    "source",
-)
+# 盘后同步/分时缓冲/单股补齐三条写入链都隐含这 9 列, 缺列即残缺分区。
+#
+# 清单本体在 `app/core_rules/schema.py`（唯一权威）；这里保留同名常量是为了
+# 不动本文件其它调用点。
+_MINUTE_CANONICAL_COLUMNS = core_schema.MINUTE_COLS
 
 
 def _align_minute_columns(df: pl.DataFrame) -> pl.DataFrame:

@@ -158,9 +158,12 @@ core_patches:
   tests:
   - backend/tests/test_minute_provider_stream.py
   - backend/tests/test_minute_timezone_contract.py
+  - backend/tests/test_contract_core_rules.py
   upgrade_action: >-
     上游若也把 `source` 纳入规范列，删本地补丁、只保留 `_normalize_minute` 里的「入参落列」
-    —— 那是入参语义，不是列清单问题。
+    —— 那是入参语义，不是列清单问题。列清单本体已下沉到 `app/core_rules/schema.py`，
+    这里只剩 `CANONICAL_MINUTE_COLS = list(core_schema.MINUTE_COLS)` 这一行别名；
+    上游若提供等价清单，把别名指向上游常量即可，不必删本文件的落列逻辑。
 - path: backend/app/data_providers/custom/provider.py
   level: L3
   purpose: 分钟K规范列顺序、空池快速返回、ETF 分钟窗口放开。
@@ -251,14 +254,36 @@ core_patches:
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
 - path: backend/app/plugins/fuyao/provider.py
   level: L3
-  purpose: 指数日K失败标的清单落日志（回答「缺哪 30 只」）。
+  purpose: >-
+    指数日K失败标的清单落日志（回答「缺哪 30 只」）；除权参考价与涨跌停幅度转发
+    `app/core_rules`（阶段 1，行为不变，只是去掉本文件内的第二份实现）。
   patch_points:
   - _ms_to_date
   - get_index_daily
   - iter_daily
+  - _ref_price
+  - _price_limit
   tests:
   - backend/tests/test_fuyao_provider.py
+  - backend/tests/test_contract_core_rules.py
   upgrade_action: 只改日志，不改返回结构；上游重写时可直接丢弃此补丁。
+- path: backend/app/plugins/tdxquant/provider.py
+  level: L3
+  purpose: >-
+    除权参考价与涨跌停幅度转发 `app/core_rules`（阶段 1）。此前本文件内有一份
+    私有实现，且北交所判据用的是「裸码以 8/4/92 开头」而非 `.BJ` 后缀 ——
+    源端把 `920xxx` 错标成 `.SH` 时会误判为 ±10%。转发后判定只剩一份。
+  patch_points:
+  - _ref_price
+  - _price_limit
+  tests:
+  - backend/tests/test_tdxquant_provider.py
+  - backend/tests/test_tdxquant_adj_response.py
+  - backend/tests/test_contract_core_rules.py
+  upgrade_action: >-
+    上游若自带等价规则，删这两个转发函数、改为直接调用上游实现，并确认北交所
+    判据是后缀而非裸码前缀。此前本文件长期未登记在清单里（v0.3.34 基线即有差异），
+    这次一并补登记。
 - path: backend/app/price_limits.py
   level: L3
   purpose: 涨跌停价回填与哨兵（无涨跌停 10000、missing_pre_close 保留 null）。
@@ -443,11 +468,16 @@ core_patches:
   - _fetch_minute_single
   - _migrate_symbol_to_date_partition
   - sync_and_persist_minute
+  - _MINUTE_CANONICAL_COLUMNS
   tests:
   - backend/tests/test_minute_routing.py
   - backend/tests/test_minute_range_api.py
   - backend/tests/test_symbol_data_concurrency.py
-  upgrade_action: v0.3.31 已实现 ETF 分表；不要恢复本地重复的 _minute_table / ETF 迁移清理。
+  - backend/tests/test_contract_core_rules.py
+  upgrade_action: >-
+    v0.3.31 已实现 ETF 分表；不要恢复本地重复的 _minute_table / ETF 迁移清理。
+    `_MINUTE_CANONICAL_COLUMNS` 已改为 `core_schema.MINUTE_COLS` 的别名（9 列含 source），
+    升级时若上游引入自己的分钟列清单，把别名指过去并跑 test_contract_core_rules。
 - path: backend/app/services/market_mainline.py
   level: L3
   purpose: 主线历史写盘前声明 canonical owner。
@@ -843,6 +873,52 @@ core_patches:
   tests: []
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
 new_modules:
+- path: backend/app/core_rules/schema.py
+  kind: runtime
+  purpose: >-
+    各表 canonical 列清单与 dtype 的**唯一权威**（阶段 1）。此前日K/分钟K列清单
+    在上游 4 处各有一份副本，改一处漏一处，落盘宽度就会不一致；分钟侧少列
+    `source` 更是直接导致 2026-11-09 全分区 source 为空。本模块无 `app.*` 依赖，
+    插件与运维脚本都能直接 import，不牵进指标管道。
+  wired_into:
+  - backend/app/plugins/axdata/mapping.py
+  - backend/app/data_providers/minute_normalizer.py
+  - backend/app/services/kline_sync.py
+- path: backend/app/core_rules/units.py
+  kind: runtime
+  purpose: >-
+    成交量(手)/成交额(元)/比例(小数制)换算的唯一落点（阶段 1）。单位错位是静默
+    故障（100 倍误差不报错），所以只放行 `vol_unit="lot"`，其余一律抛错；
+    `check_vol_unit` 是标量与向量化路径共用的唯一判定。异常类型可注入，插件据此
+    映射到自己的 ProviderRequestError 子类。
+  wired_into:
+  - backend/app/plugins/axdata/mapping.py
+- path: backend/app/core_rules/ref_price.py
+  kind: runtime
+  purpose: >-
+    交易所除权参考价与「昨收」两种口径的唯一实现（阶段 1）。原始昨收与除权参考价
+    在除权日相差可达 28pp，混用会让涨跌停价与涨跌幅同时错；ETF 侧 `pre_close`
+    本身就是参考价，不能再用 pct_chg 反推。
+  wired_into:
+  - backend/app/plugins/axdata/mapping.py
+  - backend/app/plugins/fuyao/provider.py
+  - backend/app/plugins/tdxquant/provider.py
+- path: backend/app/core_rules/price_limits.py
+  kind: runtime
+  purpose: >-
+    涨跌停规则（幅度表、上市初期无涨跌幅窗口、涨跌停价 half-up 取整）的纯规则部分
+    （阶段 1）。从 `app/price_limits.py` 迁入，上游文件保持原样，两者由
+    `tests/test_contract_core_rules.py` 逐值钉住。北交所判据固定为 `.BJ` 后缀。
+  wired_into:
+  - backend/app/plugins/axdata/mapping.py
+  - backend/app/plugins/fuyao/provider.py
+  - backend/app/plugins/tdxquant/provider.py
+- path: backend/app/core_rules/__init__.py
+  kind: runtime
+  purpose: >-
+    `core_rules` 包入口。**刻意不 eager import 子模块**：只想拿一个列清单的调用方
+    不该顺带初始化 numpy（由 test_contract_core_rules 的 AST 用例钉住）。
+  wired_into: []
 - path: backend/app/services/adj_factor_store.py
   kind: runtime
   purpose: >-

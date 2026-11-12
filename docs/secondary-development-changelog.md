@@ -3812,3 +3812,90 @@ MA/MACD/BOLL 在事件日前后都有断层。
   5,457 分区 × 2,200 只的重算，需要先做日期收窄再跑。
 * 股票侧 `adj_factor` 已由 axdata 正常覆盖（57,944 行 / 5,453 只 / 到 11-12），
   不受本次影响。
+
+## 52. 阶段 1：`backend/app/core_rules/` —— 契约从「靠复制传播」改为「一个权威 + 被测试钉住的副本」（2026-11-12）
+
+### 52.1 根因
+
+同一份口径在上游文件里有 4 份副本，改一处漏一处，且**漂移是静默的**：
+
+* 分钟列清单：`minute_normalizer.CANONICAL_MINUTE_COLS`（8 列）、
+  `kline_sync._MINUTE_CANONICAL_COLUMNS`（9 列）、`custom/provider.py._MINUTE_COLUMN_ORDER`、
+  `axdata/mapping.MINUTE_OUT_COLS`。少一列 `source` 不报错 —— 归一函数末尾的
+  `df.select(keep)` 把它裁掉，落盘层再补 null，2026-11-09 全分区 `source` 为空即此故。
+* 日K 列清单：`normalizer.DAILY_COLS`、`kline_sync.CANONICAL_DAILY_COLS`、
+  `mapping.DAILY_OUT_COLS` 三份，其中 `quote_ts` 在一份里有一份里没有。
+* 单位口径：`mapping.norm_vol` 与 `minute_from_rows` 的向量化分支各写一份判定，
+  向量化版本悄悄放宽了标量版本。
+* 除权参考价 / 涨跌停：`price_limits.py`、`fuyao/provider.py`、`tdxquant/provider.py`
+  各一份；tdxquant 那份的北交所判据是「裸码以 8/4/92 开头」而不是 `.BJ` 后缀。
+
+### 52.2 为什么是「新建目录」而不是「删副本」
+
+§6 硬约束：不动上游文件。副本大多落在上游文件里，删它们要付升级冲突的代价，
+而钉住它们只需要一个测试文件。所以本阶段达成的是**一个权威 + 若干被测试钉住的
+副本**，不是「物理上只有一份」。`core_rules` 无 `app.*` 依赖，插件可直接 import。
+
+五个模块：`schema.py`（列清单与 dtype）、`units.py`（手/元/小数制）、
+`ref_price.py`（两种「昨收」口径）、`price_limits.py`（幅度表/无涨跌幅窗口/half-up 取整）、
+`__init__.py`（刻意不 eager import，避免「只想拿一个列清单却初始化 numpy」）。
+
+### 52.3 关键判据（handoff §4.2）
+
+删掉 `intraday_persist` 里下游补 `source` 的那几行之后，
+`tests/test_minute_provider_stream.py` **仍然通过**：
+
+```
+assert published[0].columns == frame(["a"]).drop("amount").columns + ["source"]
+assert published[0]["source"].to_list() == ["stream"]
+```
+
+说明 `source` 现在真的在 provider 出口（`mapping.minute_from_rows`）落成实体列，
+而不是靠落盘层事后补 null。这条判据的价值就在这里：它区分「补列掩盖问题」与
+「出口真的给对了」。
+
+### 52.4 改动清单
+
+新增（`new_modules`，零升级面）：
+`backend/app/core_rules/{__init__,schema,units,ref_price,price_limits}.py`、
+`backend/tests/test_contract_core_rules.py`（49 条）。
+
+转发到权威（我方文件，零升级面）：
+* `plugins/axdata/mapping.py` —— `DAILY_OUT_COLS`/`MINUTE_OUT_COLS`/`norm_vol`/`norm_pct`/
+  `norm_amount`/`price_limit`/`ref_price`/`_to_float`/`_daily_schema`/`_minute_schema`
+  全部转发；`minute_from_rows` 的 `with_columns` 增补 `source` 实体列；
+  向量化单位校验改为对 `vol_unit` 去重值逐个调 `core_units.check_vol_unit`。
+* `services/intraday_persist.py` —— 删除下游 `source` 补列。
+* `plugins/tdxquant/provider.py`、`plugins/fuyao/provider.py` —— `_ref_price`/`_price_limit` 转发。
+
+转发到权威（上游文件，已在 `core_patches`，未新增升级面）：
+* `data_providers/minute_normalizer.py` —— `CANONICAL_MINUTE_COLS = list(core_schema.MINUTE_COLS)`。
+* `services/kline_sync.py` —— `_MINUTE_CANONICAL_COLUMNS = core_schema.MINUTE_COLS`。
+
+`app/price_limits.py` 与 `app/data_providers/normalizer.py` **一字未改**，
+由测试钉住与 `core_rules` 逐值一致。
+
+### 52.5 验证
+
+* `tests/test_contract_core_rules.py` 49 条全绿，覆盖：四份日K/分钟K列清单互等、
+  `MINUTE_COLS` 末列必须是 `source`、涨跌停幅度 × 5 板块 × 5 个制度日期 × ST
+  的标量与向量化逐值一致、无涨跌幅窗口、`limit_price` 整数分 half-up
+  （含「朴素 `round(p*(1+pct),2)` 会差一分」的反例）、除权参考价 half-up、
+  单位白名单、`core_rules` 不得 import `app.*`、`__init__` 不得 eager import。
+* 全量后端回归按分片跑完（单次命令有时长上限，xdist 并行会因临时目录竞争误报，
+  故关键分组串行复核）。**改动引入的失败：0**。以下失败经 `git stash` 对照确认
+  **改动前即失败**，与本次无关：
+  `test_data_integrity_api.py`（2 条）、`test_data_layout_guard.py::test_no_year_partition_in_repo_data`、
+  `test_ext_pages_import_source.py`（3 条）、`test_quote_demand.py` 的 teardown error、
+  `test_symbol_data_concurrency.py::test_list_and_detail_share_daily_preparation...`、
+  `test_tdxquant_probe.py`（3 条，`ModuleNotFoundError`）。
+* `python3 scripts/ops/upgrade_surface.py` → `OK`（73 条 core_patches / 72 条 new_modules）。
+  顺带补登记了长期遗漏的 `backend/app/plugins/tdxquant/provider.py`
+  （v0.3.34 基线即有差异，此前未登记）。
+
+### 52.6 仍待办
+
+* **阶段 2**：读侧收敛 —— `app/` 下 43 个文件里 94 处 `"part.parquet"` 字面量
+  改为 `repository.read_table()`，并加 CI 禁令。
+* `custom/provider.py._MINUTE_COLUMN_ORDER` 是第四份分钟列清单，本阶段未动它
+  （它在另一个上游文件的私有方法里）。阶段 2 一并收。

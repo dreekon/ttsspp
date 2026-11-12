@@ -40,6 +40,8 @@ from pathlib import Path
 import polars as pl
 import pyarrow.parquet as pq
 
+from app.core_rules.price_limits import board_limit_pct
+from app.core_rules.ref_price import ex_rights_ref_price
 from app.data_providers.base import ProviderRequestError
 from app.data_providers.normalizer import DAILY_COLS, normalize_daily
 from app.indicators.pipeline import filter_halt_days
@@ -189,25 +191,17 @@ def _report_quarter(fiscal_period) -> int | None:
 def _ref_price(
     prev_close: float, dividend: float, bonus: float, allot: float, allot_price: float
 ) -> float | None:
-    """交易所除权参考价: (P - D + AR·AP) / (1 + S + AR), 四舍五入(half-up)保留 2 位。
+    """交易所除权参考价: (P - D + AR·AP) / (1 + S + AR), half-up 保留 2 位。
 
-    half-up 是交易所口径; 银行家舍入会让约半数事件在第 2 位小数上偏离(对拍实证)。
+    唯一实现在 `app.core_rules.ref_price.ex_rights_ref_price`（half-up 是交易所
+    口径；银行家舍入会让约半数事件在第 2 位小数上偏离，对拍实证）。
     """
-    denom = 1.0 + bonus + allot
-    if denom <= 0:
-        return None
-    x = (prev_close - dividend + allot * allot_price) / denom
-    return math.floor(x * 100 + 0.5) / 100
+    return ex_rights_ref_price(prev_close, dividend, bonus, allot, allot_price)
 
 
 def _price_limit(symbol: str) -> float:
-    """按代码前缀给涨跌停幅度(自检容差用): 创业板/科创板 20%, 北交所 30%, 主板 10%。"""
-    code = symbol.split(".")[0]
-    if code.startswith(("300", "301", "302", "688", "689")):
-        return 0.20
-    if code.startswith(("8", "4", "92")):
-        return 0.30
-    return 0.10
+    """按板块给涨跌停幅度 (自检容差用)。转发 `core_rules.price_limits`。"""
+    return board_limit_pct(symbol)
 
 
 def _release_of(url: str) -> str:

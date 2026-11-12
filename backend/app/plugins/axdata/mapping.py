@@ -38,7 +38,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import time
 from bisect import bisect_left
 from datetime import date, datetime
@@ -46,6 +45,9 @@ from typing import Any, Literal
 
 import polars as pl
 
+from app.core_rules import schema as core_schema
+from app.core_rules import units as core_units
+from app.core_rules.ref_price import ex_rights_ref_price
 from app.data_providers.base import ProviderRequestError
 from app.market_time import CN_TZ
 from app.services import symbol_codec
@@ -59,16 +61,18 @@ class AxDataUnitError(ProviderRequestError):
     继承 `ProviderRequestError` 而不是自定义基类, 是为了让上层既有的
     「明确失败必须抛」通路统一接管: 日K/分钟同步任务落 `failed` 且原因可见,
     绝不会被转成「成功的空表」(AC-8)。provider 层不得捕获后返回空 DataFrame。
+
+    判定逻辑本身在 `app.core_rules.units.norm_vol`（唯一实现）；本类只负责
+    「抛哪个异常」，让上层按 provider 语义识别。
     """
 
-# canonical 出参列 (与 app/data_providers/normalizer.py:DAILY_COLS 对齐, 去掉 quote_ts:
-# 历史日K不带行情时刻, 多一列都会被 _persist_daily_chunks 原样写进新分区)
-DAILY_OUT_COLS: tuple[str, ...] = (
-    "symbol", "date", "open", "high", "low", "close", "volume", "amount",
-)
-MINUTE_OUT_COLS: tuple[str, ...] = (
-    "symbol", "datetime", "open", "high", "low", "close", "volume", "amount",
-)
+# canonical 出参列 —— 唯一权威在 `app/core_rules/schema.py`，这里只做别名。
+# DAILY: 去掉 quote_ts (历史日K不带行情时刻, 多一列都会被 _persist_daily_chunks
+#         原样写进新分区)。
+# MINUTE: **含 source**。AxData 自己就知道这一行来自哪条链路 (`source=self.name`)，
+#         出参不带就等于让落盘层补 null —— 那正是 2026-11-09 全分区 source 为空的根因。
+DAILY_OUT_COLS: tuple[str, ...] = core_schema.DAILY_PROVIDER_COLS
+MINUTE_OUT_COLS: tuple[str, ...] = core_schema.MINUTE_COLS
 # minute 原始入参列 (源端字段名)。显式列出而不是取 `rows[0].keys()`:
 # 源端个别行可能缺键, 按首行推断会整列消失。
 _MINUTE_IN_COLS: tuple[str, ...] = (
@@ -157,64 +161,38 @@ def to_datetime(trade_date: str | None, minute_time: str | None) -> datetime | N
 
 
 def norm_vol(vol: Any, vol_unit: str | None, *, symbol: str | None = None) -> float | None:
-    """成交量 → **手**。只接受 `lot`; 其它任何单位声明一律抛 `AxDataUnitError`。
+    """成交量 → **手**。判定逻辑唯一实现在 `app.core_rules.units.norm_vol`。
 
-    为什么「拒绝」而不是「换算」
-    ----------------------------
-    2026-11-08 全库实测: `daily` 20,016,039 行、`minute` 最新分区 1,752,564 行,
-    `vol_unit` **100% 是 `lot`** (全库 `source` 也 100% 是 `lgdb`)。也就是说
-    `share` 分支在真实数据上**永不触发** —— 一旦触发, 只能说明**上游口径变了**。
-    此时「静默 ÷100」是最坏选择: 100 倍误差既不会抛异常, 也不会被任何告警抓到,
-    表格照样渲染得漂漂亮亮。因此改为显式失败, 由人确认来源后再放行。
+    本函数只做两件事: 转发, 以及把异常类型换成本模块的 `AxDataUnitError`
+    （它继承 `ProviderRequestError`，上层据此把任务标成 `failed` 而不是
+    「成功的空表」）。**不要在这里复制一份判定** —— 那正是三份副本的起点。
 
-    行为表
-    ------
+    行为表（详细理由见 core_rules.units）：
+
     | `vol_unit` | 行为 |
     | --- | --- |
     | `"lot"` (严格相等) | 原值 → float |
     | `None` / 空白 | 返回 `None` (未声明单位, 不猜) |
     | `"share"` | 抛 `AxDataUnitError` |
     | 任何其它值 (含 `"LOT"` / `"LOT "` / `"手"`) | 抛 `AxDataUnitError` |
-
-    **不做大小写/空白宽容**: `"LOT "` 与 `"lot"` 视为不同单位。上游连写法都变了,
-    本身就是需要人看一眼的信号, 宽容地猜过去等于把信号抹掉。
-
-    单位校验先于取值: 即使该行 `vol` 为 `None`, 只要单位声明非法就抛错 ——
-    口径是 schema 级契约, 与某一行有没有值无关。
     """
-    if vol_unit is None:
-        return None
-    unit = str(vol_unit)
-    if not unit.strip():
-        return None
-    if unit != "lot":
-        raise AxDataUnitError(
-            f"AxData vol_unit 不是 lot (实际={vol_unit!r}, symbol={symbol or '未知'}), "
-            "AxData 侧口径可能已变更, 需人工确认后再放行; "
-            "不要假设 share 就 ÷100 —— 猜错是 100 倍误差且不会报错"
+    try:
+        return core_units.norm_vol(
+            vol, vol_unit, symbol=symbol, unit_error=AxDataUnitError
         )
-    return _to_float(vol)
+    except AxDataUnitError as exc:
+        # 消息前缀改成 AxData 侧口径，便于日志里一眼看出是哪个源。
+        raise AxDataUnitError(f"AxData {exc}") from None
 
 
 def norm_pct(pct: Any, *, source_unit: Literal["percent", "decimal"]) -> float | None:
-    """比例值 → **小数制** (0.0146 = 1.46%)。`percent` 除以 100, `decimal` 原样。"""
-    value = _to_float(pct)
-    if value is None:
-        return None
-    if source_unit == "percent":
-        return value / 100.0
-    if source_unit == "decimal":
-        return value
-    raise ValueError(f"未知的 source_unit: {source_unit!r} (只接受 percent / decimal)")
+    """比例值 → **小数制** (0.0146 = 1.46%)。转发 `core_rules.units.norm_pct`。"""
+    return core_units.norm_pct(pct, source_unit=source_unit)
 
 
 def norm_amount(amount: Any) -> float | None:
-    """成交额 → **元**。恒等映射, 存在只为「有唯一可测/可断点的换算点」。
-
-    AxData `amount` 实测就是元 (三只样本 vol×100×price 与 amount 量级吻合),
-    文档里的 "thousand CNY" 是错的元数据。**这里绝不 ×1000。**
-    """
-    return _to_float(amount)
+    """成交额 → **元**。转发 `core_rules.units.norm_amount`（恒等映射，绝不 ×1000）。"""
+    return core_units.norm_amount(amount)
 
 
 def derive_bps(pb_mrq: Any, last_price: Any) -> float | None:
@@ -323,10 +301,14 @@ def minute_from_rows(
     asset_type: str = "stock",
     source: str = "axdata",
 ) -> pl.DataFrame:
-    """`minute` 原始行 → canonical (symbol/datetime/OHLC/volume/amount), 北京墙钟 naive。
+    """`minute` 原始行 → canonical (symbol/datetime/OHLC/volume/amount/**source**), 北京墙钟 naive。
 
-    `asset_type` / `source` 仅为与 `daily_from_rows` 保持同一契约签名 (调用方
-    按统一方式传参), 不进输出列 —— canonical 分钟表没有资产类型列。
+    `asset_type` 仅为与 `daily_from_rows` 保持同一契约签名（调用方按统一方式传参），
+    不进输出列 —— canonical 分钟表没有资产类型列。
+
+    `source` **进输出列**：它是「这一行由哪条链路写入」的唯一凭据，健康检查判分钟线
+    缺口靠它。provider 自己就知道来源（`source=self.name`），出口就该带上；此前
+    出参不带、落盘层补 null、`intraday_persist` 再手工补一次，是 source 恒为 null 的根因。
 
     `amount` 允许为 null (源端个别分钟无成交额)。`datetime` 解析失败的行丢弃并告警,
     绝不落 null datetime —— 那会在落盘时产生 `date=None` 垃圾分区。
@@ -354,22 +336,20 @@ def minute_from_rows(
     )
 
     # ── 单位校验: 先于取值, 与 norm_vol 的「schema 级契约」语义一致 ──────────
-    units = raw["vol_unit"].unique().to_list()
-    for unit in units:
+    # 判定本身在 core_rules.units.check_vol_unit（与 norm_vol 同一份实现），
+    # 这里只对去重后的值逐个调 —— 批量路径与标量路径不可能漂移。
+    for unit in raw["vol_unit"].unique().to_list():
         if unit is None:
             continue
-        text = str(unit)
-        if not text.strip():
-            continue
-        if text != "lot":
-            sample = (
-                raw.filter(pl.col("vol_unit") == unit)["ts_code"].head(3).to_list()
-            )
-            raise AxDataUnitError(
-                f"AxData vol_unit 不是 lot (实际={unit!r}, 样本代码={sample}), "
-                "AxData 侧口径可能已变更, 需人工确认后再放行; "
-                "不要假设 share 就 ÷100 —— 猜错是 100 倍误差且不会报错"
-            )
+        sample = (
+            raw.filter(pl.col("vol_unit") == unit)["ts_code"].head(3).to_list()
+            if str(unit).strip()
+            else None
+        )
+        try:
+            core_units.check_vol_unit(unit, detail=f"样本代码={sample}" if sample else "")
+        except core_units.UnitError as exc:
+            raise AxDataUnitError(f"AxData {exc}") from None
 
     # ── 代码归一: 只算去重后的 ts_code ───────────────────────────────────────
     codes = [c for c in raw["ts_code"].unique().to_list() if c is not None]
@@ -402,6 +382,10 @@ def minute_from_rows(
         .then(pl.col("vol").cast(pl.Float64, strict=False))
         .otherwise(pl.lit(None, dtype=pl.Float64))
         .alias("volume"),
+        # `source` 是**本 provider 自己就知道的事实**（入参），不是上游帧的列。
+        # 在出口落成实体列，下游落盘层与 intraday_persist 都不必再补一次 ——
+        # 手工补列是 2026-11-09 全分区 source 为空的直接原因。
+        pl.lit(source, dtype=pl.String).alias("source"),
     )
 
     total = frame.height
@@ -509,13 +493,15 @@ ADJ_OUT_COLS: tuple[str, ...] = (
 
 
 def price_limit(symbol: str) -> float:
-    """按代码段给涨跌停幅度 (自检容差用): 创业板/科创板 20%, 北交所 30%, 主板 10%。"""
-    code = str(symbol).split(".")[0]
-    if code.startswith(("300", "301", "302", "688", "689")):
-        return 0.20
-    if code.startswith(("8", "4", "92")):
-        return 0.30
-    return 0.10
+    """按板块给涨跌停幅度 (因子自检容差用)。转发 `core_rules.price_limits`。
+
+    判据是**后缀 `.BJ`**，不是「裸码以 8/4/92 开头」：`920xxx` 段在源端会被
+    错标成 `.SH`，靠裸码判断会把北交所股票当成主板。旧实现在当前 instruments
+    上与后缀判据等价（实测 0 只不一致），但等价是今天的巧合，不是契约。
+    """
+    from app.core_rules.price_limits import board_limit_pct
+
+    return board_limit_pct(symbol)
 
 
 def ref_price(
@@ -523,15 +509,9 @@ def ref_price(
 ) -> float | None:
     """交易所除权参考价: `(P - D + AR·AP) / (1 + S + AR)`, half-up 保留 2 位。
 
-    half-up 是交易所口径; 银行家舍入会让约半数事件在第 2 位小数上偏离
-    (与 TSP 现有 fuyao 因子对拍实证)。参考价先舍入再算因子, 顺序不可反 ——
-    这正是 41,120 条逐位一致的原因。
+    转发 `core_rules.ref_price.ex_rights_ref_price`（唯一实现）。
     """
-    denom = 1.0 + bonus + allot
-    if denom <= 0:
-        return None
-    value = (prev_close - dividend + allot * allot_price) / denom
-    return math.floor(value * 100 + 0.5) / 100
+    return ex_rights_ref_price(prev_close, dividend, bonus, allot, allot_price)
 
 
 def adj_events_from_rows(rows: list[dict[str, Any]]) -> pl.DataFrame:
@@ -1125,38 +1105,15 @@ def _to_int(value: Any) -> int | None:
 
 
 def _to_float(value: Any) -> float | None:
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+    return core_units.to_float(value)
 
 
 def _daily_schema() -> dict[str, type[pl.DataType]]:
-    return {
-        "symbol": pl.String,
-        "date": pl.Date,
-        "open": pl.Float64,
-        "high": pl.Float64,
-        "low": pl.Float64,
-        "close": pl.Float64,
-        "volume": pl.Float64,
-        "amount": pl.Float64,
-    }
+    return core_schema.daily_provider_schema()
 
 
 def _minute_schema() -> dict[str, type[pl.DataType]]:
-    return {
-        "symbol": pl.String,
-        "datetime": pl.Datetime("us"),
-        "open": pl.Float64,
-        "high": pl.Float64,
-        "low": pl.Float64,
-        "close": pl.Float64,
-        "volume": pl.Float64,
-        "amount": pl.Float64,
-    }
+    return core_schema.minute_schema()
 
 
 def _adj_event_schema() -> dict[str, type[pl.DataType]]:
@@ -1194,7 +1151,7 @@ def empty_daily() -> pl.DataFrame:
 
 
 def empty_minute() -> pl.DataFrame:
-    """空分钟帧 (canonical 8 列, `datetime` 为 naive `Datetime("us")`)。"""
+    """空分钟帧 (canonical 9 列含 `source`, `datetime` 为 naive `Datetime("us")`)。"""
     return pl.DataFrame(schema=_minute_schema())
 
 

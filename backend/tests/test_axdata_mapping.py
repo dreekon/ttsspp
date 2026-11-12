@@ -119,7 +119,9 @@ def test_norm_vol_share_raises_instead_of_converting() -> None:
     message = str(excinfo.value)
     assert "share" in message          # 实际拿到的 vol_unit 值
     assert "000001.SZ" in message      # 带上是哪只标的
-    assert "AxData 侧口径可能已变更" in message
+    # 文案本体在 core_rules.units（唯一判定），插件只加 "AxData " 前缀
+    assert message.startswith("AxData ")
+    assert "口径可能已变更" in message
     assert "人工确认" in message
     # 未传 symbol 时也要给出占位而不是崩掉
     with pytest.raises(mapping.AxDataUnitError, match="未知"):
@@ -286,6 +288,8 @@ def test_minute_from_rows_matches_scalar_reference() -> None:
                 "close": mapping._to_float(row.get("close")),
                 "volume": mapping.norm_vol(row.get("vol"), row.get("vol_unit"), symbol=symbol),
                 "amount": mapping.norm_amount(row.get("amount")),
+                # source 是出口实体列（不是下游补的 null），逐行版也必须给
+                "source": "axdata",
             })
         if not out:
             return pl.DataFrame(schema=mapping._minute_schema())

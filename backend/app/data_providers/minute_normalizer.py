@@ -6,15 +6,18 @@ from datetime import datetime
 
 import polars as pl
 
+from app.core_rules import schema as core_schema
+
 logger = logging.getLogger(__name__)
 
 # 分钟K分区规范列。必须含 `source`：它是「这一行由哪条链路写入」的唯一凭据，
 # AGENTS.md / 健康检查判分钟线缺口都看它。此前只列 8 列, 归一函数末尾的
 # `df.select(keep)` 会把上游帧里的 source **裁掉**, 落盘层再用 null 补齐,
 # 导致自定义源分钟行 source 恒为 null（2026-11-09 全分区 source 为空即此故）。
-CANONICAL_MINUTE_COLS = [
-    "symbol", "datetime", "open", "high", "low", "close", "volume", "amount", "source",
-]
+#
+# 清单本体在 `app/core_rules/schema.py`（唯一权威，插件也 import 它）；
+# 这里保留同名列表是为了不动本文件其它调用点，同时让清单只有一处定义。
+CANONICAL_MINUTE_COLS = list(core_schema.MINUTE_COLS)
 
 
 # 北京墙钟特征时段(含集合竞价 09:15 与收盘 15:00): 上午 09-11, 下午 13-15

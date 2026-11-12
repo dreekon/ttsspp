@@ -324,9 +324,11 @@ def _fetch_axdata_rows(
             with lock:
                 failed.extend(chunk)
             return
+        # `source` 由 `mapping.minute_from_rows` 在出口落成实体列，这里不再手工补 ——
+        # 补列会掩盖「出口丢列」，正是 2026-11-09 全分区 source 为空的成因。
+        # 只需把 datetime 转成 gtimg 侧的行内字符串口径。
         frame = frame.with_columns(
             pl.col("datetime").dt.strftime("%Y-%m-%d %H:%M:%S").alias("datetime"),
-            pl.lit(_SOURCE_AXDATA).alias("source"),
         )
         got: dict[str, list[dict]] = {}
         for row in frame.rows(named=True):
