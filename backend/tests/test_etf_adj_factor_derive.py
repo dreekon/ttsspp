@@ -11,6 +11,7 @@ from app.services.etf_adj_factor_derive import (
     classify_review,
     derive_events,
     ext_missing_dates,
+    first_daily_date,
     is_split_factor,
     split_review,
 )
@@ -112,6 +113,78 @@ def test_real_ex_rights_still_detected(gap_dir):
 def test_ext_missing_dates(gap_dir):
     missing = ext_missing_dates(gap_dir)
     assert missing == ["2026-10-22"]
+
+
+def test_first_daily_date_is_earliest_bar_of_affected_symbols(gap_dir):
+    """重算起点必须是标的自己的第一根K线, 不是最早事件日。
+
+    前复权改的是**事件之前**所有行的比例: 只从事件日重算会在除权日凭空
+    造出一根 ex_factor 的假跳空（实测 560020.SH 2026-07-09 -4.9%）。
+    """
+    # gap_dir: d1..d4 四个交易日, 510300 / 159915 各四根
+    assert first_daily_date(gap_dir, ["510300", "159915"]) == dt.date(2026, 10, 21)
+
+
+def test_first_daily_date_ignores_symbols_without_bars(gap_dir):
+    assert first_daily_date(gap_dir, ["510300"]) == dt.date(2026, 10, 21)
+    assert first_daily_date(gap_dir, ["不存在的标的"]) == dt.date(1990, 1, 1)
+
+
+def test_first_daily_date_missing_daily_dir_raises(tmp_path):
+    with pytest.raises(ValueError, match="找不到日K分区"):
+        first_daily_date(tmp_path, ["510300"])
+
+
+def test_new_event_changes_ratios_only_before_the_event():
+    """这条断言是 `first_daily_date` 的存在理由，不是前复权本身的实现细节。
+
+    前复权 = raw × cumprod_at_D / cumprod_total。新增 E 日事件 f 后，
+    E 当天及之后的比例不变，**E 之前每一行都要再除一次 f**
+    （ex_factor 是 pre/post，前复权把历史价按 1/f 缩放）。
+    因此「从事件日重算」必然把历史切成两半：前段旧比例、后段新比例，
+    除权日当天多出一根假跳空。
+    """
+    from app.indicators.pipeline import _apply_adj_factor
+
+    days = [dt.date(2026, 7, d) for d in (6, 7, 8, 9, 10)]
+    raw = pl.DataFrame(
+        {
+            "symbol": ["560020.SH"] * 5,
+            "date": days,
+            "close": [1.05, 1.043, 1.051, 1.035, 1.038],
+        }
+    )
+
+    def _event(d: dt.date, f: float) -> pl.DataFrame:
+        return pl.DataFrame(
+            {"symbol": ["560020.SH"], "trade_date": [d], "ex_factor": [f]},
+            schema={"symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64},
+        )
+
+    early = dt.date(2026, 7, 9)
+    late = dt.date(2026, 7, 10)
+    # 实测值：560020.SH 2026-11-11 除权，ex_factor = 1.03512
+    f_early, f_late = 1.03512, 0.9
+
+    one = _apply_adj_factor(raw, _event(early, f_early)).sort("date")
+    two = _apply_adj_factor(
+        raw, pl.concat([_event(early, f_early), _event(late, f_late)])
+    ).sort("date")
+
+    # 无因子 → 原始价；单事件 → 事件日及之后等于 raw，之前除以 ex_factor
+    assert _apply_adj_factor(raw, pl.DataFrame()).sort("date")["close"].to_list() == (
+        raw["close"].to_list()
+    )
+    assert one["close"].to_list()[3:] == pytest.approx(raw["close"].to_list()[3:])
+    assert one["close"].to_list()[:3] == pytest.approx(
+        [c / f_early for c in raw["close"].to_list()[:3]]
+    )
+
+    # 追加更晚的事件：E 之后不变，E 之前整体再除以 f_late
+    assert two["close"].to_list()[4] == pytest.approx(one["close"].to_list()[4])
+    assert two["close"].to_list()[:4] == pytest.approx(
+        [c / f_late for c in one["close"].to_list()[:4]]
+    )
 
 
 def test_split_factor_accepts_near_integer_ratios():

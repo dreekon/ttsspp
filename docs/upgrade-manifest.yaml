@@ -843,6 +843,17 @@ core_patches:
   tests: []
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
 new_modules:
+- path: backend/app/services/adj_factor_store.py
+  kind: runtime
+  purpose: >-
+    `adj_factor_etf` 的唯一合并写入实现（阶段 0 的 0-5）。此前有三个写者共用同一
+    owner 身份，去重方向相反（keep=first / keep=last），且第三个写者按 3 列取存量
+    再写盘，一次落盘删掉明细列与 source。本模块把「读存量 → 按 source 信任序合并
+    → 单写者守卫 → 原子写」收敛成一份实现。只依赖 polars + schema_registry，
+    因此 trading venv（无 pydantic_settings）也能导入。
+  wired_into:
+  - backend/app/services/etf_adj_factor_derive.py
+  - scripts/trading/scripts/collect_etf_adj_factor.py
 - path: backend/app/api/moneyflow.py
   kind: runtime
   purpose: 个股资金流 API，代理桥 /moneyflow（LGDB 资金流表）。

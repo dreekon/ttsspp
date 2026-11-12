@@ -3679,3 +3679,136 @@ try 里：失败只 `WARN` + 计入 `result["repair_failures"]`，**不进 `stag
 `derive_bps` 用的是「当前」快照。同一只股票在两次财报之间重新同步，`bps` 会随股价漂移。
 本次没动这个语义（fuyao 那份实现也一样），但它是 `pb_latest` 残差的主要来源，
 记在此处以免误以为 0-3 修完就等于因子正确。
+
+---
+
+## 51. 阶段 0 收尾：0-5 `adj_factor_etf` 三写者收敛为单一实现（2026-11-12）
+
+### 51.1 缺陷：不是两个写者，是三个
+
+审核 P0-4 记的是「两个写者、去重方向相反」。实测是**三个**，而且第三个才是真正
+把盘上数据写坏的那个：
+
+| 写者 | 列数 | 去重 | 触发 | 状态 |
+| :--- | ---: | :--- | :--- | :--- |
+| `kline_sync._merge_adj_factor_store` | 8（规范 3 + 明细 5） | `keep="last"` | 每日 19:00 流水线 | 正常 |
+| `services/etf_adj_factor_derive.main` | 4（规范 3 + `source`） | `keep="first"` | 手工 CLI | 可运行 |
+| `scripts/trading/scripts/collect_etf_adj_factor.py` | **3** | `keep="first"` | launchd 19:45 | 11-07 起崩溃 |
+
+第三个写者的合并是
+`existing.select(["symbol","trade_date","ex_factor"])` + `keep="first"` ——
+那个 `select` 就是窄化点：它先把存量的 5 个明细列和 `source` 丢掉，再写盘，
+于是**一次落盘删掉整列**。盘上文件在 2026-11-06 19:46 变成 3 列正是这么来的，
+`schema_audit` 至今报 `missing=['source'] order=drift`。
+
+它还连续 4 天写盘失败（11-07 ~ 11-10）却没人知道：写盘前 `import
+app.tickflow.repository` 取写者守卫，那条链要 `pydantic_settings`，而脚本跑在
+trading venv（只有 requests + polars）→ 每天 `ModuleNotFoundError`，launchd 只记
+`rc=1`；11-11 恰好 0 个事件提前 `return 0`，把故障掩盖成「今天没除权」。
+
+**为什么三个写者能共存**：它们都传 `writer="etf_adj_factor_derive"`，都等于表
+owner，`_assert_writer` 与 `assert_canonical_write_path` 自然全过。守卫校验的是
+「writer 名与 owner 是否匹配」，不是「这张表有几个写入口」。
+
+### 51.2 改法：一份实现，按来源排信任
+
+新增 `backend/app/services/adj_factor_store.py`，只依赖 `polars` +
+`schema_registry`（后者也只依赖 polars），所以 trading venv 也能导入。
+
+去重不再由「谁最后跑」决定，改按 `source` 定信任序：
+
+    provider(0) < derived_split(1) < derived / derived_lgdb(2) < legacy(3) < 未知(3)
+
+高信任永远赢；同信任级才由 `prefer` 决定（provider 侧重跑取 `"new"`，推导侧补
+缺口取 `"existing"`）。验收判据是**执行顺序交换后结果逐行相同**，已用真实数据
+（267 行 provider + 36 行 derived）验证通过。
+
+`align()` 只补列、不 `select` 掉调用方的列 —— 那正是原缺陷；`write()` 统一做
+「读存量 → 合并 → 守卫 → 原子写」，原子写的临时名带随机后缀，两个进程并发写
+同一文件不会交错。
+
+三个写者全部改为调用它：derive 的 `merge_with_existing` 与 `main`、采集脚本的
+合并与 `atomic_write`。采集脚本的写者守卫不再 import `app.tickflow.repository`，
+改由 `adj_factor_store.assert_owner` 先比对 registry owner，能导入时再叠一层
+repository 的权威守卫 —— 两条都过才写盘，且 trading venv 不再崩。
+
+### 51.3 数据源只剩 axdata，这让 0-5 从「顺序问题」变成「无人生产」
+
+用户指出：**除 axdata 外其他数据源均已弃用**。核实后 ETF 因子的四条生产路径：
+
+| 路径 | 结果 |
+| :--- | :--- |
+| `kline_sync` + axdata | **空**。`get_adj_factors` 对 `asset_type != "stock"` 直接返回 `empty_adj_factor()`（事件源不含基金，实测 510050.SH 返 0 行） |
+| 回退 TickFlow | 46/46 分块 `无除权因子查询权限`（2026-11-12 06:02 日志） |
+| `collect_etf_adj_factor.py`（LGDB） | 11-07 起崩溃，且 LGDB 已弃用 |
+| `etf_adj_factor_derive` | **可用**，读本地 axdata 落的 `kline_etf_daily` + `_ext`，但**从未被任何调度器引用** |
+
+即：axdata-only 之后，ETF 除权因子**没有任何调度路径在生产**。盘上 267 行停在
+2026-11-06，而 `kline_etf_daily_ext` 已到 11-11。
+
+实测已造成错数（不是潜在风险）：derive 从 axdata 数据反推出 11-10 / 11-11 共 7 条
+事件，其中 6 只的 enriched 前复权价**完全未调整**（`enriched/raw == 1.0`）：
+
+| 标的 | 日期 | ex_factor | 影响 |
+| :--- | :--- | ---: | ---: |
+| 560020.SH | 2026-11-11 | 1.03512 | +3.51% |
+| 560070.SH | 2026-11-11 | 1.029075 | +2.91% |
+| 515450.SH | 2026-11-10 | 1.017123 | +1.71% |
+| 159545.SZ | 2026-11-11 | 1.009281 | +0.93% |
+| 520810.SH | 2026-11-11 | 1.00402 | +0.40% |
+| 530880.SH | 2026-11-10 | 1.002804 | +0.28% |
+
+`|ex_factor-1|>0.2%` 且 enriched 未调整的事件共 11 条（含 7 月的）。这些标的的
+MA/MACD/BOLL 在事件日前后都有断层。
+
+### 51.4 derive 现在是唯一生产者，补上重算与调度
+
+`--apply` 原先只写因子表、不重算 enriched —— 写因子不重算等于没修（enriched
+仍是旧口径）。现在 `--apply` **默认重算**受影响标的（`--no-recompute` 可关，
+`--recompute-start` 可指定起点）。
+
+**重算起点必须是标的的第一根K线，不是最早事件日**（`first_daily_date()`）。
+这一条第一次实现时搞错了，真实数据上立刻暴露：前复权是
+`adjusted = raw × cumprod_at_D / cumprod_total`，新增一个 D 日事件改变的是
+**D 之前所有行**的比例（除以 ex_factor），D 当天及之后不变。只从事件日重算，
+历史就被切成两段 —— 前段旧比例、后段新比例，除权日当天凭空多出一根
+`ex_factor` 的假跳空。实测代价：560020.SH 2026-07-09 前复权价 1.051 → 0.9999
+（-4.9%），而真实跌幅是 -1.5%；515450.SH 同日 -1.09% 被放大成 -2.76%。
+现已按第一根K线重算，两个日期都回到与原始涨跌幅一致。
+
+覆盖范围要如实记：derive 依赖 `kline_etf_daily_ext.pre_close`，该表只有
+2014-01-15 起的 3109 个分区（日K 有 5457 个），所以历史段仍补不了 —— 这是既有的
+`etf_adj_factor_partial` known-gap，本次未变。
+
+### 51.5 验证
+
+* 新增 `tests/test_adj_factor_store.py`（15 条）：顺序无关、窄写者不删列、
+  未知来源最低信任、守卫拒绝非 owner 与匿名、结构扫描「除本模块外不得直写该表」；
+* 新增 `tests/test_collect_etf_adj_factor_contract.py`（5 条）：脚本在无
+  pydantic/httpx 环境下可导入（挡 11-07 那类回归）、3 列写盘后明细列仍在、
+  provider 值优先、守卫仍生效；
+* 负向对照：把 `atomic_write` 退回 `df.write_parquet` 后 3 条转红，把合并退回
+  3 列 `select` 后 `derived_lgdb` 标记消失的断言转红；
+* 真实数据端到端：`--apply --data-dir <副本>` 写入 303 行 / 223 只，9 列齐全
+  （含明细 5 列与 `source`），36 行标记 `derived`；
+* **enriched 全历史对拍**：对因子表里 223 只标的的 178,360 根K线，用独立的
+  `cumprod/total` 计算逐行比对 `kline_etf_enriched.close`，最大相对误差 `0.0`，
+  0 行不一致；无因子的 1,985 只标的 2,318,007 行，`enriched == raw` 无一例外
+  （前复权只该动有事件的标的）；
+* `upgrade_surface.py` 仍 `OK`（`adj_factor_store.py` 是新增本地模块，不涉及
+  官方文件）。
+
+### 51.6 仍待办
+
+* **`collect_etf_adj_factor.py` 应当退役**：它依赖的 LGDB 已弃用，功能被 derive
+  完全覆盖。本次只修了它的写坏数据与崩溃，没有删它 —— 删除前要确认
+  `scripts/ops/etf_adj_factor_daily.sh` 的 launchd 任务已卸下，否则会出现
+  「脚本没了但任务还在」。调度侧已经改好：`etf_adj_factor_daily.sh` 现在调
+  derive，不再碰这个脚本。
+* **derive 重算的耗时没有收敛**：`recompute_daily_symbols` 走
+  `repo.daily_repair_files()`，无日期收窄，每次都要遍历 5,457 个 ETF 分区，
+  34 只标的的全历史重算实测 54~74 秒。日常增量每天只有几只标的、事件都在
+  近期，代价可接受；但**首次全量回补**（一旦补上 ext 历史分区）会是一次
+  5,457 分区 × 2,200 只的重算，需要先做日期收窄再跑。
+* 股票侧 `adj_factor` 已由 axdata 正常覆盖（57,944 行 / 5,453 只 / 到 11-12），
+  不受本次影响。

@@ -2,6 +2,20 @@
 # -*- coding: utf-8 -*-
 """ETF/LOF 除权因子采集（方案 B）：从 LGDB 日k 的 pre_close 反推 ex_factor。
 
+## ⛔ 已弃用（2026-11-12）
+
+数据源已收敛到 **axdata**，LGDB 下线。本脚本的职责由
+`backend/app/services/etf_adj_factor_derive.py` 接管 —— 后者读本地
+`kline_etf_daily` + `kline_etf_daily_ext`（都是 axdata 落的），不依赖外部源，
+`--apply` 还会连带重算受影响标的的 enriched。
+
+保留此文件仅供回滚，**不要重新接入调度**：`scripts/ops/etf_adj_factor_daily.sh`
+已改为调用 derive。若确要回滚，注意它原先有两个独立缺陷（均已在本文件修好）：
+trading venv 缺 `pydantic_settings` 导致写盘前崩溃；按 3 列取存量再写盘会删掉
+流水线回填的明细列与 `source`。
+
+## 历史背景（LGDB 时代）
+
 ## 为什么需要它
 
 `data/adj_factor_etf/all.parquet` 由 TickFlow `tf.klines.ex_factors` 增量维护，
@@ -115,13 +129,22 @@ def fetch_symbol_events(cli: LgdbClient, symbol: str, start_year: int, end_year:
 
 
 def atomic_write(df: pl.DataFrame, out: Path) -> None:
-    from app.tickflow.repository import assert_canonical_write_path
+    """写盘走 `adj_factor_store` 的唯一入口（守卫 + 原子写）。
 
-    assert_canonical_write_path(out, "etf_adj_factor_derive")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(out.suffix + ".tmp")
-    df.write_parquet(tmp)
-    tmp.replace(out)
+    2026-11-07 起的崩溃就在这一行：原实现 import `app.tickflow.repository` 拿
+    写者守卫，而那条 import 链会拉起 `app.config` → `pydantic_settings`，本脚本
+    跑在 trading venv（有 requests、无 pydantic-settings）→ 每天写盘前
+    `ModuleNotFoundError`。`adj_factor_store` 只依赖 polars，两个 venv 都能导入。
+
+    同时这也是「窄写者」的修复点：旧实现把存量 `select` 成 3 列再写，一次落盘
+    就删掉流水线回填的 5 个明细列和 `source`。合并与列对齐现在都在
+    `adj_factor_store.write` 里，不丢列。
+    """
+    from app.services import adj_factor_store
+
+    adj_factor_store.write(
+        out, df, writer="etf_adj_factor_derive", prefer="existing",
+    )
 
 
 def verify_existing(cli: LgdbClient, sample: int | None = None) -> int:
@@ -225,12 +248,13 @@ def main() -> int:
         schema={"symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64},
     )
 
-    # keep="first"：existing（TickFlow 权威值）优先，LGDB 只补缺口
-    merged = (
-        pl.concat([existing.select(["symbol", "trade_date", "ex_factor"]), new], how="vertical")
-        .unique(subset=["symbol", "trade_date"], keep="first")
-        .sort(["symbol", "trade_date"])
-    )
+    # 来源信任序：existing（provider 权威值）优先，LGDB 只补缺口。
+    # 旧实现是 `existing.select([三列])` + `keep="first"` —— 那个 select 正是
+    # 0-5 的窄写者缺陷：预览就已经把明细列丢掉了，后面写盘自然写不回来。
+    from app.services import adj_factor_store
+
+    new = new.with_columns(pl.lit("derived_lgdb").alias("source"))
+    merged = adj_factor_store.merge(existing, new, prefer="existing")
 
     if merged.height < existing.height:
         print(

@@ -73,9 +73,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import date
 from pathlib import Path
 
 import polars as pl
+
+from app.services import adj_factor_store
 
 TOL = 1e-3
 REVIEW_JUMP = 0.05          # 单日跳变 >5% → 人工复核
@@ -116,6 +119,38 @@ def ext_missing_dates(data_dir: Path | None = None) -> list[str]:
     daily = {p.parent.name for p in (data_dir / "kline_etf_daily").glob("date=*/part.parquet")}
     ext = {p.parent.name for p in (data_dir / "kline_etf_daily_ext").glob("date=*/part.parquet")}
     return sorted(d.rsplit("=", 1)[-1] for d in daily - ext)
+
+
+def first_daily_date(data_dir: Path, symbols: list[str]) -> date:
+    """受影响标的在日K里的最早一根K线。
+
+    **重算必须从这里开始，不能从事件日开始。** 前复权是
+    `adjusted = raw × cumprod_at_D / cumprod_total`：新增一个 D 日事件，
+    改变的是 **D 之前所有行**的比例（除以 ex_factor），D 当天及之后的比例不变。
+    若只从事件日重算，事件之前的历史保留旧比例、之后换成新比例，
+    除权日当天就凭空多出一根 `ex_factor` 的假跳空 —— 实测 560020.SH
+    2026-07-09 前复权价 1.051 → 0.9999（-4.9%），而真实跌幅是 -1.5%。
+
+    取「最早一根K线」而不是「日历上最早的一天」：新上市标的没有更早历史，
+    多算的部分只是重复写同样的值，代价是分区数，不是正确性。
+    """
+    parts = sorted((data_dir / "kline_etf_daily").glob("date=*/part.parquet"))
+    if not parts:
+        raise ValueError(f"找不到日K分区: {data_dir / 'kline_etf_daily'}")
+    try:
+        first = (
+            pl.scan_parquet([str(p) for p in parts], extra_columns="ignore")
+            .select("symbol", "date")
+            .filter(pl.col("symbol").is_in(symbols))
+            .group_by("symbol")
+            .agg(pl.col("date").min())
+            .collect(engine="streaming")
+        )
+    except Exception:  # noqa: BLE001 — 历史分区 schema 漂移时退化为日历起点
+        first = pl.DataFrame()
+    if first.is_empty():
+        return date(1990, 1, 1)
+    return first["date"].min()
 
 
 def _expected_prev(data_dir: Path, daily: pl.DataFrame) -> pl.DataFrame:
@@ -268,31 +303,36 @@ def drop_systemic_dates(
 
 
 def merge_with_existing(existing: pl.DataFrame, clean: pl.DataFrame) -> pl.DataFrame:
-    """保留既有的 provider 值（可信度更高），只补缺失的 (symbol, date)。"""
-    cols = ["symbol", "trade_date", "ex_factor", "source"]
-    if existing.is_empty():
-        return clean.with_columns(pl.lit("derived").alias("source")).select(cols)
-    base = existing.with_columns(
-        pl.col("source").fill_null("legacy") if "source" in existing.columns
-        else pl.lit("legacy").alias("source")
-    )
-    if "source" not in existing.columns:
-        base = existing.with_columns(pl.lit("legacy").alias("source"))
-    add = clean.join(
-        existing.select("symbol", "trade_date"), on=["symbol", "trade_date"], how="anti"
-    )
-    if "source" in add.columns:
-        add = add.with_columns(pl.col("source").fill_null("derived").alias("source"))
-    else:
-        add = add.with_columns(pl.lit("derived").alias("source"))
-    merged = pl.concat([base.select(cols), add.select(cols)], how="vertical_relaxed")
-    return merged.unique(["symbol", "trade_date"], keep="first").sort(["symbol", "trade_date"])
+    """把反推事件并入存量；provider 值优先，只补缺失的 (symbol, date)。
+
+    合并本体交给 `adj_factor_store.merge`（唯一实现）：去重按 `source` 信任序，
+    不按到达顺序。旧实现 `keep="first"` 只在「存量先到」时成立，与每日流水线的
+    `keep="last"` 相反 —— 审核 P0-4 的原始缺陷。
+
+    存量行 `source` 为 null 时补 `"legacy"`：那是升级前 provider 写入的行，
+    标记成 `legacy` 让它在信任序里保持最低，将来被同键 provider 行覆盖时不留疑。
+    """
+    if not existing.is_empty():
+        if "source" in existing.columns:
+            existing = existing.with_columns(pl.col("source").fill_null("legacy"))
+        else:
+            existing = existing.with_columns(pl.lit("legacy").alias("source"))
+    clean = clean.with_columns(pl.col("source").fill_null("derived"))
+    return adj_factor_store.merge(existing, clean, prefer="existing")
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="ETF 复权因子反推")
     ap.add_argument("--apply", action="store_true", help="写入 adj_factor_etf（默认 dry-run）")
     ap.add_argument("--data-dir", type=Path, default=None)
+    ap.add_argument(
+        "--recompute", action=argparse.BooleanOptionalAction, default=True,
+        help="写盘后按受影响标的重算 enriched（默认开；--no-recompute 关闭）",
+    )
+    ap.add_argument(
+        "--recompute-start", default=None,
+        help="重算起点 ISO 日期；缺省取受影响标的在日K里的最早一根K线",
+    )
     args = ap.parse_args(argv)
 
     data_dir = args.data_dir or resolve_data_dir()
@@ -346,12 +386,28 @@ def main(argv: list[str] | None = None) -> int:
         print("\n[dry-run] 未写盘。确认后加 --apply")
         return 0
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    from app.tickflow.repository import assert_canonical_write_path
+    # 走唯一写入口（读→合并→守卫→原子写）。这里必须重读存量：上面的 `merged`
+    # 是「合并预览」，写盘要的是**当前**盘上内容 —— 预览与写盘之间可能已有
+    # 流水线写入，直接落预览会把那些行丢掉。
+    _, _, changed = adj_factor_store.write(
+        target, clean, writer="etf_adj_factor_derive", prefer="existing",
+    )
+    print(f"已写入 {target}（{merged.height} 行，{len(changed)} 只因子变化）")
 
-    assert_canonical_write_path(target, "etf_adj_factor_derive")
-    merged.write_parquet(target)
-    print(f"已写入 {target}（{merged.height} 行）")
+    if changed and args.recompute:
+        # 写因子不重算 enriched = 前复权价仍是旧口径，等于没修。默认重算，
+        # `--no-recompute` 留给「先攒几轮再统一重算」的场合。
+        from app.indicators.pipeline import recompute_daily_symbols
+        from app.tickflow.repository import DataStore, KlineRepository
+
+        start = date.fromisoformat(args.recompute_start) if args.recompute_start \
+            else first_daily_date(data_dir, changed)
+        repo = KlineRepository(DataStore(data_dir))
+        print(f"重算 {len(changed)} 只 ETF 的 enriched，起点 {start} ...")
+        rows = recompute_daily_symbols(repo, "etf", start=start, symbols=changed)
+        print(f"重算完成，{rows} 行")
+    elif changed:
+        print(f"⚠ {len(changed)} 只因子变化但未重算 enriched（--no-recompute）—— 前复权价仍是旧口径")
     return 0
 
 

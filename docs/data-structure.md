@@ -403,7 +403,7 @@ data/
 | `scripts/trading/scripts/lgdb_backfill_lof_minute.py` | ETF/LOF 分钟K 回补 | backend venv |
 | `scripts/trading/scripts/build_news_count.py` | 新闻热度聚合 | **`scripts/trading/.venv/bin/python3`**（venv 内无该依赖） |
 | `scripts/trading/scripts/import_news_to_ext.py` | 新闻写入 ext 表 | trading venv |
-| `scripts/trading/scripts/collect_etf_adj_factor.py` | ETF 复权因子采集 | **采集用 trading venv、重算用 backend venv**（两步不同解释器） |
+| `scripts/trading/scripts/collect_etf_adj_factor.py` | ~~ETF 复权因子采集（LGDB 方案 B）~~ **已弃用**：LGDB 源已下线，功能由 `app.services.etf_adj_factor_derive` 接管（读本地 axdata 数据，不依赖外部源）。脚本保留仅供回滚 | 原 trading venv（缺 pydantic_settings，11-07 起写盘即崩） |
 
 运维类脚本在 `scripts/ops/`：`memory_audit.py`/`memory_sync.py`（只读体检）、`rotate_logs.sh`、`premarket_facts.py`（盘前事实，早报区块0）、`dsh_rpc.py`/`dsh_schedule_migrate.py`、`stockdb_mirror_deploy.md`。
 
