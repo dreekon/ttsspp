@@ -217,6 +217,24 @@ def norm_amount(amount: Any) -> float | None:
     return _to_float(amount)
 
 
+def derive_bps(pb_mrq: Any, last_price: Any) -> float | None:
+    """市净率 + 最新价 → 每股净资产 (元)。`bps = price / pb`。
+
+    与 fuyao `_derive_bps` 同口径: 两份快照同源同刻, 相除即得。
+
+    **不能用 `norm_amount` 处理 `pb_mrq`**: 那是「元」的换算点, 而 `pb_mrq` 是
+    无量纲倍数。直接透传会让 `metrics.bps` 装进市净率, 下游 `pb_latest` 因子
+    (`close / bps`) 于是输出「元」而不是「倍」—— 静默错数, 排序被股价主导。
+
+    任一侧缺失/非正数返回 None (宁可留空, 不造 0 或 inf)。
+    """
+    pb = _to_float(pb_mrq)
+    price = _to_float(last_price)
+    if pb is None or price is None or pb <= 0 or price <= 0:
+        return None
+    return price / pb
+
+
 def check_amount_scale(df: pl.DataFrame | None) -> float | None:
     """成交额量级自检: median(amount / (close × volume × 100)) 应落在 [0.5, 2]。
 

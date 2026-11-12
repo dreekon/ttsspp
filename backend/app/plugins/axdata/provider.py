@@ -137,6 +137,10 @@ DEPTH_BATCH = 200
 FIN_INTERVAL_S = 0.05
 # 财务历史期数: 与 fuyao 一致 (最近 8 期季报 ≈ 2 年)
 FIN_HISTORY_PERIODS = 8
+# 估值快照 (stock_valuations_fuyao) 单请求上限 100 码 (源端硬限制, 超出报
+# 4003)。行情快照端点同样按 100 码取, 两个端点同批号对齐才好相除。
+_VALUATION_BATCH = 100
+_VALUATION_INTERFACE = "stock_valuations_fuyao"
 
 _DAILY_FIELDS = ["ts_code", "trade_date", "open", "high", "low", "close", "vol", "amount", "vol_unit"]
 _MINUTE_FIELDS = [
@@ -1213,20 +1217,57 @@ class AxDataProvider:
         return pl.DataFrame(records, infer_schema_length=None)
 
     def _derive_bps(self, symbols: list[str]) -> dict[str, float]:
-        """bps = 最新价 / pb_mrq (与 fuyao `_derive_bps` 同口径同源)。失败只丢 bps。"""
-        try:
-            rows = self._get_client().request_interface(
-                "stock_valuations_fuyao", params={"code": symbols[:100]},
-            )
-        except ProviderRequestError as e:
-            logger.info("axdata metrics: 估值快照不可用, bps 留空: %s", e)
+        """bps = 最新价 / pb_mrq (与 fuyao `_derive_bps` 同口径同源)。失败只丢 bps。
+
+        取两份快照相除: `stock_valuations_fuyao` 给 `pb_mrq`, 行情快照给
+        `last_price`。缺任一侧的标的留空 (不造 0)。两个端点都限 100 码/请求,
+        因此按 `_VALUATION_BATCH` 分批 —— 旧实现只取 `symbols[:100]`, 全市场
+        覆盖率仅 1.7%。
+        """
+        wanted = _unique_symbols(symbols)
+        if not wanted:
             return {}
-        return {
-            symbol: value
-            for row in rows
-            if (symbol := mapping.to_symbol(row.get("instrument_id")))
-            and (value := mapping.norm_amount(row.get("pb_mrq"))) is not None
+        client = self._get_client()
+        pb: dict[str, float] = {}
+        price: dict[str, float] = {}
+        first = True
+        for start in range(0, len(wanted), _VALUATION_BATCH):
+            batch = wanted[start : start + _VALUATION_BATCH]
+            for interface, store, field in (
+                (_VALUATION_INTERFACE, pb, "pb_mrq"),
+                (_REALTIME_INTERFACE, price, "last_price"),
+            ):
+                if not first:
+                    # 全市场 ≈ 59 批 × 2 接口 = 118 请求; 与 fuyao 同量级节流,
+                    # 否则财务同步一开就撞上游限频 (旧实现只 1 个请求, 无此问题)。
+                    time.sleep(FIN_INTERVAL_S)
+                first = False
+                try:
+                    rows = client.request_interface(interface, params={"code": batch})
+                except ProviderRequestError as e:
+                    logger.info(
+                        "axdata metrics: %s 快照不可用 (%d 只), 该批 bps 留空: %s",
+                        interface, len(batch), e,
+                    )
+                    continue
+                for row in rows:
+                    symbol = mapping.to_symbol(row.get("instrument_id"))
+                    value = _as_float(row.get(field))
+                    if symbol and value is not None and value > 0:
+                        store[symbol] = value
+        out = {
+            symbol: bps
+            for symbol in wanted
+            if symbol in pb
+            and symbol in price
+            and (bps := mapping.derive_bps(pb[symbol], price[symbol])) is not None
         }
+        if len(out) < len(wanted):
+            logger.info(
+                "axdata metrics: bps 覆盖 %d/%d (缺 %d 只, 多为停牌/无估值)",
+                len(out), len(wanted), len(wanted) - len(out),
+            )
+        return out
 
     @staticmethod
     def _log_financial_result(
@@ -1383,6 +1424,16 @@ def _chunked(items: list[str], size: int) -> Iterator[list[str]]:
     step = max(1, int(size))
     for i in range(0, len(items), step):
         yield items[i:i + step]
+
+
+def _as_float(value: Any) -> float | None:
+    """快照字段 → float。非数值/缺失返回 None (不把字符串 'null' 当 0)。"""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 __all__ = [

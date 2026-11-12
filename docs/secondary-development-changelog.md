@@ -3630,3 +3630,52 @@ try 里：失败只 `WARN` + 计入 `result["repair_failures"]`，**不进 `stag
 另外 ext 表有**三代 schema**（13 / 16 / 17 列，2026-10-26 与 10-29 各变一次），
 跨分区读必须 `union_by_name=true`，否则在 2026-10-26 之前的分区上读 `turnover` 直接抛
 `BinderException`。
+
+## 50. 阶段 0 收尾：0-3 `bps` 真做除法（2026-11-12）
+
+### 50.1 缺陷
+
+`app/plugins/axdata/provider.py::_derive_bps` 的函数名与 docstring 都写
+「`bps = 最新价 / pb_mrq`」，实现却直接 `return {symbol: norm_amount(pb_mrq)}` ——
+**没做除法，而且用了成交额口径的 `norm_amount` 去归一一个无量纲倍数**。
+
+下游 `backtest/fundamentals.py:32` 定义 `"pb_latest": {"column": "bps", "price_ratio": True}`
+（因子值 = `close / bps`）。代入 `bps = pb` 得 `close / pb`，量纲是「元」而不是「倍」，
+横截面排序被股价主导。对照 fuyao 的真实现（`plugins/fuyao/provider.py:1208`）确实是两份快照相除。
+
+第二个缺陷叠加：`symbols[:100]` 只取前 100 只，而全市场约 5,892 只 —— 即使除法修好，
+覆盖率也只有 1.7%。
+
+**为什么 11-11 的审计没能在盘上抓到它**：`data/financials/metrics/part.parquet` 的 mtime 是
+11-09 23:45，而六项路由切到 axdata 是 11-09 23:57（`secondary-development-changelog` §39.3）。
+盘上那份 `bps` 还是 fuyao 写的正确值（中位数 5.83 元，`close/bps` 中位数 2.49），
+所以按数据反查会得出「看起来是对的」的结论。**缺陷是潜伏的**：下一次 `sync_metrics`
+就会把 `pb_mrq` 写进去。这也说明「按落盘数据验收」不足以发现这类缺陷，必须有生产方单测。
+
+### 50.2 改法
+
+`mapping.py` 新增 `derive_bps(pb_mrq, last_price)`：`price / pb`，任一侧缺失/非正数返回
+`None`（不造 0，不造 inf）。放在 mapping 层而不是 provider 里，是为了让「口径换算点」唯一、
+可测 —— 与 `norm_amount` / `norm_pct` 同一条约定。
+
+`_derive_bps` 改为取两份快照：`stock_valuations_fuyao` 给 `pb_mrq`，`tencent_realtime_snapshot`
+给 `last_price`，按 `_VALUATION_BATCH = 100` 分批（源端硬上限），并加 `FIN_INTERVAL_S` 节流
+（全市场 ≈ 118 个请求，旧实现只有 1 个）。单批失败只丢该批，不抛错。
+
+### 50.3 验证
+
+新增 `backend/tests/test_axdata_bps.py`（9 条）：除法正确（`pb=2.0, price=20.0 → bps=10.0`）、
+茅台量级交叉验证（`5.8017 / 1258.62 → 216.94`，并断言 `>100` 以挡住「碰巧差一个数量级」）、
+超 100 码分批（250 只 → 6 次请求，无超限批次）、缺一侧留空、`pb<=0` 拒绝、单接口失败不抛错。
+
+**反向检查**：把实现回退成旧版后 9 条里 6 条转红，恢复新版全绿 —— 说明这些断言确实咬住了缺陷，
+不是摆设。
+
+`upgrade_surface.py` 仍 `OK`：`plugins/axdata/*` 是本地新增文件，不占官方改动额度。
+
+### 50.4 仍待办
+
+`pb_latest` 的正确性还依赖 `bps` 的**时效对齐**：`metrics` 按报告期（季报）落盘，而
+`derive_bps` 用的是「当前」快照。同一只股票在两次财报之间重新同步，`bps` 会随股价漂移。
+本次没动这个语义（fuyao 那份实现也一样），但它是 `pb_latest` 残差的主要来源，
+记在此处以免误以为 0-3 修完就等于因子正确。
