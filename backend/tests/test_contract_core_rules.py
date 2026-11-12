@@ -76,6 +76,18 @@ def test_contract_axdata_out_cols():
     assert len(mapping.MINUTE_OUT_COLS) == 9
 
 
+def test_contract_stocksdk_minute_cols():
+    """stock-sdk 的出参列同样必须来自权威清单。
+
+    这是第 5 份副本：它此前自己抄了一份 8 列（无 `source`），是 2026-11-09
+    全分区 `source` 为空的同类成因。该插件是本地新增模块（`new_modules`），
+    改它不增加升级冲突面。
+    """
+    from app.plugins.stocksdk import provider as stocksdk
+
+    assert tuple(stocksdk._MINUTE_CANONICAL) == core_schema.MINUTE_COLS
+
+
 def test_contract_schema_dtypes():
     """空帧 schema 的列集与 dtype 必须与清单同源（否则空窗口会 dtype 漂移）。"""
     assert tuple(core_schema.daily_schema()) == core_schema.DAILY_COLS

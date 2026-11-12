@@ -17,6 +17,7 @@ from datetime import time as dtime
 
 import polars as pl
 
+from app.core_rules import schema as core_schema
 from app.data_providers.base import AssetType
 from app.data_providers.normalizer import normalize_adj_factors, normalize_daily
 from app.plugins.stocksdk import bridge
@@ -29,7 +30,10 @@ _DATASETS = ("daily", "adj_factor", "minute", "realtime")
 
 # 每次桥接调用的符号数。桥接内部按 concurrency 并发, 分批仅为进度反馈与超时控制。
 _BATCH = 40
-_MINUTE_CANONICAL = ["symbol", "datetime", "open", "high", "low", "close", "volume", "amount"]
+# 分钟列清单唯一权威在 `app/core_rules/schema.py`。此前这里自己抄了一份 8 列
+# （无 `source`），是第 5 份副本：出口不带 source → 落盘层补 null →
+# 2026-11-09 全分区 source 为空。本 provider 自己就知道来源，出口就该带上。
+_MINUTE_CANONICAL = core_schema.MINUTE_COLS
 
 
 @dataclass
@@ -264,6 +268,14 @@ class StockSDKProvider:
             if col in df.columns:
                 df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
         df = StockSDKProvider._null_degenerate_opens(df)
+        # `source` 必须由出口落成实体列，不能留给落盘层补 null ——
+        # 补出来的 null 会被健康检查读成「不知道哪条链路写的」。
+        if "source" not in df.columns:
+            df = df.with_columns(pl.lit("stocksdk", dtype=pl.String).alias("source"))
+        else:
+            df = df.with_columns(
+                pl.col("source").fill_null(pl.lit("stocksdk", dtype=pl.String))
+            )
         keep = [c for c in _MINUTE_CANONICAL if c in df.columns]
         return df.select(keep) if "datetime" in keep else pl.DataFrame()
 
