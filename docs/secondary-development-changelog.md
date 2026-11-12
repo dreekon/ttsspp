@@ -3899,3 +3899,62 @@ assert published[0]["source"].to_list() == ["stream"]
   改为 `repository.read_table()`，并加 CI 禁令。
 * `custom/provider.py._MINUTE_COLUMN_ORDER` 是第四份分钟列清单，本阶段未动它
   （它在另一个上游文件的私有方法里）。阶段 2 一并收。
+
+## 53. 方案 × 成果对照审核稿（2026-11-12）
+
+### 53.1 为什么要单独出一份
+
+用户要求「把方案和成果放一起」审核。方案散在三处（审核报告 §5 路线图 / §6 十二个
+量化判据 / 本 handoff §4 未做清单），成果散在 6 个提交和盘上数据里，不并排就无法
+判断「方向是否一致」。对照稿落在
+[`review-2026-11-12-plan-vs-delivery.md`](review-2026-11-12-plan-vs-delivery.md)，
+本节只记结论与写作过程中新发现的事实。
+
+### 53.2 结论
+
+十二个量化判据：**6 项达标**（连续失败上限、状态登记路径、known-gaps 上界、
+插件导入 core_rules 数、管道耗时、状态与分区一致）、**2 项部分达标**（分钟列契约
+版本数、`ref_price` 实现数）、**4 项未达标**（ETF 日K 晚入库是配置问题；字面量
+150 行/52 文件与 `partition_parquets` 6 文件是阶段 2 未开工；WARN 8,361 是运维噪声）。
+
+**没有一条未达标是「做错了」**，全部是「还没做」或「配置/运维」。方向一致。
+
+### 53.3 写对照稿时新查实的三件事
+
+**（a）股票侧 `adj_factor` 并没有停更 —— 早前的判断是错的。**
+`data/adj_factor/all.parquet` 57,944 行 / 5,453 只，`trade_date` 最大 **2026-11-12**
+（11-10 13 行、11-11 8 行、11-12 6 行，连续无洞）。`无除权因子查询权限` 与
+`能力集变化: 7 → 2` 是 **TickFlow 回退路径**的报错（Free 档），axdata 主路径正常。
+这条已在对照稿 §5.4 记为「被证伪的旧结论」，避免后续会话再当故障传。
+
+**（b）11-12 夜间那 4 轮 `core_ready=false` 是修复前的代码跑的，不能用来判熔断失效。**
+熔断提交 `56fe6de7` 的时间是 **07:35:03**，而 4 轮未就绪全部发生在 07:11 之前
+（01:09 / 03:16 / 05:14 / 07:11）。07:35 之后至今只跑过一次 19:00（一次成功），
+所以熔断目前是「单测达标、真实触发未观测」。
+
+**（c）`kline_etf_daily` 缺 2026-11-12 分区，根因是 `preferences.json` 少一个键。**
+盘上 `kline_etf_daily` 5457 个分区、末个 `date=2026-11-11`；`kline_etf_daily_ext`
+已到 11-12（2,258 行）。19:00 日志只有指数分支（`index/etf daily synced: 1..6/6`），
+ETF 分支整段无输出 —— `preferences.json` 只有 78 字节两个键，没有
+`pipeline_pull_etf`，而 `get_pipeline_pull_etf()` 默认 `False`（`test_pipeline_pull_types.py`
+把该默认值钉成契约）。同一晚 06:00 的 retry 跑过这段（2004→2026 全量回填，
+07:11:41 结束），说明当时开关是开的。**文件在 18:25:53 被改成 78 字节的原因未查明**：
+`save()` 是 merge-write 不会删键，18:25 前后无 settings 写入日志，也没有恢复出厂端点，
+两份备份（`from-nas` 18 键 / `.bak-20261019` 16 键）都含 `pipeline_pull_etf: true`。
+这是本轮唯一没有闭环的异常，已在对照稿 §5.1 单列。
+
+### 53.4 与方案不一致的六处（都在对照稿 §4 说明了理由）
+
+0-4 改读侧而非写侧；0-6 读失败返回 0 而非抛错；`ref_price` 物理上仍 3 处
+（上游 `price_limits.py` 本轮零改动 + 回填脚本自带一份且无测试）；出口断言改为
+测试期；阶段 1 目标收窄为「一个权威 + 被钉住的副本」；以及本轮自查修正的两处实质错误
+（axdata `72466a8` 参考价公式、tsp `b3274fe5` stocksdk 缺 `source`）。
+
+### 53.5 仍待办
+
+* 阶段 2 未开工：150 行 `part.parquet` 字面量 / 52 文件 → `repository.read_table()` + CI 禁令。
+* `data_providers/custom/provider.py:49` `_MINUTE_COLUMN_ORDER` 已登记
+  `upgrade-manifest.yaml:171` 但**没有测试钉住**，是 6 份分钟列清单里唯一裸奔的一份。
+* `scripts/ops/backfill_ext_ref_close.py:38` `with_ref_close` 无测试、未收敛。
+* 人工处置两件：补回 `pipeline_pull_etf` 并查清 18:25 的改写；重启 AxData 服务后
+  跑 `etf_adj_factor_daily.sh` 让 2,509 行 ETF 因子落地。
