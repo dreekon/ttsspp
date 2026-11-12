@@ -99,7 +99,7 @@ def resolve_data_dir(start: Path | None = None) -> Path:
 
 
 def _load(data_dir: Path, sub: str, columns: list[str]) -> pl.DataFrame:
-    parts = sorted((data_dir / sub).glob("date=*/part.parquet"))
+    parts = sorted((data_dir / sub).glob("date=*/part*.parquet"))
     if not parts:
         return pl.DataFrame()
     frames = []
@@ -116,8 +116,8 @@ def _load(data_dir: Path, sub: str, columns: list[str]) -> pl.DataFrame:
 def ext_missing_dates(data_dir: Path | None = None) -> list[str]:
     """日K有、ext 缺的分区日期（升序）。这是反推覆盖不了的缺口，需先补分区。"""
     data_dir = data_dir or resolve_data_dir()
-    daily = {p.parent.name for p in (data_dir / "kline_etf_daily").glob("date=*/part.parquet")}
-    ext = {p.parent.name for p in (data_dir / "kline_etf_daily_ext").glob("date=*/part.parquet")}
+    daily = {p.parent.name for p in (data_dir / "kline_etf_daily").glob("date=*/part*.parquet")}
+    ext = {p.parent.name for p in (data_dir / "kline_etf_daily_ext").glob("date=*/part*.parquet")}
     return sorted(d.rsplit("=", 1)[-1] for d in daily - ext)
 
 
@@ -134,7 +134,7 @@ def first_daily_date(data_dir: Path, symbols: list[str]) -> date:
     取「最早一根K线」而不是「日历上最早的一天」：新上市标的没有更早历史，
     多算的部分只是重复写同样的值，代价是分区数，不是正确性。
     """
-    parts = sorted((data_dir / "kline_etf_daily").glob("date=*/part.parquet"))
+    parts = sorted((data_dir / "kline_etf_daily").glob("date=*/part*.parquet"))
     if not parts:
         raise ValueError(f"找不到日K分区: {data_dir / 'kline_etf_daily'}")
     try:

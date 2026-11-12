@@ -19,8 +19,14 @@
 
 ## 口径
 
-    参考价 ref = prev_close × s_前 / s_当 − (u_当 − u_前)
+    参考价 ref = (prev_close − (u_当 − u_前)) × s_前 / s_当
     ex_factor  = prev_close / ref
+
+即交易所标准式 `(P − D) / (1 + S)`：**分红先减、再按折算比例缩放**。写成
+`prev_close × s_前/s_当 − 分红` 是错的 —— 那样分红逃过了缩放，同日既分红又
+折算的事件会偏。实测 `159922.SZ` 2024-12-02（1 份折 2.5 份、每份派 0.1292）：
+正确参考价 2.411920，错式 2.334400，差 3.3%。全库 2,715 条事件里只有 1 条
+ETF 事件同时含两种，所以这个错在 provider 对打里完全看不见。
 
 `prev_close` 取**本地完整日K**的上一交易日收盘（不是 ext 的 `pre_close`）。
 两个累计值都是运行总额，所以单次事件的量必须取差分。
@@ -162,7 +168,7 @@ def load_daily_prev(data_dir: Path) -> pl.DataFrame:
     上一根K线必须是上一交易日，否则整行跳过 —— 分区缺口会把「缺一天」放大成
     全市场假除权（2026-10-26 / 11-03 各 1700 只的伪信号就是这么来的）。
     """
-    parts = sorted((data_dir / "kline_etf_daily").glob("date=*/part.parquet"))
+    parts = sorted((data_dir / "kline_etf_daily").glob("date=*/part*.parquet"))
     if not parts:
         raise ValueError(f"找不到日K分区: {data_dir / 'kline_etf_daily'}")
     daily = (
@@ -276,8 +282,14 @@ def events_to_rows(events: pl.DataFrame, daily: pl.DataFrame) -> pl.DataFrame:
                 "source": pl.String,
             }
         )
+    # 交易所口径：`ref = (P − D) / (1 + S)`，等价写法 `(P − D) × s_前/s_当`。
+    # 分红**先减再缩放**，不是 `P×s − D` —— 后者让分红逃过了拆分缩放。
+    # 实测 `159922.SZ` 2024-12-02（1 份折 2.5 份 + 每份派 0.1292）：正确参考价
+    # 2.411920，错式给 2.334400，差 3.3%，因子差 3.2%。全库只有 1 条 ETF 事件
+    # 同时含分红与折算，所以这个错在 provider 对打里看不见（provider 的
+    # dividend/bonus 列全是 null）。
     out = joined.with_columns(
-        (pl.col("prev_close") * pl.col("s_scale") - pl.col("cash")).alias("ref"),
+        ((pl.col("prev_close") - pl.col("cash")) * pl.col("s_scale")).alias("ref"),
     ).with_columns(
         (pl.col("prev_close") / pl.col("ref")).alias("ex_factor"),
         (pl.col("cur_close") / pl.col("ref") - 1).alias("implied"),

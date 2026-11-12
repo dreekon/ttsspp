@@ -91,6 +91,36 @@ def test_first_cash_dividend_uses_zero_baseline():
     assert out["ex_factor"][0] == pytest.approx(2.5 / 2.467, abs=1e-6)
 
 
+def test_dividend_and_split_same_day_follow_exchange_formula():
+    """同日既分红又折算：`(P − D) / (1 + S)`，分红先减再缩放。
+
+    159922.SZ 2024-12-02 实测：前收 6.159，每份派 0.1292，1 份折 2.5 份
+    （`s` 1.117386 → 2.793465）。正确参考价 (6.159−0.1292)/2.5 = 2.411920，
+    收盘 2.374 → 隐含 −1.57%。写成 `P/2.5 − 0.1292` 会得到 2.3344（隐含 +1.70%），
+    因子差 3.2%。
+    """
+    events = _events(
+        [
+            {"symbol": "159922.SZ", "date": dt.date(2022, 2, 18), "s": 1.117386, "u": 0.0},
+            {"symbol": "159922.SZ", "date": dt.date(2024, 12, 2), "s": 2.793465, "u": 0.1292},
+        ]
+    )
+    daily = _daily(
+        [
+            {"symbol": "159922.SZ", "date": dt.date(2022, 2, 18), "prev": 5.0, "close": 5.0},
+            {"symbol": "159922.SZ", "date": dt.date(2024, 12, 2), "prev": 6.159, "close": 2.374},
+        ]
+    )
+
+    out = events_to_rows(events, daily)
+    row = out.filter(pl.col("trade_date") == dt.date(2024, 12, 2))
+
+    assert row.height == 1
+    assert row["ex_factor"][0] == pytest.approx(6.159 / 2.41192, abs=1e-5)
+    # 错式会给出 6.159 / 2.3344，两者差 3.2%，必须能区分开。
+    assert row["ex_factor"][0] != pytest.approx(6.159 / 2.3344, abs=1e-3)
+
+
 def test_consecutive_dividends_use_differences_not_totals():
     """累计值必须差分：0.757 → 0.880 是 0.123，不是 0.880。"""
     events = _events(
