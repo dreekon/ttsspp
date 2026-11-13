@@ -16,6 +16,7 @@ from pathlib import Path
 import polars as pl
 
 from app.parquet import scan_enriched_parquet
+from app.services.table_reader import has_data, partition_parquets, read_table
 from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
@@ -123,15 +124,16 @@ class ScreenerService:
                     return df
 
         # 历史日期: 从 parquet 读取 14 列, 即时计算指标 (慢路径)
-        enriched_dir = self.repo.store.data_dir / self._enriched_dirname
         ds = target_date.isoformat()
-        target_parquet = enriched_dir / f"date={ds}" / "part.parquet"
+        data_dir = self.repo.store.data_dir
 
-        if not target_parquet.exists():
+        if not has_data(self._enriched_dirname, ds, data_dir=data_dir):
             return pl.DataFrame()
 
         try:
-            df = pl.read_parquet(target_parquet)
+            # 走 read_table：分区可能是 part.parquet，也可能是 part-stream-{i}.parquet
+            # （首写未合并），且跨代 schema 需要统一补 NULL。
+            df = read_table(self._enriched_dirname, ds, ds, phase="canonical", data_dir=data_dir)
         except Exception as e:  # noqa: BLE001
             logger.warning("load_enriched_for_date failed: %s", e)
             return pl.DataFrame()
@@ -156,14 +158,13 @@ class ScreenerService:
 
         返回列: symbol, prev_consec。找不到前一交易日时返回空 DataFrame。
         """
-        enriched_dir = self.repo.store.data_dir / self._enriched_dirname
+        data_dir = self.repo.store.data_dir
         for candidate in self._prior_partition_dates(as_of, _PRIOR_PARTITION_SCAN):
-            target_parquet = enriched_dir / f"date={candidate.isoformat()}" / "part.parquet"
-            if not target_parquet.exists():
+            files = partition_parquets(data_dir / self._enriched_dirname / f"date={candidate.isoformat()}")
+            if not files:
                 continue
             try:
-                lf = pl.scan_parquet(target_parquet)
-                cols = lf.collect_schema().names()
+                cols = pl.scan_parquet(files).collect_schema().names()
             except Exception as e:  # noqa: BLE001
                 logger.warning("load_prior_consecutive scan failed for %s: %s", candidate, e)
                 return pl.DataFrame()
@@ -171,10 +172,17 @@ class ScreenerService:
             if "symbol" not in cols or consec_col not in cols:
                 continue
             try:
-                return lf.select(
+                return read_table(
+                    self._enriched_dirname,
+                    candidate.isoformat(),
+                    candidate.isoformat(),
+                    phase="canonical",
+                    columns=["symbol", consec_col],
+                    data_dir=data_dir,
+                ).select(
                     "symbol",
                     pl.col(consec_col).alias("prev_consec"),
-                ).collect()
+                )
             except Exception as e:  # noqa: BLE001
                 logger.warning("load_prior_consecutive read failed for %s: %s", candidate, e)
                 return pl.DataFrame()

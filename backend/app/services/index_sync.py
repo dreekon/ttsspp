@@ -22,6 +22,12 @@ from app.services.daily_partition_audit import (
 )
 from app.services.instrument_status import apply_instrument_status
 from app.services.lgdb_endpoint import LGDB_URL as _LGDB_URL
+from app.services.table_reader import (
+    has_data,
+    partition_day_names,
+    read_table,
+    recent_available_days,
+)
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
 from app.tickflow.rate_limits import chunked, min_batch, resolve_limit, sleep_between_batches
@@ -29,6 +35,7 @@ from app.tickflow.repository import (
     LIVE_DAILY_DIRNAME,
     LIVE_ENRICHED_DIRNAME,
     KlineRepository,
+    partition_parquets,
 )
 
 logger = logging.getLogger(__name__)
@@ -223,16 +230,17 @@ def _fund_symbols_from_repo(repo: KlineRepository) -> list[str]:
         logger.warning("读取现有 ETF 维表失败, 本轮不补基金码段: %s", e)
 
     try:
-        daily_dir = repo.store.data_dir / "kline_etf_daily"
-        if daily_dir.exists():
-            partitions = sorted(p for p in daily_dir.glob("date=*") if p.is_dir())
-            for part in partitions[-_FUND_SCAN_PARTITIONS:]:
-                parquet = part / "part.parquet"
-                if not parquet.exists():
-                    continue
-                for s in pl.read_parquet(parquet, columns=["symbol"])["symbol"].to_list():
-                    if _is_fund_symbol(s):
-                        found.add(s)
+        data_dir = Path(repo.store.data_dir)
+        for day in recent_available_days(
+            "kline_etf_daily", _FUND_SCAN_PARTITIONS, data_dir=data_dir
+        ):
+            frame = read_table(
+                "kline_etf_daily", day, day, phase="canonical",
+                columns=["symbol"], data_dir=data_dir,
+            )
+            for s in frame.get_column("symbol").to_list():
+                if _is_fund_symbol(s):
+                    found.add(s)
     except Exception as e:  # noqa: BLE001
         logger.warning("扫描 kline_etf_daily 失败, 本轮仅用现有维表补基金码段: %s", e)
 
@@ -712,11 +720,14 @@ def _begin_etf_coverage_audit(repo: KlineRepository, chunks: list[list[str]]) ->
     }
     snapshot: dict[str, int] = {}
     if base.exists():
-        for p in base.glob("date=*/part.parquet"):
-            syms, _ = partition_symbols(p)
+        for day in partition_day_names(table, data_dir=repo.store.data_dir):
+            files = partition_parquets(base / f"date={day}")
+            if not files:
+                continue
+            syms, _ = partition_symbols(files)
             if covering and not (set(syms) & covering):
                 continue
-            snapshot[p.parent.name.split("=", 1)[1]] = len(syms)
+            snapshot[day] = len(syms)
     repo._etf_audit_snapshot = snapshot  # type: ignore[attr-defined]
     logger.info(
         "etf coverage audit begin: %d 个受影响分区已基线 (本轮覆盖 %d 只)",
@@ -732,8 +743,9 @@ def _end_etf_coverage_audit(repo: KlineRepository) -> None:
         return
     base = repo.store.data_dir / "kline_etf_daily"
     for day, before in sorted(snapshot.items()):
-        p = base / f"date={day}" / "part.parquet"
-        after = len(partition_symbols(p)[0])
+        # 读全部分区文件：本轮写入可能把分区从 part-stream 命名合并成 part.parquet,
+        # 也可能反过来。只认 part.parquet 会把「合并前的品种」当成丢失。
+        after = len(partition_symbols(partition_parquets(base / f"date={day}"))[0])
         deficit = before - after
         tolerance = symbol_loss_tolerance(before)
         if deficit > tolerance:
@@ -790,16 +802,18 @@ def _promote_live_only_rows(repo: KlineRepository) -> int:
     if not live_root.is_dir():
         return 0
     promoted = 0
-    for part in sorted(live_root.glob("date=*")):
-        canon_path = data_dir / "kline_etf_daily" / part.name / "part.parquet"
-        live_path = part / "part.parquet"
-        if not (canon_path.exists() and live_path.exists()):
+    for day in partition_day_names(ETF_LIVE_DAILY_TABLE, data_dir=data_dir):
+        if not has_data("kline_etf_daily", day, data_dir=data_dir):
             continue
         try:
-            live = pl.read_parquet(live_path)
-            current = pl.read_parquet(canon_path)
+            live = read_table(
+                ETF_LIVE_DAILY_TABLE, day, day, phase="live", data_dir=data_dir
+            )
+            current = read_table(
+                "kline_etf_daily", day, day, phase="canonical", data_dir=data_dir
+            )
         except (OSError, pl.exceptions.PolarsError) as exc:
-            logger.warning("ETF live 补齐跳过 %s: %s", part.name, exc)
+            logger.warning("ETF live 补齐跳过 date=%s: %s", day, exc)
             continue
         if live.is_empty() or current.is_empty() or "symbol" not in live.columns:
             continue
@@ -808,17 +822,18 @@ def _promote_live_only_rows(repo: KlineRepository) -> int:
             continue
         frame = live.filter(pl.col("symbol").is_in(missing))
         repo.append_etf_daily(frame, writer="etf_daily_pipeline")
-        enriched_live = data_dir / ETF_LIVE_ENRICHED_TABLE / part.name / "part.parquet"
-        if enriched_live.exists():
+        if has_data(ETF_LIVE_ENRICHED_TABLE, day, data_dir=data_dir):
             try:
-                enriched = pl.read_parquet(enriched_live).filter(pl.col("symbol").is_in(missing))
+                enriched = read_table(
+                    ETF_LIVE_ENRICHED_TABLE, day, day, phase="live", data_dir=data_dir
+                ).filter(pl.col("symbol").is_in(missing))
                 repo.append_etf_enriched(enriched, writer="etf_daily_pipeline")
             except (OSError, pl.exceptions.PolarsError) as exc:
-                logger.warning("ETF live enriched 补齐跳过 %s: %s", part.name, exc)
+                logger.warning("ETF live enriched 补齐跳过 date=%s: %s", day, exc)
         promoted += frame.height
         logger.warning(
-            "ETF live 补齐 %s: canonical 缺 %d 只（%s…）, 已按 source=gtimg_agg 并入",
-            part.name, frame.height, ", ".join(missing[:5]),
+            "ETF live 补齐 date=%s: canonical 缺 %d 只（%s…）, 已按 source=gtimg_agg 并入",
+            day, frame.height, ", ".join(missing[:5]),
         )
     return promoted
 

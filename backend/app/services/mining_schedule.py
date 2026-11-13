@@ -22,6 +22,7 @@ from app.backtest.mining import (
 from app.services import preferences
 from app.services.mining_preflight import enriched_partition_dates
 from app.services.regime_builder import load_regime_history, regime_path
+from app.services.table_reader import partition_files
 
 logger = logging.getLogger(__name__)
 
@@ -270,15 +271,28 @@ def _instrument_metadata(repo: Any, asset_type: str) -> dict[str, Any]:
 
 def _enriched_metadata(root: Path) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
-    for partition in sorted(root.glob("date=*"), key=lambda item: item.name):
+    # root 是 `<data_dir>/kline_daily_enriched`（ETF 走 kline_etf_enriched，表名
+    # 即目录名），partition_files 要的是「表名 + data_dir」，故用 root.name/root.parent。
+    # 不能写 `root.glob("date=*")` + `partition / "part.parquet"`：上游首次写分区落
+    # `part-stream-{i}.parquet`，那种分区在这份指纹里会退化成 exists=False，
+    # 数据明明更新了指纹却不变 —— 调度侧就不会重跑挖掘。
+    for ds, files in partition_files(root.name, data_dir=root.parent):
         try:
-            date.fromisoformat(partition.name.removeprefix("date="))
+            date.fromisoformat(ds)
         except ValueError:
             continue
+        # 一个分区可能有多个文件。这里**故意只锚定一个代表文件**：指纹只需要
+        # 「这个分区变没变」，把所有分片的 size/mtime 都塞进 records 会让 digest
+        # 随分片数/写入顺序抖动，同一份数据算出不同指纹。
+        # 代表文件优先取合并后的 `part.parquet`（存在即说明该分区已完成一次合并，
+        # 是最稳定的那一个）。注意不能直接取 `files[0]`：路径排序按字符比较，
+        # `-`(0x2D) < `.`(0x2E)，所以 `part-stream-0.parquet` 排在 `part.parquet`
+        # **之前** —— 取首元素会锚到流式分片上，与「正式文件优先」的意图相反。
+        merged = next((f for f in files if f.name == "part.parquet"), files[0])
         records.append(
             {
-                "partition": partition.name,
-                "file": _path_metadata(partition / "part.parquet", root=root),
+                "partition": f"date={ds}",
+                "file": _path_metadata(merged, root=root),
             }
         )
     return {

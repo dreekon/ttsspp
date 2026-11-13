@@ -219,7 +219,7 @@ axdata 侧新增 `fund_etf_dividend` 表（新浪 `hfq.js` 的累计分红 `u` +
 以下六条是今天实测到的、**代码改不了或本轮不该改**的问题。前两条需要人工动手，
 后四条是记录（含一条被证伪的旧结论）。
 
-### 5.1 `kline_etf_daily` 缺 2026-11-12 分区 —— 配置问题
+### 5.1 `kline_etf_daily` 缺 2026-11-12 分区 —— 配置被测试写坏
 
 盘上现状：`kline_etf_daily` 5457 个分区，最后一个 `date=2026-11-11`；
 `kline_etf_daily_ext` 已到 `date=2026-11-12`（2,258 行）。
@@ -237,12 +237,54 @@ axdata 侧新增 `fund_etf_dividend` 表（新浪 `hfq.js` 的累计分红 `u` +
 `ETF daily synced (custom axdata): +N rows` 从 2004 一路补到 2026，07:11:41 结束），
 说明当时这个开关是开的。
 
-**未解释的部分**：文件在 2026-11-12 18:25:53 被改成 78 字节。`preferences.save()`
-是 merge-write（`load()` → `current.update(updates)`），不会删键；18:25 前后
-日志里没有任何 settings/preferences 写入记录；也不存在「恢复出厂」端点。
+**未解释的部分（2026-11-12 23:20 已闭环）**：文件在 18:25:53 被改成 78 字节。
+`preferences.save()` 是 merge-write（`load()` → `current.update(updates)`）不会删键；
+18:25 前后日志里没有任何 settings 写入记录；也不存在「恢复出厂」端点。
 两份备份（`preferences.json.from-nas` 18 键、`.bak-20261019-...` 16 键）
-都含 `"pipeline_pull_etf": true`。**这是本轮唯一一个没有闭环的异常**，
-建议人工确认后再决定是「补回开关」还是「查谁写的」。
+都含 `"pipeline_pull_etf": true`。
+
+**根因：是测试写坏的，不是业务代码，也不是人工误操作。** 完整链条已复现：
+
+1. `tests/test_quote_demand.py::test_partial_quotes_merge_both_raw_and_enriched_instead_of_replacing`
+   第 120 行 `del service._process_full_market_records` 删的是 `market` fixture 刚 patch
+   上去的**实例属性**，不是类方法；
+2. 该用例结束时 `monkeypatch.undo()` 逆序 `delattr(service, "_process_full_market_records")`
+   抛 `AttributeError`，**undo 循环半途中断**（这也是它一直显示为 ERROR 而不是 FAILED 的原因）；
+3. 同一 fixture 更早 patch 的 `preferences.load`（第 19 行，返回
+   `{"realtime_data_provider": "tickflow"}`）因此**没有被还原**，泄漏进后续测试文件；
+4. 同一次 pytest 进程里跑到 `test_quote_service_boot_check.py::test_logs_and_does_not_start_when_tier_disallows`：
+   它只 patch 了 `get_realtime_quotes_enabled`、**没 patch `save`**，档位为 none 时
+   `boot_check()` 走 `_save_enabled(False)` → 真实 `preferences.save()`
+   → `current = load()` 拿到上一步泄漏的假字典 → 合并 `realtime_quotes_enabled: False`
+   → `atomic_write_text` 整体覆盖真实文件。**结果正是 78 字节两个键。**
+
+复现命令与证据（2026-11-12 23:15，用 `atomic_write_text` 探针抓到写盘瞬间
+`preferences.load` 的身份是 `<function market.<locals>.<lambda>>`）：
+
+```bash
+cd backend && cp ../data/user_data/preferences.json /tmp/keep.json
+PYTHONPATH=. /tmp/pyenv/bin/python -m pytest \
+  tests/test_quote_demand.py tests/test_quote_service_boot_check.py -q -p no:randomly
+stat -c '%s' ../data/user_data/preferences.json   # 78，且 pipeline_pull_etf 消失
+```
+
+**为什么 18:25 那晚没有日志**：这条路径完全不经过 HTTP、不经过 `settings` 端点、
+不写 `backend.log`，只留一个 `os.replace` 的 inode 变化 —— 与现场观测完全吻合
+（inode 变了、日志 0 行、两份备份都还有该键）。
+
+**为什么它后来不总是复现**：泄漏依赖「同一次 pytest 进程里先跑 `test_quote_demand.py`
+再跑 boot_check」。单跑任一文件都不复现 —— 这正是前一轮用 26 个单文件 canary
+测不出来的原因。
+
+**已加的护栏（本地新增 `backend/tests/conftest.py`，上游基线 `78def8bc` 无此文件，
+零冲突面）**：把测试进程的 preferences 落盘目标重定向到临时目录（显式设了
+`DATA_DIR=tmp_path` 的用例仍走自己的隔离），外加逐用例指纹校验，真实文件被改写
+直接判 FAIL；并逐用例还原 `preferences` 的 `load`/`save`/`atomic_write_text`，
+把泄漏的影响面收敛到出事的那一个用例。
+
+验证：466 个测试文件分片跑完（6 片），真实 `preferences.json` 全程 107 字节未变；
+而护栏前同一组用例必坏。上游那两个测试文件的写法问题**没有改**（按「不动上游」
+原则），登记在 `docs/known-gaps.yaml` 的 `test-prefs-isolation-2026-11-12`。
 
 ### 5.2 AxData 服务需要重启才能暴露 `fund_etf_dividend`
 

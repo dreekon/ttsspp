@@ -11,12 +11,19 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
+import polars as pl
 from pydantic import BaseModel, Field
 
 from app.enriched_generation import EnrichedPublication
 from app.indicators.pipeline import ENRICHED_COLUMNS
 from app.services.data_status_cache import DataStatusCache
 from app.services.pipeline_jobs import job_store
+from app.services.table_reader import (
+    latest_available_day,
+    partition_day_names,
+    read_table,
+)
+from app.tickflow.repository import partition_parquets
 
 logger = logging.getLogger(__name__)
 
@@ -210,16 +217,23 @@ def _real_date_range(table_dir: Path) -> tuple[str, str] | None:
     `date=YYYY-MM-DD` 目录直接取目录名; 若出现按年合并的 `year=YYYY` 目录
     (本机不使用该布局, 仅作读取兼容), 读该文件 date 列的实际 min/max ——
     目录名口径会把它按整年计, latest 虚高到年末。
+
+    上界会再验一次「最新那个分区里到底有没有 part 文件」: 目录名只证明有人建过
+    目录, 不证明写入成功。写一半失败留下的空壳目录会让页面报「今天的数据到了」,
+    这是最坏的一类假阴性。验一次 listdir 即可, 不扫全历史。
     """
     import polars as pl
 
     lo: str | None = None
     hi: str | None = None
+    hi_dir: Path | None = None
     for d in table_dir.iterdir():
         if not d.is_dir():
             continue
         if d.name.startswith("date=") and len(d.name) == 15:
             vlo = vhi = d.name[5:]
+            if hi is None or vhi > hi:
+                hi_dir = d
         elif d.name.startswith("year=") and len(d.name) == 9 and d.name[5:].isdigit():
             f = d / "part.parquet"
             if not f.is_file():
@@ -233,6 +247,8 @@ def _real_date_range(table_dir: Path) -> tuple[str, str] | None:
             if s[0] is None or s[1] is None:
                 continue
             vlo, vhi = str(s[0])[:10], str(s[1])[:10]
+            if hi is None or vhi > hi:
+                hi_dir = None
         else:
             continue
         if lo is None or vlo < lo:
@@ -241,20 +257,29 @@ def _real_date_range(table_dir: Path) -> tuple[str, str] | None:
             hi = vhi
     if lo is None or hi is None:
         return None
+    if hi_dir is not None and not partition_parquets(hi_dir):
+        fallback = latest_available_day(table_dir.name, data_dir=table_dir.parent)
+        if fallback is None:
+            return None
+        hi = fallback
+        if hi < lo:
+            return None
     return lo, hi
 
 
 def _trading_days_from_partitions(table_dir: Path) -> int | None:
-    """从分区目录统计交易日数: 日目录=1 天; 年目录读该年 parquet date 列 distinct。"""
+    """从分区目录统计交易日数: 日目录=1 天; 年目录读该年 parquet date 列 distinct。
+
+    日目录只数目录名（一次 scandir，6500 分区 ~31ms）。不逐目录验证有无数据文件
+    —— 那要 6500 次 listdir（实测 ~6 秒），状态接口承受不起；「最新一天是不是
+    空壳」由 `_real_date_range` 单独验，代价只有一次 listdir。
+    """
     import polars as pl
-    days = 0
+    days = sum(1 for name in partition_day_names(table_dir.name, data_dir=table_dir.parent))
     for d in table_dir.iterdir():
         if not d.is_dir():
             continue
-        if d.name.startswith("date="):
-            if len(d.name) == 15:
-                days += 1
-        elif d.name.startswith("year="):
+        if d.name.startswith("year="):
             f = d / "part.parquet"
             if f.exists():
                 with contextlib.suppress(Exception):
@@ -338,25 +363,23 @@ def _safe_aggregate_enriched(repo) -> dict | None:
 
 
 def _latest_partition_symbols(table_dir: Path) -> set[str] | None:
-    """最新 date= 分区里实际落盘的 symbol 集合（只读一列，毫秒级）。
+    """最新**确实有数据**的分区里落盘的 symbol 集合（只读一列，毫秒级）。
 
     只读一列而不是整表：与 `_safe_aggregate_daily` 的「零数据扫描」原则一致，
     单分区 ~5500 行，耗时可忽略。
-    """
-    import polars as pl
 
-    latest: Path | None = None
-    for d in sorted(table_dir.iterdir()):
-        if d.is_dir() and d.name.startswith("date=") and len(d.name) == 15:
-            latest = d
-    if latest is None:
-        return None
-    candidates = sorted(latest.glob("*.parquet"))
-    if not candidates:
+    走 `read_table` 而不是自己挑文件：分区里可能有多个 `part-stream-{i}.parquet`
+    且命名/列集不一致，只读 `candidates[0]` 会漏掉其余文件里的标的。
+    """
+    day = latest_available_day(table_dir.name, data_dir=table_dir.parent)
+    if day is None:
         return None
     try:
-        col = pl.read_parquet(candidates[0], columns=["symbol"]).get_column("symbol")
-        return set(col.cast(pl.Utf8).to_list())
+        frame = read_table(
+            table_dir.name, day, day, phase="canonical",
+            columns=["symbol"], data_dir=table_dir.parent,
+        )
+        return set(frame.get_column("symbol").cast(pl.Utf8).to_list())
     except Exception:  # noqa: BLE001 — 统计失败不得让 status 接口 500
         return None
 

@@ -3956,5 +3956,155 @@ ETF 分支整段无输出 —— `preferences.json` 只有 78 字节两个键，
 * `data_providers/custom/provider.py:49` `_MINUTE_COLUMN_ORDER` 已登记
   `upgrade-manifest.yaml:171` 但**没有测试钉住**，是 6 份分钟列清单里唯一裸奔的一份。
 * `scripts/ops/backfill_ext_ref_close.py:38` `with_ref_close` 无测试、未收敛。
-* 人工处置两件：补回 `pipeline_pull_etf` 并查清 18:25 的改写；重启 AxData 服务后
-  跑 `etf_adj_factor_daily.sh` 让 2,509 行 ETF 因子落地。
+* 人工处置一件：重启 AxData 服务后跑 `etf_adj_factor_daily.sh` 让 2,509 行 ETF 因子落地。
+* ~~补回 `pipeline_pull_etf` 并查清 18:25 的改写~~ —— 已闭环，见 §54。
+
+## 54. `preferences.json` 被改写：根因是测试污染，已加护栏（2026-11-12）
+
+### 54.1 现象与代价
+
+`data/user_data/preferences.json` 在 2026-11-12 18:25:53 变成 78 字节两个键，
+`pipeline_pull_etf` 消失 ⇒ 当晚 19:00 的 `daily_pipeline.py:679` `if pull_etf:`
+整段跳过 ⇒ `kline_etf_daily` 缺 2026-11-12 分区。这是对照稿 §5.1 里
+**唯一没有闭环的异常**（当时判断「`save()` 是 merge-write 不会删键、18:25 无
+settings 写入日志、无恢复出厂端点」）。
+
+### 54.2 根因（已复现，四步）
+
+1. `tests/test_quote_demand.py::test_partial_quotes_merge_both_raw_and_enriched_instead_of_replacing`
+   第 120 行 `del service._process_full_market_records` 删的是 `market` fixture
+   刚 patch 上去的**实例属性**，不是类方法；
+2. 用例结束时 `monkeypatch.undo()` 逆序 `delattr(service, "_process_full_market_records")`
+   抛 `AttributeError`，**undo 循环半途中断** —— 这也是该用例长期显示 ERROR 而非 FAILED 的原因；
+3. 同一 fixture 第 19 行早先 patch 的 `preferences.load`
+   （返回 `{"realtime_data_provider": "tickflow"}`）因此没被还原，**泄漏进后续测试文件**；
+4. 同进程跑到 `test_quote_service_boot_check.py::test_logs_and_does_not_start_when_tier_disallows`
+   （只 patch `get_realtime_quotes_enabled`、**没 patch `save`**）：档位 none ⇒
+   `boot_check()` → `_save_enabled(False)` → 真实 `save()` → `current = load()`
+   拿到泄漏的假字典 → 合并 `realtime_quotes_enabled: False` → 整体覆盖真实文件。
+   **产出恰好 78 字节两个键。**
+
+写盘瞬间的证据（`atomic_write_text` 探针）：`preferences.load` 的身份是
+`<function market.<locals>.<lambda>>`，返回值 `{'realtime_data_provider': 'tickflow'}`。
+
+**为什么之前查不出来**：这条路径不经过 HTTP、不经过 settings 端点、不写
+`backend.log`，只留一个 `os.replace` 的 inode 变化 —— 与现场完全吻合。
+而且泄漏依赖「同一次 pytest 进程里先跑 `test_quote_demand.py` 再跑 boot_check」，
+单跑任一文件都不复现，所以前一轮用 26 个单文件 canary 测不出来。
+
+### 54.3 处置
+
+* **不改上游测试文件**（`test_quote_demand.py` 与 `test_quote_service_boot_check.py`
+  都是基线 `78def8bc` 自带，按「不动上游」原则不动）。
+* 新增本地 `backend/tests/conftest.py`（上游无此文件，零冲突面）：
+  ① 把测试进程的 preferences 落盘目标重定向到临时目录，显式设了
+  `DATA_DIR=tmp_path` 的用例仍走自己的隔离；② 逐用例校验真实文件指纹，
+  被改写直接 FAIL；③ 逐用例还原 `load`/`save`/`atomic_write_text`，
+  把泄漏影响面收敛到出事的那一个用例。
+
+### 54.4 验证
+
+* 护栏前：`pytest tests/test_quote_demand.py tests/test_quote_service_boot_check.py`
+  ⇒ 真实文件变 78 字节（每次必现）。
+* 护栏后：同一条命令文件保持 107 字节；466 个测试文件分 6 片跑完，
+  真实 `preferences.json` 全程 107 字节未变。
+* 副作用检查：把 conftest 临时移走后同一批用例的失败数完全一致（22 failed /
+  108 passed），说明护栏没有掩盖既有失败，也没有引入新失败。
+
+### 54.5 仍待办（上游修好后可删护栏的对应部分）
+
+`test_quote_demand.py:120` 应改成 `monkeypatch.delattr(service, ...)` 或在 `market`
+fixture 里用 `monkeypatch.setattr(service, "_process_full_market_records", ..., raising=False)`
+的对称写法；`test_quote_service_boot_check.py` 的 `_make()` 应同时 patch
+`preferences.save`。这两处是上游的，建议随下次上游升级反馈。
+
+## 55. 阶段 2 完成：`part.parquet` 分区拼接读点清零（2026-11-12）
+
+### 55.1 口径修正：不是 150 行，也不是 62 行
+
+阶段 2 的目标原写作「把 `backend/app` 下 150 行 / 52 文件 `part.parquet` 字面量
+降到 0」。实测后确认这个口径**会把正确的代码也判成违规**，必须先分桶：
+
+| 类别 | 是什么 | 该不该改 |
+| --- | --- | --- |
+| **`date=` 分区拼接** | 自己拼 `.../f"date={d}"/"part.parquet"`，或 `glob("date=*/part.parquet")` | **必须改**。上游首写落 `part-stream-{i}.parquet`，这类写法会漏掉「刚写第一天」的分区（2026-11-09 事故根因） |
+| 单文件表 | `financials/`、`ext_data/<id>/`、`fund_nav/`、`user_trades/`、`share_capital`、`regime_builder`、`market_mainline` | 不改。这些表没有 `date=` 分区，落盘名就叫 `part.parquet`，这是契约 |
+| 写路径 | 往 `date=` 分区里**写** `part.parquet` | 不改。改成别的名字会破坏 `partition_parquets` 的合并语义 |
+
+按这个口径重测：可迁移读点 **9 行 / 6 文件**（不是 51 处，也不是 62 行）。
+数字差一个量级的原因是原来把单文件表和写路径一起数了。
+
+### 55.2 CI 禁令改成按桶计数
+
+`backend/tests/test_no_part_parquet_literals.py` 重写：
+
+* 从「正则扫行」改成 **`ast` 解析**。命中判据是「同一表达式里既有 `date=` 又有
+  `part.parquet`」，注释和文档串里的提及不再误判；
+* 变量中转要还原（`for d in root.glob("date=*"): ... d / "part.parquet"`），
+  按文件内赋值/循环变量展开，深度 3；
+* 写路径用 `(文件, 函数名)` 精确白名单 `WRITE_PATHS`，并有
+  `test_write_path_allowlist_is_still_accurate` 反向校验 —— 函数改名会让测试
+  失败提醒复核，而不是静默放过；
+* `BASELINE_LINES` / `BASELINE_FILES` 从 62/31 降到 **0/0**，只许下调。
+
+### 55.3 新增 `table_reader.partition_files()`
+
+不是所有读点都要「数据本身」。有一类读点要的是「分区 + 文件」这层结构：
+逐日算 mtime、逐日数天数、逐文件原地改写。它们之前统一写成
+`glob("date=*/part.parquet")`，同样漏流式命名。
+
+`partition_files(table, start, end, *, data_dir)` 返回
+`[(ISO 日期, 该日真实文件列表)]`，升序，跳过空壳分区。与 `read_table` 的分工：
+要数据用 `read_table`（schema 合并、类型兜底都做好），要结构用 `partition_files`。
+
+顺带修了 `table_reader` 一个自身缺陷：docstring 承诺「未登记表按 canonical_only
+读并 WARN」，但 `_date_column` / `_registry_schema` 走的是 `get_schema()`，
+对 `depth5` 这类未登记表直接抛 `KeyError`。改成 `TABLES.get()`，未登记表靠
+`_probe_schema` 探测 footer 拿列。`depth5` 正是这次要迁移的表之一。
+
+### 55.4 迁移清单（9 处 / 6 文件）
+
+| 文件 | 函数 | 改成 |
+| --- | --- | --- |
+| `services/depth_service.py` | `_restore_from_parquet` / `_read_from_parquet` | `read_table("depth5", ...)` |
+| | `_persisted_for_date` | `has_data("depth5", ...)` |
+| | `_persist` | **不动**（写路径，落盘契约） |
+| `services/regime_builder.py` | `detect_stale_dates` | `partition_files`，mtime 取 `max()` |
+| | `enriched_date_set` | `partition_files` 收日期集合 |
+| `services/schema_audit.py` | `_table_files` | `partition_files` 摊平全部文件 |
+| `services/mining_schedule.py` | `_enriched_metadata` | `partition_files(root.name, data_dir=root.parent)` |
+| `services/remove_etf_from_daily.py` | `main` | `partition_files` 摊平，保持逐文件原地写回 |
+| `strategy/market_data.py` | `get_ext_timeseries` | `partition_parquets`（ext 表不在标准布局，不能套 `partition_files`） |
+
+两处判断值得记下来：
+
+1. **`mining_schedule` 的表名不能用 `"kline_daily_enriched"` 写死**。
+   `_build_data_fingerprint_once` 对 ETF 走 `kline_etf_enriched`，写死会让 ETF
+   指纹静默扫错目录返回空。改用 `root.name` / `root.parent`。
+2. **`part.parquet` 不是 `sorted()` 后的第一个文件**。字符比较 `-`(0x2D) <
+   `.`(0x2E)，所以 `part-stream-0.parquet` 排在 `part.parquet` **之前**。
+   需要「优先正式文件」时必须显式 `next((f for f in files if f.name == "part.parquet"), files[0])`。
+
+### 55.5 验证
+
+* 定向回归（21 组关键词覆盖全部改动模块）：**1228 passed, 2 skipped**。
+* 真实数据对拍，迁移前后逐项相等：
+  * `depth5` 11-12 `(43, 7)` / 11-11 `(1, 7)`；
+  * `enriched_date_set` 6508 天，集合完全相等；
+  * `schema_audit._table_files` 6508 个文件，列表完全相等；
+  * `mining_schedule._enriched_metadata` digest `9fba41c4…` 与旧实现**逐字节相同**；
+  * `ext_data/*/timeseries` 4366 个文件，数量相等；
+  * `kline_daily` 6508 分区 / 6508 文件。
+* `python3 scripts/ops/upgrade_surface.py` ⇒ `OK: 所有官方文件改动都已登记`。
+
+**环境坑**：沙箱里 polars 装成了 2.1.0，而仓库锁 `>=1.44,<1.45`。polars 2.0 移除了
+`LazyFrame.collect(streaming=True)`，导致 6 个用例失败（`test_canonical_live_layering`、
+`test_etf_minute_persistence`、`backtest/test_worker_process`）。在 HEAD 干净副本上
+同样失败，确认与本次改动无关；降到 `polars==1.44.1` 后 28 个用例全绿。
+
+### 55.6 仍未做
+
+阶段 2 只覆盖了「`date=` 分区拼 `part.parquet`」这一类。同类但独立的一类是
+**`glob("date=*")` 数天数**：空壳目录会被当成一天。这类在 `jobs/daily_pipeline.py`
+（9 处）、`services/extend_history.py`、`api/kline.py` 等约 21 个文件里还有。
+它不会读到错数据，只会让「已同步天数」偏大，优先级低于本次，留待阶段 3 一并处理。

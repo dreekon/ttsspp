@@ -18,6 +18,12 @@ import polars as pl
 from app.market_time import cn_today
 from app.services.known_gaps import load_known_gaps
 from app.services.schema_audit import audit_tables
+from app.services.table_reader import (
+    has_data,
+    latest_available_day,
+    partition_day_names,
+    read_table,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -275,42 +281,47 @@ def daily_minute_cross_check(
     }
 
 
-def _partition_days(data_dir: Path, table: str) -> list[str]:
-    base = Path(data_dir) / table
-    if not base.is_dir():
-        return []
-    return sorted(p.name[5:] for p in base.glob("date=*") if p.is_dir())
-
-
 def _partition_symbols(data_dir: Path, table: str, day: str) -> set[str]:
-    path = Path(data_dir) / table / f"date={day}" / "part.parquet"
-    if not path.exists():
-        return set()
     try:
-        return set(pl.read_parquet(path, columns=["symbol"])["symbol"].cast(pl.Utf8).to_list())
+        frame = read_table(
+            table, day, day, phase="canonical", columns=["symbol"], data_dir=data_dir
+        )
+        return set(frame["symbol"].cast(pl.Utf8).to_list())
     except Exception as exc:  # noqa: BLE001 — 健康检查不能因单表坏分区整体失败
         logger.warning("读取 %s date=%s symbol 失败: %s", table, day, exc)
         return set()
 
 
 def _latest_day(data_dir: Path, table: str) -> date | None:
-    days = _partition_days(data_dir, table)
-    if not days:
-        return None
-    try:
-        return date.fromisoformat(days[-1])
-    except ValueError:
-        return None
+    """最近一个真的有数据的日子。
+
+    从最新分区往回短扫，不做全量枚举 —— 全量口径在 6500 分区上要 7 秒，
+    而这里每个请求都会走。
+    """
+    day = latest_available_day(table, data_dir=data_dir)
+    return date.fromisoformat(day) if day else None
 
 
 def _common_day(data_dir: Path, tables: list[str]) -> str | None:
+    """这些表都真的有数据的最新一天。
+
+    逐日往回试探：先用目录名并集取候选（降序），第一个所有表都 listdir 命中的
+    日期就是答案。正常情况（各表同步）试探 1~2 次即命中。
+    """
     if not tables:
         return None
-    sets = [set(_partition_days(data_dir, table)) for table in tables]
-    if any(not value for value in sets):
-        return None
-    common = set.intersection(*sets)
-    return max(common) if common else None
+    candidates: set[str] = set()
+    for table in tables:
+        days = set(partition_day_names(table, data_dir=data_dir))
+        if not days:
+            return None
+        candidates = days if not candidates else (candidates & days)
+        if not candidates:
+            return None
+    for raw in sorted(candidates, reverse=True)[:40]:
+        if all(has_data(table, raw, data_dir=data_dir) for table in tables):
+            return raw
+    return None
 
 
 def _dimension_frame(data_dir: Path, name: str) -> pl.DataFrame:

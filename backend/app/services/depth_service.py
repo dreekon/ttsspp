@@ -32,6 +32,7 @@ from pathlib import Path
 
 import polars as pl
 
+from app.services.table_reader import has_data, read_table
 from app.tickflow.capabilities import Cap
 from app.tickflow.rate_limits import (
     apply_safety_rpm,
@@ -118,11 +119,14 @@ class DepthService:
         """从 parquet 恢复内存缓存(服务重启后)。"""
         if not self._repo:
             return
-        out = self._repo.store.data_dir / "depth5" / f"date={d.isoformat()}" / "part.parquet"
-        if not out.exists():
-            return
+        # 不能拼 date=.../part.parquet：上游首次写分区落的是 part-stream-{i}.parquet，
+        # 只在第二次追加后才合并成 part.parquet。自己拼会漏掉「刚定版第一天」的数据，
+        # 启动补跑就会把已落盘的 sealed 当成不存在。read_table 会合并分区内所有 part*。
+        data_dir = self._repo.store.data_dir
         try:
-            df = pl.read_parquet(out)
+            df = read_table("depth5", d, d, phase="canonical", data_dir=data_dir)
+            if df.is_empty():  # 替代原来的 out.exists() 早退: 无分区时返回空 frame 而非抛错
+                return
             cache: dict[str, dict] = {}
             for row in df.to_dicts():
                 sym = row.get("symbol")
@@ -405,11 +409,15 @@ class DepthService:
         logger.info("depth sealed 落盘: %d 行 → %s", df.height, out)
 
     def _persisted_for_date(self, d: date) -> bool:
-        """检查某日 depth5 文件是否已存在。"""
+        """检查某日 depth5 分区是否真的有数据文件。
+
+        用 has_data 而不是拼 part.parquet: 首次落盘的文件名可能是
+        part-stream-{i}.parquet, 只看 part.parquet 会把「今天已定版」误判成
+        「还没落盘」, 于是启动补跑重复拉取一遍。
+        """
         if not self._repo:
             return False
-        out = self._repo.store.data_dir / "depth5" / f"date={d.isoformat()}" / "part.parquet"
-        return out.exists()
+        return has_data("depth5", d, data_dir=self._repo.store.data_dir)
 
     # ================================================================
     # 查询(供 limit_ladder API 用)
@@ -452,13 +460,19 @@ class DepthService:
     def _read_from_parquet(self, target_date: date, is_down: bool) -> dict:
         if not self._repo:
             return {}
-        out = self._repo.store.data_dir / "depth5" / f"date={target_date.isoformat()}" / "part.parquet"
-        if not out.exists():
-            return {}
+        # 同 _restore_from_parquet: 分区首日可能只有 part-stream-{i}.parquet,
+        # 拼 part.parquet 会让最新一天的 sealed 静默变成「无数据」(2026-11-09 事故)。
         try:
-            df = pl.read_parquet(out)
+            df = read_table(
+                "depth5", target_date, target_date,
+                phase="canonical", data_dir=self._repo.store.data_dir,
+            )
         except Exception as e:  # noqa: BLE001
+            # read_table 会因坏分区/类型漂移抛错; 查询路径不能因此把上层打崩,
+            # 降级为空 map(调用方按 ready=False 处理)。
             logger.warning("depth5 parquet 读取失败: %s", e)
+            return {}
+        if df.is_empty():
             return {}
         sealed_key = "sealed_down" if is_down else "sealed_up"
         # 封单量: 涨停=买一量, 跌停=卖一量

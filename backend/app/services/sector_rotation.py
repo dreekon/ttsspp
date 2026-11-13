@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,7 @@ import polars as pl
 from app.market_time import trading_minutes_elapsed_from_dt
 from app.services.ext_data import ExtConfigStore
 from app.services.rps_rotation import _load_concept_map_df
+from app.services.table_reader import read_table
 from app.tickflow.repository import minute_partition_dates, minute_partition_files
 
 logger = logging.getLogger(__name__)
@@ -108,22 +110,34 @@ def _prev_daily_close(data_dir: Path, target_date: str) -> pl.DataFrame | None:
     """目标日前最近一个日K分区的收盘价 → (_bare, prev_close); 无则 None。
 
     与 api/ext_data._prev_daily_close 同口径 (服务层不依赖 api 层, 就地实现)。
+
+    走 `read_table` 而不是自己拼 `date=*/part.parquet`：后者既读不到上游首写落下的
+    `part-stream-*.parquet`（会把该日当成不存在，前收静默退到更早一天），
+    也会在整日只有 stream 文件时返回 None。日期枚举交给 `table_reader` 统一处理。
     """
     daily = data_dir / "kline_daily"
     if not daily.exists():
         return None
-    dates = sorted(
-        d.name[5:]
-        for d in daily.iterdir()
-        if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").is_file()
-    )
-    prevs = [d for d in dates if d < target_date]
-    if not prevs:
-        return None
     try:
-        df = pl.read_parquet(daily / f"date={prevs[-1]}" / "part.parquet", columns=["symbol", "close"])
+        # 多取 30 个自然日再取最后一天：节假日密集时目标日前一个分区可能更远。
+        # 这里不做「先枚举日期再单日读」的两趟，直接按区间读一次。
+        window_start = (date.fromisoformat(target_date) - timedelta(days=30)).isoformat()
+        df = read_table(
+            "kline_daily",
+            window_start,
+            (date.fromisoformat(target_date) - timedelta(days=1)).isoformat(),
+            phase="canonical",
+            columns=["symbol", "date", "close"],
+            data_dir=data_dir,
+        )
     except Exception:
         return None
+    if df.is_empty():
+        return None
+    # 只保留区间内最后一个有数据的日子。盘上没有 date 列的分区（精简 fixture /
+    # 历史分区）date 会是全 NULL，此时区间枚举本身已只含目标日前一日，直接用它。
+    if "date" in df.columns and df["date"].null_count() < df.height:
+        df = df.filter(pl.col("date") == df["date"].max())
     return (
         df.with_columns(_bare().alias("_bare"))
         .select([pl.col("_bare"), pl.col("close").cast(pl.Float64).alias("prev_close")])

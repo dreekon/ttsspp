@@ -129,3 +129,30 @@ def test_promotes_enriched_rows_for_same_symbols(tmp_path):
     assert _promote_live_only_rows(_repo(tmp_path)) == 1
     got = pl.read_parquet(tmp_path / CANON_ENRICHED / f"date={DAY}" / "part.parquet")
     assert sorted(got["symbol"].to_list()) == ["180101.SZ", "510300.SH"]
+
+
+def test_reads_stream_named_live_partition(tmp_path):
+    """live 分区首写落 `part-stream-0.parquet` 时也要能补齐。
+
+    旧实现只拼 `part.parquet`，这种分区会被整段跳过 —— 表现为「canonical 每天
+    少 80 只」但日志里什么都没有。
+    """
+    _seed(tmp_path, CANON, _daily(["510300.SH"], 1.0, None))
+    live_dir = tmp_path / LIVE / f"date={DAY}"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    _daily(["510300.SH", "180101.SZ"], 2.0, "gtimg_agg").write_parquet(
+        live_dir / "part-stream-0.parquet"
+    )
+
+    assert _promote_live_only_rows(_repo(tmp_path)) == 1
+
+    got = pl.read_parquet(tmp_path / CANON / f"date={DAY}" / "part.parquet")
+    assert sorted(got["symbol"].to_list()) == ["180101.SZ", "510300.SH"]
+
+
+def test_empty_live_partition_dir_is_skipped(tmp_path):
+    """live 目录建了但没落文件 ⇒ 不写 canonical，也不抛错。"""
+    _seed(tmp_path, CANON, _daily(["510300.SH"], 1.0, None))
+    (tmp_path / LIVE / f"date={DAY}").mkdir(parents=True)
+
+    assert _promote_live_only_rows(_repo(tmp_path)) == 0

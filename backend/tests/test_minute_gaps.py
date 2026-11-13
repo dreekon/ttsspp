@@ -7,6 +7,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from app.services import minute_gaps
 from app.services.minute_gaps import FULL_DAY_BARS, scan_minute_gaps
 
 _BJ = _dt.date(2026, 10, 23)
@@ -294,3 +295,21 @@ def test_get_minute_returns_partial_instead_of_dropping(tmp_path, monkeypatch):
     assert out["expected"] == 240
     assert out["actual"] == 171
     assert called["n"] == 0, "有本地残缺数据时不应再向源补拉"
+
+
+def test_daily_check_reads_stream_named_partition(tmp_path):
+    """日K锚点分区是 `part-stream-0.parquet` 时也要能核对成交。
+
+    旧实现只拼 `part.parquet` → 返回 None（无法核对）→ 零成交残留被当成真缺口。
+    """
+    minute_dir, daily_dir = tmp_path / "kline_minute", tmp_path / "kline_daily"
+    day = "2026-10-20"
+    _write_partition(minute_dir, day, _full_day("002731.SZ"))
+    _zero_activity(minute_dir, day, "002731.SZ")
+    part = daily_dir / f"date={day}"
+    part.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"symbol": ["002731.SZ"], "volume": [0.0], "amount": [0.0]}).write_parquet(
+        part / "part-stream-0.parquet"
+    )
+
+    assert minute_gaps._daily_active_symbols(daily_dir, day) == set()

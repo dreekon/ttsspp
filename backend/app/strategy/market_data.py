@@ -20,6 +20,7 @@ from typing import Any
 import polars as pl
 
 from app.market_time import cn_today
+from app.services.table_reader import partition_parquets
 
 logger = logging.getLogger(__name__)
 
@@ -188,18 +189,31 @@ def get_ext_timeseries(config_id, start=None, end=None, columns=None):
         day = date.fromisoformat(m.group(1))
         if not (s <= day <= e):
             continue
-        part = d / "part.parquet"
-        if not part.exists():
+        # 不能只认 `part.parquet`: 上游首次写一个分区时落 `part-stream-{i}.parquet`,
+        # 第二次追加才合并成 `part.parquet`。自己拼 `d / "part.parquet"` 会把
+        # 「刚写第一天」的分区静默当成无数据(2026-11-09 事故)。
+        # 这里不能直接用 partition_files(): 它的表名会拼成 data_dir/table, 而
+        # 本表在 ext_data/<config_id>/timeseries 下; partition_parquets 接受任意
+        # 分区目录, 与表名无关, 所以只借它枚举单分区内的全部 part*.parquet。
+        files = partition_parquets(d)
+        if not files:
             continue
         try:
-            frag = (
-                pl.read_parquet(part, columns=["symbol", *want])
-                if want is not None else pl.read_parquet(part)
-            )
+            frags = [
+                pl.read_parquet(f, columns=["symbol", *want])
+                if want is not None else pl.read_parquet(f)
+                for f in files
+            ]
+            # 一个分区可能有多份文件, 必须全部读入再合并 —— 只读第一份会丢掉
+            # 后写的行。单文件时不必 concat。
+            frag = frags[0] if len(frags) == 1 else pl.concat(frags, how="diagonal_relaxed")
         except Exception as exc:  # noqa: BLE001 — 单分区损坏只跳过, 不炸整个调用
+            # 任一份文件读失败就整分区跳过: 这是要算日内行情序列的输入, 半截
+            # 数据(比如只拿到上午的盘口快照)比没有数据更危险, 会静默算出错的
+            # 特征。warn 里带分区名与文件数, 便于定位是哪一天的哪份文件坏了。
             logger.warning(
-                "market_data: 扩展表 %s 分区 %s 读取失败, 跳过: %s",
-                config_id, d.name, exc,
+                "market_data: 扩展表 %s 分区 %s 读取失败(%d 个文件), 整分区跳过: %s",
+                config_id, d.name, len(files), exc,
             )
             continue
         if frag.is_empty():

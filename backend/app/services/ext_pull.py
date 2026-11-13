@@ -23,6 +23,7 @@ from app.services.ext_data import (
     rows_to_parquet,
     run_ext_data_io,
 )
+from app.services.table_reader import partition_parquets
 
 logger = logging.getLogger(__name__)
 
@@ -497,8 +498,20 @@ def _status_code(e: BaseException) -> int | None:
     return getattr(resp, "status_code", None)
 
 
+def _day_partition_dir(data_dir, config_id: str, day: date) -> Path:
+    return Path(data_dir) / "ext_data" / config_id / "timeseries" / f"date={day.isoformat()}"
+
+
 def _day_partition(data_dir, config_id: str, day: date) -> Path:
-    return Path(data_dir) / "ext_data" / config_id / "timeseries" / f"date={day.isoformat()}" / "part.parquet"
+    """该日分区里**实际存在**的数据文件；没有则返回约定落盘名。
+
+    调用方都用 `.exists()` / 读取，所以「分区已有数据」必须按任一 `part*.parquet`
+    判断：扩展表走同一套流式落盘，首写会落 `part-stream-{i}.parquet`，只认
+    `part.parquet` 会让回补把已有的日期当成缺口，重复拉取同一段历史。
+    """
+    day_dir = _day_partition_dir(data_dir, config_id, day)
+    files = partition_parquets(day_dir)
+    return files[-1] if files else day_dir / "part.parquet"
 
 
 async def backfill_history(

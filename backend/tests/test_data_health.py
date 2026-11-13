@@ -272,3 +272,42 @@ def test_daily_minute_cross_check_flags_unit_mismatch():
     assert out["mismatch_count"] == 1
     assert out["unit_suspect_count"] == 1
     assert out["unit_suspects"][0]["symbol"] == "600000.SH"
+
+
+# ------------------------------------------------- 读侧收敛（阶段 2）回归
+
+
+def test_health_snapshot_reads_stream_named_partition(tmp_path):
+    """首写落 `part-stream-0.parquet` 的分区必须算「这天有数据」。
+
+    旧实现 `_partition_symbols` 只拼 `part.parquet`，读到空集合 ⇒ 覆盖率 0 ⇒
+    整表判红。2026-11-09 的静默缺日就是这一条。
+    """
+    symbols = ["600000.SH", "600001.SH"]
+    _write_instruments(tmp_path, symbols, ["甲", "乙"])
+    for table, frame in (
+        ("kline_daily", _daily(symbols)),
+        ("kline_daily_enriched", _enriched(symbols)),
+    ):
+        part = tmp_path / table / f"date={DAY}"
+        part.mkdir(parents=True, exist_ok=True)
+        frame.write_parquet(part / "part-stream-0.parquet")
+
+    report = data_health.health_snapshot(tmp_path, target=DAY, families=["stock"])
+
+    stock = report["families"]["stock"]
+    assert stock["coverage"]["covered"] == 2
+    assert stock["coverage"]["status"] == "green"
+
+
+def test_empty_partition_dir_is_not_counted_as_available(tmp_path):
+    """目录建了但没落文件 ⇒ 不能算「今天的数据到了」。"""
+    symbols = ["600000.SH"]
+    _write_instruments(tmp_path, symbols, ["甲"])
+    _write(tmp_path, "kline_daily_enriched", _enriched(symbols))
+    _write(tmp_path, "kline_daily", _daily(symbols))
+    (tmp_path / "kline_daily" / "date=2026-11-07").mkdir()  # 失败写入留下的空壳
+
+    # 空壳目录不能算「这天有数据」；真实落盘的那天仍要认。
+    assert data_health._latest_day(tmp_path, "kline_daily") == DAY
+    assert data_health._common_day(tmp_path, ["kline_daily"]) == DAY.isoformat()

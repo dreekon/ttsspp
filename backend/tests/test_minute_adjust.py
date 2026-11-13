@@ -248,3 +248,36 @@ def test_migration_anchor_out_of_sane_range_rejected(tmp_path):
     assert stats["marked"] is True  # 分区处理完成 (仅未换算), 仍可收敛
     stored = pl.read_parquet(tmp_path / "kline_minute" / f"date={day.isoformat()}" / "part.parquet")
     assert abs(stored["close"][0] - 10.0) < 1e-12
+
+
+def test_migration_reads_stream_named_minute_and_daily_partitions(tmp_path):
+    """分钟分区与日K锚点都可能是 `part-stream-0.parquet`，两侧都必须读到。
+
+    旧实现两侧都只拼 `part.parquet`：分钟侧漏迁移、日K侧报「分区缺失」→
+    `skipped_no_daily`，整个分区静默不换算。
+    """
+    day = date(2026, 6, 29)
+    raw_price = 10.0
+    _write_factor_table(tmp_path, [(AA, EX_DATE, EX_FACTOR)])
+
+    daily_dir = tmp_path / "kline_daily" / f"date={day.isoformat()}"
+    daily_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"symbol": [AA], "close": [raw_price]}).write_parquet(
+        daily_dir / "part-stream-0.parquet"
+    )
+
+    minute_dir = tmp_path / "kline_minute" / f"date={day.isoformat()}"
+    minute_dir.mkdir(parents=True, exist_ok=True)
+    _minute_frame(AA, day, raw_price).with_columns(
+        [pl.col(c) * RATIO_BEFORE for c in ("open", "high", "low", "close")]
+    ).write_parquet(minute_dir / "part-stream-0.parquet")
+
+    stats = minute_adjust.migrate_minute_to_raw(tmp_path)
+
+    assert stats["failed"] == 0
+    assert stats["skipped_no_daily"] == 0
+    assert stats["converted_symbols"] == 1
+    stored = pl.read_parquet(minute_dir / "part.parquet")
+    assert abs(stored["close"][0] - raw_price) < 1e-9
+    # 换算后合并成单文件，旧的 stream 文件被清掉（同分区不混两种口径）
+    assert not (minute_dir / "part-stream-0.parquet").exists()

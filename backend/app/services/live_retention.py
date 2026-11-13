@@ -21,6 +21,7 @@ from app.market_time import cn_today
 from app.services import trading_calendar
 from app.services.data_catalog import dataset_for_table
 from app.services.schema_registry import live_tables
+from app.services.table_reader import has_data
 
 logger = logging.getLogger(__name__)
 
@@ -61,13 +62,17 @@ def hot_cutoff(
 
 
 def _canonical_published(data_dir: Path, live_table: str, day: date) -> bool:
-    """同日 canonical 分区是否已落盘；未发布时 live 是唯一副本，不能动。"""
+    """同日 canonical 分区是否已落盘；未发布时 live 是唯一副本，不能动。
+
+    用 `has_data`（任一 `part*.parquet`）而不是只认 `part.parquet`：canonical
+    首写落 `part-stream-{i}.parquet` 时，只认后者会判「未发布」，于是 live 副本
+    永远不被清理/归档 —— 表现为 archive 目录无限增长，而不是数据丢失，所以
+    这个方向是安全的，但会让保留策略静默失效。
+    """
     spec = dataset_for_table(live_table)
     if spec is None or not spec.canonical:
         return False
-    return (
-        data_dir / spec.canonical / f"date={day.isoformat()}" / "part.parquet"
-    ).exists()
+    return has_data(spec.canonical, day, data_dir=data_dir)
 
 
 def plan_retention(

@@ -1,4 +1,4 @@
-# 交接：架构优化（阶段 0/1 已交付 → 阶段 2 起）（2026-11-12）
+# 交接：架构优化（阶段 0/1/2 已交付 → 阶段 3 起）（2026-11-12）
 
 > 换会话先读 §0、§1、§4。上一份
 > [`handoff-2026-11-07-v0.3.33.md`](archive/handoff-2026-11-07-v0.3.33.md) 已归档，状态过期，以本文和 `git log` 为准。
@@ -11,14 +11,17 @@
 
 ## 0. 一句话状态
 
-**阶段 0（止血）8/8 全部完成，阶段 1（契约变成代码）已交付，阶段 2~5 未开始。**
-工作区干净，`upgrade_surface.py` 报 `OK`（73 官方改动 / 314 本地新增 / 73 已登记）。
+**阶段 0（止血）8/8 完成，阶段 1（契约变成代码）已交付，阶段 2（读路径收敛）已交付，
+阶段 3~5 未开始。**
+`upgrade_surface.py` 报 `OK`（77 官方改动 / 315 本地新增 / 77 已登记）。
 
-十二个量化判据的今日实测：**6 达标 / 2 部分达标 / 4 未达标**。未达标的四项里，
-两项是阶段 2 的全部内容（`part.parquet` 字面量 150 行/52 文件、`partition_parquets`
-只 6 个文件），一项是 `preferences.json` 少了个键导致 ETF 日K 缺 11-12 分区，
-一项是日 WARN 8,361 条（目标 3,000，其中 3,515 条是同一个 AxData 快照超时）。
-**没有一项是「做错了」。**
+阶段 2 的口径在实施时修正过：原判据「`part.parquet` 字面量 150 行 / 52 文件降到 0」
+会把单文件表和写路径也判成违规。改成**只禁 `date=` 分区拼接**后，可迁移读点实际
+9 行 / 6 文件，已全部迁完，CI 基线锁 0/0。详见 changelog §55。
+
+剩余未达标项：`preferences.json` 少了个键导致 ETF 日K 缺 11-12 分区（已定位为
+测试污染，见 §54，人工动作待执行）、日 WARN 8,361 条（目标 3,000，其中 3,515 条
+是同一个 AxData 快照超时）。**没有一项是「做错了」。**
 
 ## 1. 开工前必做（5 分钟）
 
@@ -32,14 +35,17 @@ PYTHONPATH=. /tmp/pyenv/bin/python -m pytest \
   tests/test_contract_core_rules.py tests/test_pipeline_state.py -q
 ```
 
-**两件人工事，5 分钟，优先级高于写代码**（详见 §5）：
+**一件人工事，5 分钟，优先级高于写代码**（详见 §5）：
 
-1. `data/user_data/preferences.json` 补回 `"pipeline_pull_etf": true`
-   —— 否则每晚 19:00 都不会同步 ETF 日K（11-12 的分区就是这么缺的）。
-   顺手查清该文件 2026-11-12 18:25:53 被改成 78 字节的原因（目前未闭环）。
-2. 重启 AxData 服务（`127.0.0.1:8666`），然后跑
-   `bash scripts/ops/etf_adj_factor_daily.sh` —— 让已落盘的 2,715 条 ETF 除权事件
-   真正换算成 2,509 行因子（现在服务端仍报 `Unknown AxData table 'fund_etf_dividend'`）。
+重启 AxData 服务（`127.0.0.1:8666`），然后跑
+`bash scripts/ops/etf_adj_factor_daily.sh` —— 让已落盘的 2,715 条 ETF 除权事件
+真正换算成 2,509 行因子（现在服务端仍报 `Unknown AxData table 'fund_etf_dividend'`）。
+
+> `pipeline_pull_etf` 已于 2026-11-12 补回（107 字节三键）。18:25:53 那次改写的
+> 根因也已查清：是**测试污染**（`test_quote_demand.py` 的 monkeypatch undo 半途
+> 中断，`preferences.load` 的假 patch 泄漏进 boot_check 用例，后者用真实
+> `save()` 覆盖了文件），已加本地护栏 `backend/tests/conftest.py`。
+> 详见 `secondary-development-changelog.md` §54 与对照稿 §5.1。
 
 ## 2. 环境（沙箱里只有这一条能跑）
 
@@ -81,25 +87,24 @@ cd /sessions/<session>/mnt/projects/tsp/backend && PYTHONPATH=. /tmp/pyenv/bin/p
 
 ## 4. 没做的（按建议顺序）
 
-### 4.1 阶段 2：读路径收敛（最大的一块，2~3 周）
+### 4.1 阶段 2：读路径收敛（**已交付**，见 changelog §55）
 
-今日实测：`backend/app` 下 **150 行 / 52 文件**含 `part.parquet` 字面量
-（其中带引号的 94 行 / 43 文件）；`partition_parquets` 只有 **6 个文件**在用
-（`tickflow/repository.py`、`api/ext_data.py`、`factors/ext_factors.py`、
-`plugins/axdata/provider.py`、`services/daily_partition_audit.py`、
-`tests/test_partition_stream_naming.py`）。覆盖率约 1.4%。
+原计划按「150 行 / 52 文件 `part.parquet` 字面量」推进。实测后口径修正为
+**只禁 `date=` 分区拼接**（单文件表和写路径本来就该叫 `part.parquet`），
+可迁移读点实际是 **9 行 / 6 文件**，已全部迁完，CI 基线锁在 **0/0**。
 
-按文件数排的头部：`tickflow/repository.py` 16、`services/ext_data.py` 16、
-`api/ext_data.py` 9、`services/index_sync.py` 6、`services/depth_service.py` 6。
-
-做法：`repository.read_table(table, start, end, *, phase="auto", columns=None)` 内部走
-`partition_parquets` + `data_catalog.phase_policy`；CI 加禁令（白名单：`repository.py`、
-`plugins/`、`lgdb_*` 迁移期）；按表推进 `kline_daily`（12 模块）→ `kline_daily_enriched`（8）
-→ `kline_minute`（6）→ 其余，每迁一张表加一条迁移前后对拍测试。
+交付内容：`services/table_reader.py`（`read_table` + `partition_files` /
+`has_data` / `partition_day_names` / `latest_available_day` / `recent_available_days`）；
+`tests/test_no_part_parquet_literals.py` 改为 AST 判据 + `(文件, 函数)` 写路径白名单；
+19 个文件接入。真实数据对拍逐项相等，定向回归 1228 passed。
 
 顺带收两个尾巴（都是本轮登记了但没钉的）：
 `data_providers/custom/provider.py:49` `_MINUTE_COLUMN_ORDER` 加一条契约测试；
 `scripts/ops/backfill_ext_ref_close.py:38` `with_ref_close` 收敛到 `core_rules.ref_price`。
+
+**留给阶段 3 的同类问题**：`glob("date=*")` 数天数会把空壳目录算成一天
+（`jobs/daily_pipeline.py` 9 处、`services/extend_history.py`、`api/kline.py` 等
+约 21 个文件）。不会读到错数据，只会让「已同步天数」偏大，优先级低于阶段 2。
 
 ### 4.2 阶段 3：管道状态由数据推导（1~2 周，可与阶段 2 并行）
 
@@ -119,7 +124,7 @@ cd /sessions/<session>/mnt/projects/tsp/backend && PYTHONPATH=. /tmp/pyenv/bin/p
 
 ## 5. 现场发现（代码改不了，需人工处置）
 
-### 5.1 `kline_etf_daily` 缺 2026-11-12 分区 —— 配置问题，未闭环
+### 5.1 `kline_etf_daily` 缺 2026-11-12 分区 —— 已闭环（配置被测试写坏）
 
 `kline_etf_daily` 5457 分区、末个 `date=2026-11-11`；`kline_etf_daily_ext` 已到 11-12（2,258 行）。
 19:00 日志只有指数分支（`index/etf daily synced: 1..6/6 chunks`），ETF 分支整段无输出。
@@ -129,8 +134,14 @@ cd /sessions/<session>/mnt/projects/tsp/backend && PYTHONPATH=. /tmp/pyenv/bin/p
 于是 `daily_pipeline.py:679` 的 `if pull_etf:` 整段跳过。同一晚 06:00 的 retry 跑过这段
 （2004→2026 全量回填，07:11:41 结束），说明当时开关是开的。
 
-**未解释**：文件在 18:25:53 被改成 78 字节。`save()` 是 merge-write 不会删键；
-18:25 前后无 settings 写入日志；无「恢复出厂」端点；两份备份都含 `pipeline_pull_etf: true`。
+**18:25:53 那次改写已查明**：不是业务代码也不是人工误操作，是测试污染。
+`test_quote_demand.py:120` 的 `del service._process_full_market_records` 让
+`monkeypatch.undo()` 在 teardown 抛 `AttributeError` 并半途中断 ⇒ 同 fixture 早先 patch 的
+`preferences.load`（假字典 `{"realtime_data_provider": "tickflow"}`）泄漏进
+`test_quote_service_boot_check.py` ⇒ 该用例只 patch 了 getter 没 patch `save` ⇒
+`boot_check()` 的 `_save_enabled(False)` 用真实 `save()` 把假字典合并后整体覆盖真文件
+⇒ 正好 78 字节两个键。已加本地护栏 `backend/tests/conftest.py`（上游无此文件，
+零冲突面），466 个测试文件分片跑完真实文件不再被改。详见 changelog §54。
 
 ### 5.2 AxData 服务需重启才能暴露 `fund_etf_dividend`
 
@@ -210,5 +221,6 @@ axdata 主路径正常。不要再当故障传。
 3. 读报告 §7「明确不建议做的事」—— 尤其第 1 条（不要重写 `daily_pipeline.py`）
    和第 6 条（不要为了修 P0-2 改 `kline_sync.py` 写路径）。
 
-然后进阶段 2：先把 `repository.read_table()` 建起来 + 加 CI 禁令（让数字停涨），
-再按表迁移。别一上来就改 52 个文件。
+阶段 2 已按这个顺序做完（先建 `services/table_reader.py` + CI 禁令，再按表迁移），
+下一站是阶段 3：管道状态由数据推导。阶段 3 可以顺带收掉 `glob("date=*")` 数天数
+那一类（空壳目录被算成一天，约 21 个文件），它和阶段 2 是同一族问题。

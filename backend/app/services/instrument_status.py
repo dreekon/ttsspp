@@ -18,6 +18,8 @@ from pathlib import Path
 
 import polars as pl
 
+from app.services.table_reader import read_table, recent_available_days
+
 STATUS_LISTED = "listed"
 STATUS_SUSPENDED = "suspended"
 STATUS_DELISTED = "delisted"
@@ -42,25 +44,25 @@ def recent_symbols(
     *,
     last: int = 25,
 ) -> tuple[set[str], str | None]:
-    """最近 N 个 date= 分区里出现过的 symbol 并集与最新日期。"""
-    base = Path(data_dir) / table
-    if not base.is_dir():
-        return set(), None
-    days = sorted(p.name[5:] for p in base.glob("date=*") if p.is_dir())
+    """最近 N 个 date= 分区里出现过的 symbol 并集与最新日期。
+
+    分区选择要求「确实有数据文件」：空壳目录不能算一天，否则 `latest_day` 会
+    报出一个根本没有数据的日期，停牌推断整段失真。
+    """
+    days = recent_available_days(table, max(last, 1), data_dir=data_dir)
     if not days:
         return set(), None
-    selected = days[-max(last, 1) :]
     symbols: set[str] = set()
-    for day in selected:
-        path = base / f"date={day}" / "part.parquet"
-        if not path.exists():
-            continue
+    for day in days:
         try:
-            column = pl.read_parquet(path, columns=["symbol"])["symbol"]
+            frame = read_table(
+                table, day, day, phase="canonical",
+                columns=["symbol"], data_dir=data_dir,
+            )
+            symbols.update(frame.get_column("symbol").cast(pl.Utf8).to_list())
         except Exception:  # noqa: BLE001 — 单表坏分区不能让整个派生失败
             continue
-        symbols.update(column.cast(pl.Utf8).to_list())
-    return symbols, selected[-1]
+    return symbols, days[-1]
 
 
 def derive_status(

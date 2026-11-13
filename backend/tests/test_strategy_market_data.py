@@ -193,3 +193,69 @@ def test_get_ext_timeseries_missing_or_bad_config(ext_repo):
     assert market_data.get_ext_timeseries("../secrets").is_empty()
     assert market_data.get_ext_timeseries("").is_empty()
     assert market_data.get_ext_timeseries(None).is_empty()
+
+
+# ── 上游流式落盘命名: 分区里只有 part-stream-0.parquet ─────────────
+# 上游首次写一个分区落 part-stream-{i}.parquet, 第二次追加才合并成
+# part.parquet。只认后者会把「刚写第一天」的分区静默当成无数据
+# (2026-11-09 事故), 所以这里钉住 stream 命名必须能读到。
+
+def _write_ext_files(base, day: str, frames: dict[str, dict]) -> None:
+    """在同一个 ext 分区里按给定文件名写多份 parquet。"""
+    d = base / "ext_data" / "ext_auc_test" / "timeseries" / f"date={day}"
+    d.mkdir(parents=True, exist_ok=True)
+    for name, rows in frames.items():
+        pl.DataFrame(rows).write_parquet(d / name)
+
+
+def test_get_ext_timeseries_reads_stream_named_partition(ext_repo):
+    """分区里只有 part-stream-0.parquet(没有 part.parquet) 时也必须读到。"""
+    _write_ext_files(
+        ext_repo, "2026-11-10",
+        {"part-stream-0.parquet": {
+            "symbol": ["000001.SZ"], "ts": ["t1"], "auction_price": [1.0],
+        }},
+    )
+    df = market_data.get_ext_timeseries("ext_auc_test")
+    assert df.height == 1
+    assert df["date"].to_list() == ["2026-11-10"]
+    assert df["auction_price"].to_list() == [1.0]
+
+
+def test_get_ext_timeseries_reads_all_files_in_partition(ext_repo):
+    """同一分区有多份文件(stream + 合并后的 part) 时全部读入再 concat。"""
+    _write_ext_files(
+        ext_repo, "2026-11-10",
+        {
+            "part-stream-0.parquet": {
+                "symbol": ["000001.SZ"], "ts": ["t1"], "auction_price": [1.0],
+            },
+            "part.parquet": {
+                "symbol": ["000001.SZ"], "ts": ["t2"], "auction_price": [1.1],
+            },
+        },
+    )
+    df = market_data.get_ext_timeseries("ext_auc_test", columns=["ts", "auction_price"])
+    assert df["ts"].to_list() == ["t1", "t2"]
+    assert df["auction_price"].to_list() == [1.0, 1.1]
+
+
+def test_get_ext_timeseries_partially_corrupt_partition_is_skipped_whole(ext_repo):
+    """分区里只要有一份文件坏掉就整分区跳过 —— 半截行情序列比没有更危险。"""
+    _write_ext_files(
+        ext_repo, "2026-11-10",
+        {"part-stream-0.parquet": {
+            "symbol": ["000001.SZ"], "ts": ["t1"], "auction_price": [1.0],
+        }},
+    )
+    bad_dir = ext_repo / "ext_data" / "ext_auc_test" / "timeseries" / "date=2026-11-11"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "part-stream-0.parquet").write_bytes(b"not-a-parquet")
+    pl.DataFrame(
+        {"symbol": ["000001.SZ"], "ts": ["t2"], "auction_price": [1.1]}
+    ).write_parquet(bad_dir / "part.parquet")
+    df = market_data.get_ext_timeseries("ext_auc_test")
+    # 坏分区整体消失, 好分区不受影响; 不能只返回坏分区里能读的那一份
+    assert df["date"].to_list() == ["2026-11-10"]
+    assert df["ts"].to_list() == ["t1"]
+

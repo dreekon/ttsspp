@@ -22,6 +22,7 @@ import polars as pl
 
 from app.market_time import cn_today
 from app.services.fs_utils import atomic_write_parquet
+from app.services.table_reader import partition_files
 
 logger = logging.getLogger(__name__)
 
@@ -654,19 +655,26 @@ def detect_stale_dates(data_dir: Path, repo) -> list[date]:
     if existing.is_empty():
         return []
     existing_dates = set(existing["date"].to_list())
-    for part in enriched_dir.glob("date=*/part.parquet"):
+    # 不能写 `enriched_dir.glob("date=*/part.parquet")`：上游首次写分区落的是
+    # `part-stream-{i}.parquet`，第二次追加才合并成 `part.parquet`。glob 只认后者，
+    # 会把「刚同步的那一天」当成不存在 —— 该日 enriched 明明更新过，regime 却不会
+    # 重算，正是 2026-11-09「最新一天静默不可见」那类事故。
+    for ds, files in partition_files("kline_daily_enriched", data_dir=repo.store.data_dir):
         try:
-            ds = part.parent.name.replace("date=", "")
             d = date.fromisoformat(ds)
-        except (ValueError, OSError):
+        except ValueError:
             continue
         if d not in existing_dates:
             continue
         try:
-            if part.stat().st_mtime > regime_mtime:
-                stale.append(d)
+            # 一个分区可能有多个文件（stream 分片，或分片 + 合并后的 part.parquet）。
+            # 判断「这一天的数据是否比 regime 新」要看最新的那个文件：取固定某个
+            # 文件会漏掉之后才落盘的分片，从而少算一天。
+            newest = max(f.stat().st_mtime for f in files)
         except OSError:
             continue
+        if newest > regime_mtime:
+            stale.append(d)
     return sorted(stale)
 
 
@@ -724,9 +732,11 @@ def enriched_date_set(repo) -> set[date]:
     dates: set[date] = set()
     if not enriched_dir.exists():
         return dates
-    for part in enriched_dir.glob("date=*/part.parquet"):
+    # 同上：只认 `part.parquet` 会漏掉只有 `part-stream-{i}.parquet` 的新分区，
+    # 缺口检测就看不到那一天。partition_files 同时跳过「建了目录但没落文件」的空壳，
+    # 避免把写了一半的分区当成已有数据。
+    for ds, _ in partition_files("kline_daily_enriched", data_dir=repo.store.data_dir):
         try:
-            ds = part.parent.name.replace("date=", "")
             dates.add(date.fromisoformat(ds))
         except ValueError:
             continue

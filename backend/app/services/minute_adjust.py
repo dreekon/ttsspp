@@ -27,6 +27,8 @@ from pathlib import Path
 
 import polars as pl
 
+from app.services.table_reader import partition_parquets, read_table
+
 logger = logging.getLogger(__name__)
 
 PRICE_COLS = ("open", "high", "low", "close")
@@ -167,14 +169,20 @@ def apply_minute_adjustment(
 # ================================================================
 
 def _daily_close_lookup(daily_dir: Path, trade_day: date) -> dict[str, float] | None:
-    """读某交易日日K分区的原始收盘价 {symbol: close}。分区缺失返回 None。"""
-    part = daily_dir / f"date={trade_day.isoformat()}" / "part.parquet"
-    if not part.exists():
-        return None
+    """读某交易日日K分区的原始收盘价 {symbol: close}。分区缺失返回 None。
+
+    `daily_dir` 是数据根下的 `kline_daily` 目录，所以 data_dir 是它的父目录。
+    走 `read_table` 而不是拼 `part.parquet`：首写落 `part-stream-{i}.parquet`
+    的分区以前会被当成「分区缺失」，锚点换算整段跳过（静默，不报错）。
+    """
+    table = daily_dir.name
     try:
-        df = pl.read_parquet(part, columns=["symbol", "close"])
-    except Exception as e:
-        logger.warning("迁移读日K分区失败 %s: %s", part, e)
+        df = read_table(
+            table, trade_day, trade_day, phase="canonical",
+            columns=["symbol", "close"], data_dir=daily_dir.parent,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("迁移读日K分区失败 %s date=%s: %s", table, trade_day, e)
         return None
     if df.is_empty():
         return None
@@ -232,7 +240,9 @@ def migrate_minute_to_raw(
     for minute_root, daily_root in jobs:
         if not minute_root.exists():
             continue
-        partitions = sorted(p for p in minute_root.glob("date=*") if (p / "part.parquet").exists())
+        # 枚举用 partition_parquets：分钟分区首写同样落 part-stream-{i}.parquet，
+        # 只认 part.parquet 会让这些分区整段漏迁移（静默跳过，无日志）。
+        partitions = sorted(p for p in minute_root.glob("date=*") if partition_parquets(p))
         for part_dir in partitions:
             trade_day = date.fromisoformat(part_dir.name[5:])
             stats["partitions"] += 1
@@ -242,8 +252,8 @@ def migrate_minute_to_raw(
                     # 无日K锚点的分区无法换算, 不算失败: 留待日K补齐后续跑
                     stats["skipped_no_daily"] += 1
                     continue
-                part = part_dir / "part.parquet"
-                df = pl.read_parquet(part)
+                files = partition_parquets(part_dir)
+                df = pl.read_parquet(files)
                 if df.is_empty() or "close" not in df.columns:
                     continue
                 anchors = _partition_anchor_ratio(df, daily_close)
@@ -257,6 +267,11 @@ def migrate_minute_to_raw(
                         .drop("_k")
                         .sort(["symbol", "datetime"])
                     )
+                    # 多文件分区（流式落盘）换算后合并成单个 part.parquet：
+                    # 写 part.parquet 再把其余 part-stream-* 删掉，语义与仓库
+                    # 的「合并回 part.parquet」一致，避免同一分区里新旧口径混存。
+                    part = part_dir / "part.parquet"
+                    stale = [f for f in files if f != part]
                     tmp = part.with_suffix(".parquet.tmp")
                     fixed.write_parquet(tmp)
                     # 与 _write_minute_partition 共用同一把分钟分区锁；锁顺序
@@ -269,6 +284,8 @@ def migrate_minute_to_raw(
                     def _replace() -> None:
                         with _minute_write_lock(table, minute_root):
                             tmp.replace(part)
+                            for extra in stale:
+                                extra.unlink(missing_ok=True)
 
                     if write_lock is not None:
                         with write_lock:

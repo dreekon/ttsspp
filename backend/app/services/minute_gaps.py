@@ -22,6 +22,8 @@ from pathlib import Path
 
 import polars as pl
 
+from app.services.table_reader import partition_parquets, read_table
+
 logger = logging.getLogger(__name__)
 
 # 完整交易日标准根数 (与 api/kline.py get_minute 的 expected 基准一致)
@@ -76,14 +78,23 @@ def _expected_bars_for(trade_date: _date, today: _date, now_hm: tuple[int, int])
 
 
 def _daily_active_symbols(daily_dir: Path, date_str: str) -> set[str] | None:
-    """用同日股票日线核对成交; None 表示无法核对, 不能排除零成交分钟记录。"""
-    part = daily_dir / f"date={date_str}" / "part.parquet"
-    if not part.exists():
-        return None
+    """用同日股票日线核对成交; None 表示无法核对, 不能排除零成交分钟记录。
+
+    走 `read_table`：分区可能有多个 `part-stream-{i}.parquet`，只读第一个会把
+    「有成交」误判成「无成交」，进而把正常标的从体检分母里剔掉。
+    """
     try:
-        if not {"symbol", "volume", "amount"}.issubset(pl.read_parquet_schema(part)):
+        # 先看 schema：缺列时 read_table 会用 registry 补 NULL，与「源没给这三列」
+        # 是两件事，必须按盘上真实列判断。
+        files = partition_parquets(daily_dir / f"date={date_str}")
+        if not files:
             return None
-        daily = pl.read_parquet(part, columns=["symbol", "volume", "amount"])
+        if not {"symbol", "volume", "amount"}.issubset(pl.read_parquet_schema(files[0])):
+            return None
+        daily = read_table(
+            daily_dir.name, date_str, date_str, phase="canonical",
+            columns=["symbol", "volume", "amount"], data_dir=daily_dir.parent,
+        )
         if daily.is_empty():
             return None
         daily = daily.with_columns(pl.col(c).cast(pl.Float64, strict=False) for c in ("volume", "amount"))
@@ -93,7 +104,7 @@ def _daily_active_symbols(daily_dir: Path, date_str: str) -> set[str] | None:
             (pl.col("volume") != 0).fill_null(True) | (pl.col("amount") != 0).fill_null(True)
         )["symbol"].to_list())
     except Exception as e:  # noqa: BLE001
-        logger.warning("分钟体检日线核对失败 %s: %s", part, e)
+        logger.warning("分钟体检日线核对失败 %s date=%s: %s", daily_dir.name, date_str, e)
         return None
 
 

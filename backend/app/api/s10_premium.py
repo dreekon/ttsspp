@@ -22,6 +22,7 @@ import polars as pl
 from fastapi import APIRouter, Request
 
 from app.services import lgdb_fetch, s10_events, s10_momentum
+from app.services.table_reader import read_table, recent_available_days
 
 logger = logging.getLogger(__name__)
 
@@ -348,10 +349,14 @@ def s10_premium(request: Request):
         if etf_df is None or etf_df.is_empty() or etf_df.height < 3000:
             data_dir = getattr(getattr(getattr(qs, "_repo", None), "store", None), "data_dir", None)
             if data_dir:
-                import glob as _glob
-                files = sorted(_glob.glob(str(Path(data_dir) / "kline_etf_enriched" / "date=*" / "part.parquet")))[-3:]
-                if files:
-                    parts = [pl.read_parquet(f) for f in files]
+                days = recent_available_days("kline_etf_enriched", 3, data_dir=data_dir)
+                if days:
+                    parts = [
+                        read_table(
+                            "kline_etf_enriched", d, d, phase="canonical", data_dir=data_dir
+                        )
+                        for d in days
+                    ]
                     etf_df = pl.concat(parts).sort("date").unique(subset=["symbol"], keep="last")
                     # 注意: 不与 stock enriched (64列) concat — 列宽不同; ETF 单独覆盖同 symbol 键
         if etf_df is not None and not etf_df.is_empty():

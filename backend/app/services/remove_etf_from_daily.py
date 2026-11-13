@@ -24,9 +24,10 @@
 
 做法
 ----
-逐分区读取 `kline_daily`，剔除 symbol 属于 ETF 维表的行；分区可能变空
-（2005-2014 早年 ETF 占比高时不会全空，此表每个分区都有几千只股票），
-因此不存在整分区清空。写回前备份整表。
+逐文件读取 `kline_daily`（一个分区可能有 `part-stream-{i}.parquet` 多份），
+剔除 symbol 属于 ETF 维表的行，过滤后原地写回**同一个文件**（保持文件边界，
+不做分区合并）。分区可能变空（2005-2014 早年 ETF 占比高时不会全空，此表每个
+分区都有几千只股票），因此不存在整分区清空。写回前备份整表。
 
 用法
 ----
@@ -43,6 +44,8 @@ from pathlib import Path
 import polars as pl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from app.services.table_reader import partition_files  # noqa: E402 — 依赖上面的 sys.path
 
 
 def resolve_data_dir() -> Path:
@@ -72,8 +75,20 @@ def main() -> int:
     etf = load_etf_symbols(data_dir)
     print(f"ETF 维表: {len(etf)} 只")
 
-    parts = sorted((data_dir / "kline_daily").glob("date=*/part.parquet"))
-    print(f"kline_daily 分区: {len(parts)}")
+    # 不能只认 `date=*/part.parquet`: 上游首次写分区落 `part-stream-{i}.parquet`,
+    # 第二次追加才合并成 `part.parquet`, 只 glob 后者会漏掉「刚写第一天」的分区,
+    # 那些分区里的 ETF 行就永远删不掉。用 partition_files 摊平出每个分区里真实
+    # 存在的全部文件, 而不是只数分区数。
+    #
+    # 做法选择: 下面是对每个文件「读 → 过滤 → 写回同一个文件」的逐文件原地处理
+    # (写回前 assert_canonical_write_path 守卫)。所以这里保持逐文件粒度, 只把
+    # 枚举这一步换掉 —— 绝不能把同一分区的多个文件合并写进 part.parquet 再删掉
+    # stream 文件: 那是 minute_adjust 里的「分区合并」语义, 需要分区锁防止和
+    # 上游同步并发写同一分区, 一次性运维脚本不该引入这个复杂度, 合并也改变了
+    # 文件边界(上游按 stream 序号追加的假设会被打破)。
+    partitions = partition_files("kline_daily", data_dir=data_dir)
+    parts = [p for _day, files in partitions for p in files]
+    print(f"kline_daily 分区: {len(partitions)}, 数据文件: {len(parts)}")
 
     etf_list = list(etf)
     removed_total = 0
@@ -81,6 +96,7 @@ def main() -> int:
     kept_total = 0
     emptied = 0
     by_year: dict[str, int] = {}
+    touched_days: set[str] = set()
 
     for i, p in enumerate(parts, 1):
         d = p.parent.name[5:]
@@ -90,10 +106,15 @@ def main() -> int:
         removed = before - t2.height
         if removed:
             touched += 1
+            touched_days.add(d)
             removed_total += removed
             by_year[d[:4]] = by_year.get(d[:4], 0) + removed
         if t2.height == 0:
+            # 整份文件都是 ETF 行。原脚本直接跳过不写, 但「不写」等于把这些行
+            # 留在盘上 —— 一次性的删除脚本不该留残行, 所以这里至少留痕;
+            # 多文件分区下这比整分区清空更可能发生(某份 stream 文件恰好只有 ETF)。
             emptied += 1
+            print(f"  [警告] {p} 过滤后为空, 未写回(残留 {removed:,} 行)", flush=True)
         else:
             kept_total += t2.height
             if removed and not a.dry_run:
@@ -106,7 +127,7 @@ def main() -> int:
 
     print(
         f"{'[dry-run] ' if a.dry_run else ''}"
-        f"受影响分区 {touched}, 剔除 ETF 行 {removed_total:,}, "
+        f"受影响文件 {touched} (涉及分区 {len(touched_days)}), 剔除 ETF 行 {removed_total:,}, "
         f"保留行 {kept_total:,}, 整分区清空 {emptied}"
     )
     print("按年剔除分布:", dict(sorted(by_year.items())))

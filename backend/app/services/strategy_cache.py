@@ -23,6 +23,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from app.services.table_reader import partition_parquets
+
 
 def _json_default(obj: Any) -> Any:
     """处理 date/datetime 等 JSON 不认识的类型。"""
@@ -55,12 +57,20 @@ def _cache_path(data_dir: Path) -> Path:
 
 
 def _enriched_parquet_path(data_dir: Path, as_of: str) -> Path:
-    """返回 enriched parquet 文件路径。"""
-    return data_dir / "kline_daily_enriched" / f"date={as_of}" / "part.parquet"
+    """返回 enriched 分区里**最新**的数据文件路径；没有则返回约定路径。
+
+    分区可能是 `part.parquet`，也可能是流式落盘的 `part-stream-{i}.parquet`。
+    只拼 `part.parquet` 时，首写分区会取不到 mtime（返回 None），而该字段虽已不
+    参与过期判断，仍是缓存 payload 的一部分，为 None 会让排查者误判「当天没有
+    enriched 数据」。
+    """
+    day_dir = data_dir / "kline_daily_enriched" / f"date={as_of}"
+    files = partition_parquets(day_dir)
+    return files[-1] if files else day_dir / "part.parquet"
 
 
 def _get_enriched_mtime(data_dir: Path, as_of: str) -> float | None:
-    """返回 enriched parquet 文件的 mtime (秒)。文件不存在返回 None。"""
+    """返回 enriched 分区数据文件的 mtime (秒)。分区不存在返回 None。"""
     p = _enriched_parquet_path(data_dir, as_of)
     try:
         return p.stat().st_mtime

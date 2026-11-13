@@ -343,6 +343,22 @@ core_patches:
   - backend/tests/test_symbol_data_concurrency.py
   - backend/tests/test_kline_daily_provider_route.py
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
+- path: backend/app/services/depth_service.py
+  level: L3
+  purpose: >-
+    depth5 分区的读点改走 `read_table` / `has_data`：上游首写分区落
+    `part-stream-{i}.parquet`，自己拼 `date=.../part.parquet` 会把「刚定版第一天」
+    的封单数据当成不存在，启动补跑会重复拉取。写路径 `_persist` 保持拼
+    `part.parquet`（落盘契约，登记在 `tests/test_no_part_parquet_literals.py`
+    的 `WRITE_PATHS`）。
+  patch_points:
+  - _restore_from_parquet
+  - _persisted_for_date
+  - _read_from_parquet
+  tests:
+  - backend/tests/test_depth_service_partition_reads.py
+  - backend/tests/test_no_part_parquet_literals.py
+  upgrade_action: 按 patch_points 逐点复核；上游改走统一读入口时删除本地补丁。
 - path: backend/app/services/daily_health.py
   level: L3
   purpose: 日K完整性状态：known-gaps accepted、过期 symbol_regression 只报告不阻断、存量清理。
@@ -518,6 +534,19 @@ core_patches:
   - backend/tests/test_auto_mining.py
   - backend/tests/test_mining_manager.py
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
+- path: backend/app/services/mining_schedule.py
+  level: L3
+  purpose: >-
+    数据指纹里的 enriched 分区元数据改走 `partition_files()`：`glob("date=*/part.parquet")`
+    会把只有 `part-stream-{i}.parquet` 的分区算成 exists=False，数据更新了指纹却
+    不变，调度侧就不会重跑挖掘。digest 只锚定一个代表文件（优先合并后的
+    `part.parquet`），避免多分片时指纹随写入顺序抖动。
+  patch_points:
+  - _enriched_metadata
+  tests:
+  - backend/tests/test_partition_files_migration.py
+  - backend/tests/test_no_part_parquet_literals.py
+  upgrade_action: 按 patch_points 逐点复核；上游指纹已覆盖流式命名时删除本地补丁。
 - path: backend/app/services/minute_gaps.py
   level: L3
   purpose: >-
@@ -640,6 +669,17 @@ core_patches:
   tests:
   - backend/tests/test_ext_time_field_latest_session.py
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
+- path: backend/app/services/strategy_cache.py
+  level: L3
+  purpose: >-
+    策略缓存 payload 里的 `enriched_mtime` 改从 `partition_parquets()` 取最新真实文件：
+    只拼 `part.parquet` 时首写分区取不到 mtime，返回 None 会让排查者误判「当天没有
+    enriched 数据」。该字段已不参与过期判断，只影响可观测性。
+  patch_points:
+  - _enriched_parquet_path
+  tests:
+  - backend/tests/test_no_part_parquet_literals.py
+  upgrade_action: 按 patch_points 逐点复核；上游改走统一读入口时删除本地补丁。
 - path: backend/app/services/trading_day.py
   level: L3
   purpose: 交易日探测链新增本地交易日历为第 0 环，修正 fuyao 对未来日期的误判。
@@ -662,6 +702,20 @@ core_patches:
   - fetch_quotes
   tests: []
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
+- path: backend/app/strategy/market_data.py
+  level: L3
+  purpose: >-
+    `get_ext_timeseries` 枚举分区文件改走 `partition_parquets()`：ext 时序表在
+    `ext_data/<config_id>/timeseries` 下，不在标准 `data/<table>/date=...` 布局里，
+    所以借 `partition_parquets`（接受任意分区目录）而不是 `partition_files`。
+    多文件分区全部读入后 concat；任一份读失败即整分区跳过 —— 算行情序列时
+    半截快照比没数据更危险。
+  patch_points:
+  - get_ext_timeseries
+  tests:
+  - backend/tests/test_strategy_market_data.py
+  - backend/tests/test_no_part_parquet_literals.py
+  upgrade_action: 按 patch_points 逐点复核；上游 ext 读取已覆盖流式命名时删除本地补丁。
 - path: backend/app/tickflow/repository.py
   level: L3
   purpose: canonical/live 分层存储与单写者守卫、phase 感知读取、整分区覆写品种守卫。
@@ -1152,6 +1206,43 @@ new_modules:
   wired_into:
   - backend/app/tickflow/repository.py
   - backend/app/services/schema_audit.py
+- path: backend/app/services/table_reader.py
+  kind: runtime
+  purpose: >-
+    `read_table(table, start, end, *, phase, columns)` —— 按表名读 parquet 的唯一入口
+    （阶段 2 读路径收敛）。此前 52 个文件自己拼 `part.parquet`，踩两类真实故障：
+    ①上游首写落 `part-stream-{i}.parquet`，只认 `part.parquet` 会把最新一天当成
+    「无数据」（2026-11-09）；②ext 表三代 schema（13/16/17 列），不给显式 schema 时
+    polars 静默只取第一个文件的列，`turnover` 直接消失。本模块把分区枚举统一到
+    `partition_parquets`、schema 统一从 `schema_registry` 取、分层路由统一走
+    `data_catalog.phase_policy`。放 `services/` 而不是 `tickflow/repository.py`，
+    因为后者是上游 L3 文件。
+
+    导出分两层：`read_table` 要数据本身；`partition_files(table)` / `has_data` /
+    `partition_day_names` / `latest_available_day` / `recent_available_days` 要
+    「分区 + 文件」这层结构信息（逐日算摘要、判存在、数天数）。`available_days`
+    是全历史口径（6500 分区约 7 秒），只许离线任务用。
+  wired_into:
+  - backend/app/services/data_catalog.py
+  - backend/app/services/schema_registry.py
+  - backend/app/services/data_health.py
+  - backend/app/services/depth_service.py
+  - backend/app/services/ext_pull.py
+  - backend/app/services/index_sync.py
+  - backend/app/services/instrument_status.py
+  - backend/app/services/live_retention.py
+  - backend/app/services/mining_schedule.py
+  - backend/app/services/minute_adjust.py
+  - backend/app/services/minute_gaps.py
+  - backend/app/services/regime_builder.py
+  - backend/app/services/remove_etf_from_daily.py
+  - backend/app/services/schema_audit.py
+  - backend/app/services/screener.py
+  - backend/app/services/sector_rotation.py
+  - backend/app/services/strategy_cache.py
+  - backend/app/strategy/market_data.py
+  - backend/app/api/data.py
+  - backend/app/api/s10_premium.py
 - path: backend/app/services/symbol_codec.py
   kind: runtime
   purpose: 裸 6 位代码 ↔ TSP symbol 的唯一入口。

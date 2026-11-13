@@ -13,6 +13,7 @@ from pathlib import Path
 import polars as pl
 
 from app.services.schema_registry import TABLES, TableSchema, get_schema
+from app.services.table_reader import partition_files
 
 
 @dataclass
@@ -79,9 +80,17 @@ def _table_files(data_dir: Path, table: str) -> list[Path]:
     base = Path(data_dir) / table
     if not base.is_dir():
         return []
-    partitioned = sorted(base.glob("date=*/part.parquet"))
+    # 不能写 `base.glob("date=*/part.parquet")`：上游首次写分区落
+    # `part-stream-{i}.parquet`，只认 `part.parquet` 会让「刚同步的那一天」整分区
+    # 从审计里消失 —— 而审计的用途恰恰是发现最新 schema 漂移，漏掉最新一天最致命。
+    # 摊平全部文件（一个分区可能有多个分片），不只看第一个。
+    partitioned = [
+        p for _, files in partition_files(table, data_dir=data_dir) for p in files
+    ]
     if partitioned:
         return partitioned
+    # 单文件表（financials / fund_nav 等）没有 `date=` 分区，partition_files 返回空，
+    # 自然落到这里按单文件探测。
     return sorted({*base.glob("*.parquet"), *base.glob("part.parquet")})
 
 
