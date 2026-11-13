@@ -142,3 +142,7 @@ relicensing/
 # pytest 里 MagicMock 的 data_dir 会落地成该目录（测试垃圾，不入库）
 backend/MagicMock/
 MagicMock/
+
+# 对拍快照产物（parity_rows/parity_snapshot 输出，单个 80MB+ 级，不入库）
+# 迁移验收时需要留存，但不进 git；证据结论写 docs/ 下
+.verify/
