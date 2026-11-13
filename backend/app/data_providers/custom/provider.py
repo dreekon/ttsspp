@@ -13,6 +13,7 @@ import httpx
 import polars as pl
 
 from app.config import settings
+from app.core_rules import schema as core_schema
 from app.data_providers.base import AssetType, ProviderRequestError
 from app.data_providers.custom.config import CustomSourceConfig, DatasetConfig
 from app.data_providers.custom.mapper import (
@@ -43,12 +44,21 @@ _REQUIRED = {
     "financial": {"symbol"},
 }
 
-# 分钟K规范列顺序 (与 kline_sync 落盘列一致); amount 可缺。source 必须由本层落成
-# 实体列: 只在落盘层补会让自定义源行 source 恒为 null（2026-11-09 全分区为空即此故），
-# 健康检查/AGENTS.md 判分钟线缺口就全靠这一列。
+# 分钟K规范列顺序; amount 可缺（本层只在帧里已有该列时保留，见 `_normalize_minute`）。
+# source 必须由本层落成实体列: 只在落盘层补会让自定义源行 source 恒为 null
+# （2026-11-09 全分区为空即此故），健康检查/AGENTS.md 判分钟线缺口就全靠这一列。
+#
+# 这是**副本**，权威清单在 `app/core_rules/schema.py`。副本存在只为保持本文件
+# 调用点不变；下面的导入期断言保证两者逐列、逐序一致 —— 上游改了权威清单而这里
+# 忘了跟，进程启动即失败，而不是静默产出错列的 parquet 让下游全表读崩。
 _MINUTE_COLUMN_ORDER = (
     "symbol", "datetime", "open", "high", "low", "close", "volume", "amount", "source",
 )
+if _MINUTE_COLUMN_ORDER != core_schema.MINUTE_COLS:
+    raise RuntimeError(
+        "custom provider 的 _MINUTE_COLUMN_ORDER 与 core_rules.schema.MINUTE_COLS 不一致: "
+        f"{_MINUTE_COLUMN_ORDER} != {core_schema.MINUTE_COLS}"
+    )
 
 # 小数制下 change_pct 的物理上限: A股最大涨跌停 30% (+容差)。
 # 中位数口径下小数制批次不可能超过该值, 百分制批次(典型中位数 0.5~3)必然超过。

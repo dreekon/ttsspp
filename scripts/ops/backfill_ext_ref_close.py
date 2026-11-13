@@ -26,7 +26,7 @@ import polars as pl
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "backend"))
 
-from app.price_limits import polars_exchange_ref_close
+from app.core_rules.ref_price import polars_exchange_ref_close
 from app.services.fs_utils import atomic_write_parquet
 
 

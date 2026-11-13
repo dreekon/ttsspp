@@ -88,6 +88,17 @@ def test_contract_stocksdk_minute_cols():
     assert tuple(stocksdk._MINUTE_CANONICAL) == core_schema.MINUTE_COLS
 
 
+def test_contract_custom_provider_minute_cols():
+    """自定义 HTTP provider 的手抄列序必须等于权威清单（含顺序）。
+
+    provider 模块里已有导入期断言；这里再钉一次，是为了让漂移在测试阶段
+    就带出可读的列名差异，而不是等进程启动时抛 RuntimeError。
+    """
+    from app.data_providers.custom import provider as custom_provider
+
+    assert custom_provider._MINUTE_COLUMN_ORDER == core_schema.MINUTE_COLS
+
+
 def test_contract_schema_dtypes():
     """空帧 schema 的列集与 dtype 必须与清单同源（否则空窗口会 dtype 漂移）。"""
     assert tuple(core_schema.daily_schema()) == core_schema.DAILY_COLS
