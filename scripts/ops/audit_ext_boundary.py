@@ -25,20 +25,21 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "backend"))
 
 from app.services.lgdb_daily_ext_backfill import load_symbol_sets  # noqa: E402
+from app.services.table_reader import partition_parquets  # noqa: E402
 
 
 def _partition_symbols(data_dir: Path, table: str, day: str) -> set[str]:
-    path = data_dir / table / f"date={day}" / "part.parquet"
-    if not path.exists():
+    files = partition_parquets(data_dir / table / f"date={day}")
+    if not files:
         return set()
-    return set(pl.read_parquet(path, columns=["symbol"])["symbol"].cast(pl.Utf8).to_list())
+    return set(pl.read_parquet(files, columns=["symbol"])["symbol"].cast(pl.Utf8).to_list())
 
 
 def _latest_day(data_dir: Path, table: str) -> str | None:
     base = data_dir / table
     if not base.is_dir():
         return None
-    days = sorted(p.name[5:] for p in base.glob("date=*") if p.is_dir())
+    days = sorted(p.name[5:] for p in base.glob("date=*") if partition_parquets(p))
     return days[-1] if days else None
 
 

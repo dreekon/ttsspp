@@ -39,6 +39,18 @@ import polars as pl
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
 
+
+def _partition_parquets(day_dir: Path) -> list[Path]:
+    """单日分区内的数据文件（兼容 `part-stream-{i}.parquet` 流式落盘命名）。
+
+    本脚本必须用 `scripts/trading/.venv` 跑（backend venv 无 eltdx），而那边没有
+    `pydantic_settings` —— 所以不能 import `app.services.table_reader`。这里用
+    与 `repository.partition_parquets` 相同的 glob 语义，不重复实现规则之外的东西。
+    """
+    if not day_dir.is_dir():
+        return []
+    return sorted(p for p in day_dir.glob("part*.parquet") if p.is_file())
+
 # 缺口区间：canonical 缺 508/180 的交易日（前一交易日有、当日没有）
 DEFAULT_DATES = [
     "2026-10-08", "2026-10-09", "2026-10-12", "2026-10-13", "2026-10-14",
@@ -79,12 +91,12 @@ def _fetch_bars(client, symbols: list[str]) -> dict[str, dict[str, object]]:
 def _previous_partition(data_dir: Path, day: str) -> tuple[str, set[str]] | None:
     parts = sorted(
         p for p in (data_dir / TABLE).glob("date=*")
-        if p.is_dir() and p.name[5:] < day and (p / "part.parquet").exists()
+        if _partition_parquets(p) and p.name[5:] < day
     )
     if not parts:
         return None
     prev = parts[-1]
-    syms = set(pl.read_parquet(prev / "part.parquet", columns=["symbol"])["symbol"].to_list())
+    syms = set(pl.read_parquet(_partition_parquets(prev), columns=["symbol"])["symbol"].to_list())
     return prev.name[5:], syms
 
 
@@ -110,11 +122,11 @@ def main() -> int:
     plans: dict[str, list[dict]] = {}
 
     for day in dates:
-        target = data_dir / TABLE / f"date={day}" / "part.parquet"
-        if not target.exists():
+        target_files = _partition_parquets(data_dir / TABLE / f"date={day}")
+        if not target_files:
             print(f"{day}: 分区不存在，跳过")
             continue
-        have = set(pl.read_parquet(target, columns=["symbol"])["symbol"].to_list())
+        have = set(pl.read_parquet(target_files, columns=["symbol"])["symbol"].to_list())
         prev = _previous_partition(data_dir, day)
         if prev is None:
             print(f"{day}: 找不到前一交易日分区，跳过")
@@ -132,7 +144,7 @@ def main() -> int:
         # 交叉校验：当日已有的同码段标的，OHLC 必须与 eltdx 一致
         control = sorted((have & family))[:5]
         ctrl_bars = _fetch_bars(client, control) if control else {}
-        now = pl.read_parquet(target)
+        now = pl.read_parquet(target_files, missing_columns="insert")
         mismatched = []
         for sym in control:
             bar = (ctrl_bars.get(sym) or {}).get(day)
@@ -197,11 +209,10 @@ def main() -> int:
     backup.mkdir(parents=True, exist_ok=True)
     for day in plans:
         for table in (TABLE, ENRICHED):
-            src = data_dir / table / f"date={day}" / "part.parquet"
-            if src.exists():
+            for src in _partition_parquets(data_dir / table / f"date={day}"):
                 dst_dir = backup / f"{table}_date={day}"
                 dst_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst_dir / "part.parquet")
+                shutil.copy2(src, dst_dir / src.name)
     print(f"已备份到 {backup}")
 
     from app.tickflow.repository import DataStore, KlineRepository  # noqa: PLC0415

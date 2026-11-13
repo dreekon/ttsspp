@@ -27,6 +27,10 @@ import duckdb
 import polars as pl
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "backend"))
+
+from app.services.table_reader import partition_parquets  # noqa: E402
+
 AXDATA_DAILY = "/Users/admin/projects/axdata/data/core/table=daily/parquet/*/*.parquet"
 PRICE_TOL = 0.002
 
@@ -49,12 +53,12 @@ def main(argv: list[str] | None = None) -> int:
     bad = 0
     checked = 0
     for day in sorted(args.dates):
-        path = args.data_dir / "kline_etf_daily" / f"date={day}" / "part.parquet"
-        if not path.is_file():
+        files = partition_parquets(args.data_dir / "kline_etf_daily" / f"date={day}")
+        if not files:
             print(f"{day}: 分区不存在", file=sys.stderr)
             bad += 1
             continue
-        tsp = pl.read_parquet(path).filter(pl.col("symbol").is_in(args.symbols))
+        tsp = pl.read_parquet(files, missing_columns="insert").filter(pl.col("symbol").is_in(args.symbols))
         for sym in args.symbols:
             row = tsp.filter(pl.col("symbol") == sym)
             ymd = day.replace("-", "")

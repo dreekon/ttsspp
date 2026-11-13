@@ -80,6 +80,8 @@ import polars as pl
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
 
+from app.services.table_reader import partition_parquets  # noqa: E402
+
 TABLE = "kline_etf_daily"
 AXDATA_URL = "http://127.0.0.1:8666/v1/request/stock_kline_daily_tdx"
 BATCH = 30
@@ -204,10 +206,10 @@ def _to_canonical_row(symbol: str, day: str, bar: dict) -> dict:
 
 
 def _existing(data_dir: Path, day: str) -> set[str]:
-    path = data_dir / TABLE / f"date={day}" / "part.parquet"
-    if not path.is_file():
+    files = partition_parquets(data_dir / TABLE / f"date={day}")
+    if not files:
         return set()
-    return set(pl.read_parquet(path, columns=["symbol"])["symbol"].cast(pl.Utf8).to_list())
+    return set(pl.read_parquet(files, columns=["symbol"])["symbol"].cast(pl.Utf8).to_list())
 
 
 def _backup(data_dir: Path, days: list[str]) -> Path | None:
@@ -216,11 +218,11 @@ def _backup(data_dir: Path, days: list[str]) -> Path | None:
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
     root = data_dir / "integrity_backups" / f"etf-gap-tdx-{stamp}"
     for day in days:
-        src = data_dir / TABLE / f"date={day}" / "part.parquet"
-        if src.is_file():
+        # 备份**全部**分片：stream 命名的分区只备份 part.parquet 等于没备份。
+        for src in partition_parquets(data_dir / TABLE / f"date={day}"):
             dst = root / TABLE / f"date={day}"
             dst.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst / "part.parquet")
+            shutil.copy2(src, dst / src.name)
     return root
 
 

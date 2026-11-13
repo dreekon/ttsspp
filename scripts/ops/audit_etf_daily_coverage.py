@@ -59,6 +59,8 @@ import polars as pl
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
 
+from app.services.table_reader import partition_parquets  # noqa: E402
+
 TABLE = "kline_etf_daily"
 AXDATA_URL = "http://127.0.0.1:8666/v1/request/stock_kline_daily_tdx"
 BATCH = 30
@@ -79,10 +81,10 @@ def _dimension_symbols(data_dir: Path) -> set[str]:
     return set(frame["symbol"].cast(pl.Utf8).to_list())
 
 
-def _partition_symbols(path: Path) -> set[str]:
-    if not path.is_file():
+def _partition_symbols(files: list[Path]) -> set[str]:
+    if not files:
         return set()
-    return set(pl.read_parquet(path, columns=["symbol"])["symbol"].cast(pl.Utf8).to_list())
+    return set(pl.read_parquet(files, columns=["symbol"])["symbol"].cast(pl.Utf8).to_list())
 
 
 def _trading_days(data_dir: Path, start: date, end: date) -> list[str]:
@@ -92,7 +94,9 @@ def _trading_days(data_dir: Path, start: date, end: date) -> list[str]:
         return []
     out = []
     for part in sorted(root.glob("date=*")):
-        if not part.is_dir():
+        # 只数目录会把「建了目录还没落文件」算成一天；只认 part.parquet 又会漏掉
+        # stream 命名的交易日。按 partition_parquets 判定「有数据」。
+        if not partition_parquets(part):
             continue
         day = part.name[5:]
         try:
@@ -190,7 +194,7 @@ def audit(
     missing_by_day: dict[str, list[str]] = {}
     present_counts: dict[str, int] = {}
     for day in days:
-        have = _partition_symbols(data_dir / TABLE / f"date={day}" / "part.parquet")
+        have = _partition_symbols(partition_parquets(data_dir / TABLE / f"date={day}"))
         present_counts[day] = len(have)
         gap = sorted(expected - have)
         if gap:

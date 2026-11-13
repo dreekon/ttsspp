@@ -28,10 +28,13 @@ sys.path.insert(0, str(REPO / "backend"))
 
 from app.core_rules.ref_price import polars_exchange_ref_close
 from app.services.fs_utils import atomic_write_parquet
+from app.services.table_reader import partition_parquets  # noqa: E402
 
 
 def _latest_day(data_dir: Path, table: str) -> str | None:
-    days = sorted(p.name[5:] for p in (data_dir / table).glob("date=*") if p.is_dir())
+    days = sorted(
+        p.name[5:] for p in (data_dir / table).glob("date=*") if partition_parquets(p)
+    )
     return days[-1] if days else None
 
 
@@ -70,10 +73,10 @@ def with_ref_close(
 
 
 def _daily_partition(data_dir: Path, day: str) -> pl.DataFrame:
-    path = data_dir / "kline_daily" / f"date={day}" / "part.parquet"
-    if not path.exists():
+    files = partition_parquets(data_dir / "kline_daily" / f"date={day}")
+    if not files:
         return pl.DataFrame()
-    return pl.read_parquet(path, columns=["symbol", "date", "close"])
+    return pl.read_parquet(files, columns=["symbol", "date", "close"])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -98,11 +101,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     for table, day, etf in targets:
-        path = args.data_dir / table / f"date={day}" / "part.parquet"
-        if not path.exists():
+        part = args.data_dir / table / f"date={day}"
+        files = partition_parquets(part)
+        if not files:
             print(f"[SKIP] {table} {day}: 分区不存在")
             continue
-        ext = pl.read_parquet(path)
+        ext = pl.read_parquet(files, missing_columns="insert")
         if "pre_close" not in ext.columns or (not etf and "pct_chg" not in ext.columns):
             print(f"[SKIP] {table} {day}: 缺 pre_close/pct_chg，无法计算")
             continue
@@ -112,14 +116,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{table} {day}: {ext.height} 行 → ref_close {valid}/{ext.height}")
         if not args.apply:
             continue
+        # 整分区重写：读全部分片 → 合并结果落 `part.parquet` → 清掉旧分片，
+        # 与 minute_adjust 的「合并回 part.parquet」同语义。只写 part.parquet
+        # 而不清分片会让同一分区里旧 ref_close 与新列并存。
+        path = args.data_dir / table / f"date={day}" / "part.parquet"
         stamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        backup = path.with_name(f"{path.name}.bak-{stamp}")
-        shutil.copy2(path, backup)
+        backups = []
+        for f in files:
+            bak = f.with_name(f"{f.name}.bak-{stamp}")
+            shutil.copy2(f, bak)
+            backups.append(bak)
         from app.tickflow.repository import assert_canonical_write_path
 
         assert_canonical_write_path(path, "lgdb_ext_backfill")
         atomic_write_parquet(out, path)
-        print(f"  已写入，备份: {backup}")
+        for f in files:
+            if f != path:
+                f.unlink(missing_ok=True)
+        print(f"  已写入，备份: {', '.join(str(b) for b in backups)}")
 
     if not args.apply:
         print("[dry-run] 未写盘（确认后加 --apply）")

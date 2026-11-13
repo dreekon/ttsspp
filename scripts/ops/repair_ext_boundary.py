@@ -33,17 +33,18 @@ from app.services.lgdb_daily_ext_backfill import (  # noqa: E402
     fetch_symbol_day,
     load_symbol_sets,
 )
+from app.services.table_reader import partition_parquets  # noqa: E402
 
 
-def _partition_path(data_dir: Path, table: str, day: str) -> Path:
-    return data_dir / table / f"date={day}" / "part.parquet"
+def _partition_dir(data_dir: Path, table: str, day: str) -> Path:
+    return data_dir / table / f"date={day}"
 
 
 def _read_symbols(data_dir: Path, table: str, day: str) -> set[str]:
-    path = _partition_path(data_dir, table, day)
-    if not path.exists():
+    files = partition_parquets(_partition_dir(data_dir, table, day))
+    if not files:
         return set()
-    return set(pl.read_parquet(path, columns=["symbol"])["symbol"].cast(pl.Utf8).to_list())
+    return set(pl.read_parquet(files, columns=["symbol"])["symbol"].cast(pl.Utf8).to_list())
 
 
 def _normalize_ext(frame: pl.DataFrame) -> pl.DataFrame:
@@ -77,12 +78,14 @@ def repair(
     workers: int = 12,
 ) -> dict:
     stocks, etfs = load_symbol_sets(data_dir)
-    stock_ext_path = _partition_path(data_dir, "kline_daily_ext", day)
-    etf_ext_path = _partition_path(data_dir, "kline_etf_daily_ext", day)
-    if not stock_ext_path.exists():
-        raise SystemExit(f"股票 ext 分区不存在: {stock_ext_path}")
+    stock_dir = _partition_dir(data_dir, "kline_daily_ext", day)
+    etf_dir = _partition_dir(data_dir, "kline_etf_daily_ext", day)
+    stock_files = partition_parquets(stock_dir)
+    etf_files = partition_parquets(etf_dir)
+    if not stock_files:
+        raise SystemExit(f"股票 ext 分区不存在: {stock_dir}")
 
-    stock_ext = pl.read_parquet(stock_ext_path)
+    stock_ext = pl.read_parquet(stock_files)
     outside = stock_ext.filter(~pl.col("symbol").is_in(sorted(stocks)))
     kept = stock_ext.filter(pl.col("symbol").is_in(sorted(stocks)))
     moved_etf = sorted(set(outside["symbol"].to_list()) & etfs)
@@ -108,20 +111,21 @@ def repair(
 
     if apply:
         stamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        stock_backup = stock_ext_path.with_name(f"{stock_ext_path.name}.bak-{stamp}")
-        shutil.copy2(stock_ext_path, stock_backup)
-        report["backups"].append(str(stock_backup))
         from app.tickflow.repository import assert_canonical_write_path
 
+        stock_ext_path = data_dir / "kline_daily_ext" / f"date={day}" / "part.parquet"
+        for f in stock_files:
+            stock_backup = f.with_name(f"{f.name}.bak-{stamp}")
+            shutil.copy2(f, stock_backup)
+            report["backups"].append(str(stock_backup))
         assert_canonical_write_path(stock_ext_path, "lgdb_ext_backfill")
         atomic_write_parquet(kept.sort("symbol"), stock_ext_path)
+        for f in stock_files:
+            if f != stock_ext_path:
+                f.unlink(missing_ok=True)
 
         if fetched:
-            old_etf = (
-                pl.read_parquet(etf_ext_path)
-                if etf_ext_path.exists()
-                else pl.DataFrame()
-            )
+            old_etf = pl.read_parquet(etf_files) if etf_files else pl.DataFrame()
             report["etf_ext_rows_before"] = old_etf.height
             if old_etf.is_empty():
                 merged = _normalize_ext(pl.DataFrame(fetched))
@@ -132,20 +136,20 @@ def repair(
                         how="diagonal_relaxed",
                     )
                 )
-            if etf_ext_path.exists():
-                etf_backup = etf_ext_path.with_name(f"{etf_ext_path.name}.bak-{stamp}")
-                shutil.copy2(etf_ext_path, etf_backup)
+            etf_ext_path = data_dir / "kline_etf_daily_ext" / f"date={day}" / "part.parquet"
+            for f in etf_files:
+                etf_backup = f.with_name(f"{f.name}.bak-{stamp}")
+                shutil.copy2(f, etf_backup)
                 report["backups"].append(str(etf_backup))
-            etf_ext_path.parent.mkdir(parents=True, exist_ok=True)
+            etf_dir.mkdir(parents=True, exist_ok=True)
             assert_canonical_write_path(etf_ext_path, "lgdb_ext_backfill")
             atomic_write_parquet(merged, etf_ext_path)
+            for f in etf_files:
+                if f != etf_ext_path:
+                    f.unlink(missing_ok=True)
             report["etf_ext_rows_after"] = merged.height
     else:
-        old_etf = (
-            pl.read_parquet(etf_ext_path)
-            if etf_ext_path.exists()
-            else pl.DataFrame()
-        )
+        old_etf = pl.read_parquet(etf_files) if etf_files else pl.DataFrame()
         report["etf_ext_rows_before"] = old_etf.height
         report["etf_ext_rows_after"] = old_etf.height + len(fetched_symbols)
 

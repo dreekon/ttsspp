@@ -64,7 +64,8 @@
 
 - 只改 `kline_minute`，绝不触碰 `kline_etf_minute`（已核对无此问题）。
 - 只对 `volume` 做 `/100`，不动 OHLC / amount / source / datetime。
-- 写入复用 `kline_sync._write_minute_partition`（单写者守卫 + flock + 原子替换）。
+- 写入复用 `kline_sync` 的单写者守卫 + 分钟分区锁 + 原子替换；整分区重写后落
+  `part.parquet` 并清掉旧分片（与 `minute_adjust` 的合并语义一致）。
 - `--apply` 前把受影响分区打包到 `data/backup/minute_volume_unit-<stamp>.tar.gz`。
 - 幂等：修完 ratio 变 ≈1，再跑一次会全部跳过。
 
@@ -86,6 +87,8 @@ import polars as pl
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "backend"))
 
+from app.services.table_reader import partition_parquets  # noqa: E402
+
 TABLE = "kline_minute"
 DAILY_TABLE = "kline_daily"
 RATIO_LOW = 50.0
@@ -101,7 +104,7 @@ def _partition_days(base: Path, table: str) -> list[str]:
     return sorted(
         p.name.split("=", 1)[1]
         for p in (base / table).glob("date=*")
-        if (p / "part.parquet").exists()
+        if partition_parquets(p)
     )
 
 
@@ -117,14 +120,14 @@ def _segment_expr() -> pl.Expr:
 
 def _scan_day(base: Path, day: str) -> pl.DataFrame:
     """返回该日待判定的 (symbol, source, segment, minute_volume, daily_volume)。"""
-    minute_path = base / TABLE / f"date={day}" / "part.parquet"
-    daily_path = base / DAILY_TABLE / f"date={day}" / "part.parquet"
-    if not minute_path.exists() or not daily_path.exists():
+    minute_files = partition_parquets(base / TABLE / f"date={day}")
+    daily_files = partition_parquets(base / DAILY_TABLE / f"date={day}")
+    if not minute_files or not daily_files:
         return pl.DataFrame()
 
-    minute = pl.read_parquet(minute_path, columns=["symbol", "volume", "amount", "source"])
+    minute = pl.read_parquet(minute_files, columns=["symbol", "volume", "amount", "source"])
     daily = pl.read_parquet(
-        daily_path, columns=["symbol", "volume", "low", "high"],
+        daily_files, columns=["symbol", "volume", "low", "high"],
     ).rename({"volume": "daily_volume"})
 
     grouped = (
@@ -249,8 +252,10 @@ def repair_day(
     整组除以 100 —— 不用「逐 symbol 能对上日K」作为修正条件，否则当日新上市
     (日K还没入库) 的标的会被漏掉，同一分区里留下两种单位。
     """
-    path = base / TABLE / f"date={day}" / "part.parquet"
-    df = pl.read_parquet(path)
+    files = partition_parquets(base / TABLE / f"date={day}")
+    if not files:
+        return 0, [f"{day}: 分区无数据文件"]
+    df = pl.read_parquet(files, missing_columns="insert")
     if "source" not in df.columns:
         return 0, [f"{day}: 分区无 source 列，跳过"]
     df = df.with_columns(pl.col("source").cast(pl.Utf8).fill_null(""))
@@ -274,9 +279,27 @@ def repair_day(
     if not apply:
         return changed.height, notes
 
-    from app.services.kline_sync import _write_minute_partition
+    from app.services.kline_sync import (
+        _align_minute_columns,
+        _assert_writer,
+        _atomic_write_parquet,
+        _minute_write_lock,
+    )
 
-    _write_minute_partition(out, base / TABLE, writer="minute_pipeline")
+    # 整分区重写：`out` 已经是「全部分片合并 + 换算」的完整结果，直接落
+    # `part.parquet` 并清掉旧分片（与 minute_adjust 的合并语义一致）。若仍走
+    # `_write_minute_partition`，它只读 `part.parquet` 做基底，stream 分片里的
+    # 行会被再写一遍，且旧分片不清除 → 同分区重复行。
+    part = base / TABLE / f"date={day}" / "part.parquet"
+    merged = _align_minute_columns(out).unique(
+        subset=["symbol", "datetime"], keep="last"
+    ).sort("symbol", "datetime")
+    _assert_writer(TABLE, "minute_pipeline")
+    with _minute_write_lock(TABLE, base / TABLE):
+        _atomic_write_parquet(merged, part)
+        for f in files:
+            if f != part:
+                f.unlink(missing_ok=True)
     return changed.height, notes
 
 
@@ -286,9 +309,9 @@ def _backup(base: Path, days: list[str]) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(target, "w:gz") as tar:
         for day in days:
-            path = base / TABLE / f"date={day}" / "part.parquet"
-            if path.exists():
-                tar.add(path, arcname=f"{TABLE}/date={day}/part.parquet")
+            # 备份**全部**分片：只备份 part.parquet 时，stream 命名的分区等于没备份。
+            for path in partition_parquets(base / TABLE / f"date={day}"):
+                tar.add(path, arcname=f"{TABLE}/date={day}/{path.name}")
     return target
 
 

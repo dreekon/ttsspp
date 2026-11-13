@@ -37,13 +37,19 @@ import polars as pl
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
 
+from app.services.table_reader import partition_parquets  # noqa: E402
+
 DAILY = "kline_etf_daily"
 ENRICHED = "kline_etf_enriched"
 WARMUP_DAYS = 150
 
 
 def _load_history(data_dir: Path, symbols: list[str], day: str) -> pl.DataFrame:
-    """取目标日及之前 WARMUP_DAYS 自然日的 raw 日K（含当日）。"""
+    """取目标日及之前 WARMUP_DAYS 自然日的 raw 日K（含当日）。
+
+    逐分区读**全部**数据文件：首写分区落 `part-stream-{i}.parquet`，只认
+    `part.parquet` 会让这些交易日整段缺席，ma60 的 warmup 就少了几天。
+    """
     end = date.fromisoformat(day)
     start = end - timedelta(days=WARMUP_DAYS)
     frames = []
@@ -54,10 +60,10 @@ def _load_history(data_dir: Path, symbols: list[str], day: str) -> pl.DataFrame:
             continue
         if not (start <= d <= end):
             continue
-        path = part / "part.parquet"
-        if not path.is_file():
+        files = partition_parquets(part)
+        if not files:
             continue
-        frame = pl.read_parquet(path)
+        frame = pl.read_parquet(files, missing_columns="insert")
         if "symbol" in frame.columns:
             frame = frame.filter(pl.col("symbol").is_in(symbols))
         if not frame.is_empty():
@@ -84,12 +90,13 @@ def main(argv: list[str] | None = None) -> int:
 
     failed = False
     for day in sorted(args.dates):
-        path = args.data_dir / DAILY / f"date={day}" / "part.parquet"
-        if not path.is_file():
+        part = args.data_dir / DAILY / f"date={day}"
+        files = partition_parquets(part)
+        if not files:
             print(f"{day}: raw 分区不存在，跳过", file=sys.stderr)
             failed = True
             continue
-        raw = pl.read_parquet(path)
+        raw = pl.read_parquet(files, missing_columns="insert")
         symbols = sorted(set(raw["symbol"].cast(pl.Utf8).to_list()))
         hist = _load_history(args.data_dir, symbols, day)
         if hist.is_empty():

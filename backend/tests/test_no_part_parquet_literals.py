@@ -38,6 +38,14 @@
 | `app/services/lgdb_*` | 一次性回补脚本，按旧布局直写 | 回补脚本迁到 `scripts/ops/` 后 |
 | `app/indicators/pipeline.py` | 指标管道写 enriched 分区 | 写路径，不退出 |
 
+## `scripts/ops/` 也已纳入扫描（2026-11-13）
+
+运维脚本读的是同一批 `date=` 分区，只认 `part.parquet` 同样会漏掉 stream 命名的
+交易日（2026-11-09 事故的同一根因）。这里用**同一套**判定与基线：迁移完成后
+`SCRIPTS_BASELINE_*` 为 0，只许降不许升。脚本层的写路径（把整个分区合并后落
+`part.parquet`）与 app 层一样进 `SCRIPTS_WRITE_PATHS` 白名单，函数改名会让
+`test_scripts_write_path_allowlist_is_still_accurate` 失败，提醒复核。
+
 ## 怎么让它变绿
 
 不要改这个文件里的数字来「修」失败。正确做法是把读点迁到
@@ -52,6 +60,7 @@ from pathlib import Path
 import pytest
 
 APP_ROOT = Path(__file__).resolve().parents[1] / "app"
+SCRIPTS_ROOT = Path(__file__).resolve().parents[2] / "scripts" / "ops"
 
 PART_FILENAME = "part.parquet"
 PARTITION_PREFIX = "date="
@@ -77,9 +86,26 @@ WRITE_PATHS = {
 BASELINE_LINES = 0
 BASELINE_FILES = 0
 
+# scripts/ops 目前没有需要永久豁免的路径：正确的 glob / 单文件表探测不会被本扫描
+# 命中（本扫描只认「date= 分区 + part.parquet」这一种组合）。
+SCRIPTS_WHITELIST_PREFIXES: tuple[str, ...] = ()
 
-def _is_whitelisted(rel: str) -> bool:
-    return any(rel == p or rel.startswith(p) for p in WHITELIST_PREFIXES)
+# scripts/ops 的整分区重写：读全部分片后落 `part.parquet` 并清掉旧分片，是落盘
+# 契约本身（与 `minute_adjust` 的合并语义一致），不算「只认 part.parquet 的读点」。
+SCRIPTS_WRITE_PATHS = {
+    ("backfill_ext_ref_close.py", "main"),
+    ("repair_daily_partitions.py", "_repair"),
+    ("repair_ext_boundary.py", "repair"),
+    ("repair_minute_volume_unit.py", "repair_day"),
+}
+
+# scripts/ops 迁移完成后：0。只许下调，不许升。
+SCRIPTS_BASELINE_LINES = 0
+SCRIPTS_BASELINE_FILES = 0
+
+
+def _is_whitelisted(rel: str, prefixes: tuple[str, ...] = WHITELIST_PREFIXES) -> bool:
+    return any(rel == p or rel.startswith(p) for p in prefixes)
 
 
 def _qualnames(tree: ast.AST) -> dict[int, str]:
@@ -195,13 +221,18 @@ def _partition_hits(rel: str, src: str) -> list[tuple[str, int, str, str]]:
     return out
 
 
-def _scan() -> tuple[list[tuple[str, int, str, str]], set[str]]:
+def _scan(
+    root: Path = APP_ROOT,
+    *,
+    whitelist: tuple[str, ...] = WHITELIST_PREFIXES,
+    write_paths: set[tuple[str, str]] = WRITE_PATHS,
+) -> tuple[list[tuple[str, int, str, str]], set[str]]:
     """扫描非白名单文件，返回 (可迁移读点命中, 全部含分区拼接的文件集合)。"""
     hits: list[tuple[str, int, str, str]] = []
     all_files: set[str] = set()
-    for path in sorted(APP_ROOT.rglob("*.py")):
-        rel = path.relative_to(APP_ROOT).as_posix()
-        if _is_whitelisted(rel):
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        if _is_whitelisted(rel, whitelist):
             continue
         try:
             src = path.read_text(encoding="utf-8")
@@ -209,7 +240,7 @@ def _scan() -> tuple[list[tuple[str, int, str, str]], set[str]]:
             continue
         for hit in _partition_hits(rel, src):
             all_files.add(rel)
-            if (rel, hit[2]) in WRITE_PATHS:
+            if (rel, hit[2]) in write_paths:
                 continue
             hits.append(hit)
     return hits, all_files
@@ -231,6 +262,32 @@ def test_no_new_partition_part_parquet_reads():
     )
 
 
+def test_no_new_partition_part_parquet_reads_in_scripts_ops():
+    """`scripts/ops/` 同样不得出现「date= 分区拼 part.parquet」读点。
+
+    运维脚本读的是同一批分区，只认 `part.parquet` 会漏掉 stream 命名的交易日
+    （2026-11-09 事故根因），修数脚本会因此静默跳过或拿不完整基底覆盖。
+    """
+    hits, _ = _scan(
+        SCRIPTS_ROOT,
+        whitelist=SCRIPTS_WHITELIST_PREFIXES,
+        write_paths=SCRIPTS_WRITE_PATHS,
+    )
+    files = {rel for rel, *_ in hits}
+
+    detail = "\n".join(f"  {rel}:{lineno}  [{qual}]  {line}" for rel, lineno, qual, line in hits)
+    assert len(hits) <= SCRIPTS_BASELINE_LINES, (
+        f"scripts/ops 的「date= 分区拼 part.parquet」读点从 {SCRIPTS_BASELINE_LINES} "
+        f"涨到 {len(hits)} 行。\n"
+        f"请改用 `partition_parquets(day_dir)`（脚本已在 sys.path 里加 backend 时）\n"
+        f"或 `sorted(day_dir.glob('part*.parquet'))`。\n当前全部命中：\n{detail}"
+    )
+    assert len(files) <= SCRIPTS_BASELINE_FILES, (
+        f"scripts/ops 含此类读点的文件从 {SCRIPTS_BASELINE_FILES} 涨到 "
+        f"{len(files)} 个：{sorted(files)}\n{detail}"
+    )
+
+
 def test_write_path_allowlist_is_still_accurate():
     """写路径清单必须仍能对上真实命中 —— 函数改名后要复核，而不是静默失效。"""
     _, all_files = _scan()
@@ -243,6 +300,25 @@ def test_write_path_allowlist_is_still_accurate():
     assert not stale, (
         "这些写路径已经不再有 date= 分区拼接命中，请从 WRITE_PATHS 删除"
         f"（否则白名单会无限期变大）：{stale}"
+    )
+
+
+def test_scripts_write_path_allowlist_is_still_accurate():
+    """scripts/ops 的写路径白名单同样必须对得上真实命中。"""
+    _, all_files = _scan(
+        SCRIPTS_ROOT,
+        whitelist=SCRIPTS_WHITELIST_PREFIXES,
+        write_paths=SCRIPTS_WRITE_PATHS,
+    )
+    seen: set[tuple[str, str]] = set()
+    for rel in all_files:
+        src = (SCRIPTS_ROOT / rel).read_text(encoding="utf-8")
+        for hit in _partition_hits(rel, src):
+            seen.add((hit[0], hit[2]))
+    stale = sorted(SCRIPTS_WRITE_PATHS - seen)
+    assert not stale, (
+        "这些 scripts/ops 写路径已经不再有 date= 分区拼接命中，请从 "
+        f"SCRIPTS_WRITE_PATHS 删除（否则白名单会无限期变大）：{stale}"
     )
 
 

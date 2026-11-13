@@ -36,23 +36,24 @@ from app.services.lgdb_backfill_lof_etf import (  # noqa: E402
     write_into,
 )
 from app.services.lgdb_endpoint import LGDB_URL  # noqa: E402
+from app.services.table_reader import partition_parquets
 
 TABLE = "kline_etf_daily"
 
 
-def _partition(data_dir: Path, table: str, day: str) -> Path:
-    return data_dir / table / f"date={day}" / "part.parquet"
+def _partition(data_dir: Path, table: str, day: str) -> list[Path]:
+    return partition_parquets(data_dir / table / f"date={day}")
 
 
 def _previous_day(data_dir: Path, table: str, day: str) -> tuple[str, list[str]] | None:
     parts = sorted(
         p for p in (data_dir / table).glob("date=*")
-        if p.is_dir() and p.name[5:] < day and (p / "part.parquet").exists()
+        if partition_parquets(p) and p.name[5:] < day
     )
     if not parts:
         return None
     prev = parts[-1]
-    syms = pl.read_parquet(prev / "part.parquet", columns=["symbol"])["symbol"].to_list()
+    syms = pl.read_parquet(partition_parquets(prev), columns=["symbol"])["symbol"].to_list()
     return prev.name[5:], syms
 
 
@@ -119,8 +120,8 @@ def main() -> int:
 
     data_dir = args.data_dir
     target = _partition(data_dir, args.table, args.date)
-    if not target.exists():
-        print(f"分区不存在: {target}")
+    if not target:
+        print(f"分区不存在: {data_dir / args.table / f'date={args.date}'}")
         return 1
     have = set(pl.read_parquet(target, columns=["symbol"])["symbol"].to_list())
     prev = _previous_day(data_dir, args.table, args.date)
@@ -130,7 +131,7 @@ def main() -> int:
     prev_day, prev_syms = prev
 
     if args.fix_amount:
-        now = pl.read_parquet(target)
+        now = pl.read_parquet(target, missing_columns="insert")
         bad = now.filter(
             (pl.col("volume") > 0)
             & ((pl.col("amount") <= 0) | (pl.col("amount") == 10000))

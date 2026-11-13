@@ -50,6 +50,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "backend"))
 
 from app.services import daily_partition_audit as audit  # noqa: E402
+from app.services.table_reader import partition_parquets  # noqa: E402
 
 
 def _default_data_dir() -> Path:
@@ -59,8 +60,9 @@ def _default_data_dir() -> Path:
 def _repair(data_dir: Path, table: str, day: str, *, dry_run: bool) -> int:
     """把 `day` 分区里丢失的品种从前一交易日补回来。"""
     base = data_dir / table
-    cur_path = base / f"date={day}" / "part.parquet"
-    if not cur_path.exists():
+    cur_part = base / f"date={day}"
+    cur_files = partition_parquets(cur_part)
+    if not cur_files:
         print(f"[ERR] {table} {day} 分区不存在, 无需修复(该日根本没写过)", file=sys.stderr)
         return 2
 
@@ -75,8 +77,8 @@ def _repair(data_dir: Path, table: str, day: str, *, dry_run: bool) -> int:
         print(f"[OK] {table} {day}: 相对 {prev_day} 没有丢失品种, 无需修复")
         return 0
 
-    cur = pl.read_parquet(cur_path)
-    prev = pl.read_parquet(base / f"date={prev_day}" / "part.parquet")
+    cur = pl.read_parquet(cur_files, missing_columns="insert")
+    prev = pl.read_parquet(partition_parquets(base / f"date={prev_day}"))
 
     # 逐个丢失品种往前找最近有它的分区(不限于前一交易日)。
     recovered: list[pl.DataFrame] = []
@@ -84,13 +86,13 @@ def _repair(data_dir: Path, table: str, day: str, *, dry_run: bool) -> int:
     for sym in diff.lost:
         got = None
         for d in reversed(days):
-            p = base / f"date={d}" / "part.parquet"
-            if not p.exists():
+            files = partition_parquets(base / f"date={d}")
+            if not files:
                 continue
-            cand = pl.read_parquet(p).filter(pl.col("symbol") == sym)
+            cand = pl.read_parquet(files, missing_columns="insert").filter(pl.col("symbol") == sym)
             if cand.height:
                 got = cand.tail(1).with_columns(
-                    pl.lit(p.parent.name.split("=", 1)[1]).alias("repair_source"),
+                    pl.lit(d).alias("repair_source"),
                 )
                 break
         if got is None:
@@ -122,7 +124,7 @@ def _repair(data_dir: Path, table: str, day: str, *, dry_run: bool) -> int:
             print(f"        {r['symbol'][0]} ← {r['repair_source'][0]}")
         return 1
 
-    out = cur_path
+    out = base / f"date={day}" / "part.parquet"
     tmp = out.with_name(out.name + ".tmp")
     from app.tickflow.repository import assert_canonical_write_path
 
@@ -134,6 +136,10 @@ def _repair(data_dir: Path, table: str, day: str, *, dry_run: bool) -> int:
     assert_canonical_write_path(out, writer)
     merged.write_parquet(tmp)
     tmp.replace(out)
+    # 整分区重写后清掉旧分片，否则同一分区里新旧两份并存（重复行）。
+    for f in cur_files:
+        if f != out:
+            f.unlink(missing_ok=True)
     print(f"[DONE] 已写入 {out}")
     print(f"[WARN] 补回的 {len(recovered)} 只使用修复前最近一日的数据(估值口径近似, "
           "非当日成交), 已打标 repair_source 列")
