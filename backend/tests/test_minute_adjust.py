@@ -130,7 +130,11 @@ def test_fetch_adjust_param_gated_by_marker(tmp_path):
 
 
 def test_repository_marker_gate(tmp_path):
-    """标记未开启 → 读取原样 (旧行为逐字节不变); 开启 → 读取应用投影。"""
+    """标记未开启 → 读取原样; 开启 (分区已是原始口径) → 仍原样, 不投影。
+
+    决策 docs/decision-2026-11-13-intraday-price-basis.md: 分时价格序列对外
+    返回原始价, 读取不投影。前复权投影只由显式 `price_basis="adjusted"` 触发。
+    """
     _write_factor_table(tmp_path, [(AA, EX_DATE, EX_FACTOR)])
     raw_day = date(2026, 6, 30)
     _write_minute_partition(tmp_path, raw_day, _minute_frame(AA, raw_day, 10.0))
@@ -141,7 +145,7 @@ def test_repository_marker_gate(tmp_path):
 
     minute_adjust.mark_minute_basis_raw(tmp_path)
     adjusted = repo.get_minute(AA, raw_day)
-    assert abs(adjusted["close"][0] - 10.0 * RATIO_BEFORE) < 1e-9
+    assert abs(adjusted["close"][0] - 10.0) < 1e-12  # 已迁移: 原始价原样返回
 
     # 当日 (因子事件之后) 恒等短路
     today_day = EX_DATE
@@ -231,9 +235,12 @@ def test_migration_partial_missing_anchor_not_marked(tmp_path):
     assert stats2["converted_symbols"] == 1
     stored = pl.read_parquet(tmp_path / "kline_minute" / f"date={day2.isoformat()}" / "part.parquet")
     assert abs(stored["close"][0] - raw_price) < 1e-9
-    # 读取投影只复权一次: 除权日前 = 原始价 * 1/1.25
+    # 标记存在 = 分区已是原始口径: 读取默认不投影, 原样返回原始价
     shown = minute_adjust.apply_minute_adjustment(stored, tmp_path)
-    assert abs(shown["close"][0] - raw_price * RATIO_BEFORE) < 1e-9
+    assert abs(shown["close"][0] - raw_price) < 1e-9
+    # 显式要求前复权时才投影: 除权日前 = 原始价 * 1/1.25
+    adjusted = minute_adjust.apply_minute_adjustment(stored, tmp_path, price_basis="adjusted")
+    assert abs(adjusted["close"][0] - raw_price * RATIO_BEFORE) < 1e-9
 
 
 def test_migration_anchor_out_of_sane_range_rejected(tmp_path):
@@ -281,3 +288,202 @@ def test_migration_reads_stream_named_minute_and_daily_partitions(tmp_path):
     assert abs(stored["close"][0] - raw_price) < 1e-9
     # 换算后合并成单文件，旧的 stream 文件被清掉（同分区不混两种口径）
     assert not (minute_dir / "part-stream-0.parquet").exists()
+
+
+# ================================================================
+# v5 定性 / 修复 (plan §3–§5)
+# ================================================================
+
+def _day_rows(symbol: str, day: date, prices: list[float], start_hhmm=(9, 30)) -> list[dict]:
+    """构造连续分钟行 (逐分钟, 跳过午休), close 取 prices。"""
+    rows: list[dict] = []
+    h, m = start_hhmm
+    for price in prices:
+        rows.append({
+            "symbol": symbol, "datetime": datetime(day.year, day.month, day.day, h, m),
+            "open": price, "high": price, "low": price, "close": price,
+            "volume": 100.0, "amount": price * 100 * 100,
+        })
+        m += 1
+        if m == 60:
+            h, m = h + 1, 0
+        if (h, m) == (11, 31):
+            h, m = 13, 0
+    return rows
+
+
+def _daily(open_, high, low, close, enriched_close=None) -> dict:
+    d = {"open": open_, "high": high, "low": low, "close": close}
+    if enriched_close is not None:
+        d["enriched_close"] = enriched_close
+    return d
+
+
+def test_compute_p_after_pairs_direction_and_asof(tmp_path):
+    """P_after = total / cum(day): 事件日之后才含该事件, 事件当日不含。"""
+    _write_factor_table(tmp_path, [
+        (AA, date(2026, 6, 15), 2.0),   # 6/15 除权
+        (AA, date(2026, 7, 15), 1.5),   # 7/15 再除权
+    ])
+    df = pl.DataFrame({
+        "symbol": [AA, AA, AA, BB],
+        "datetime": [
+            datetime(2026, 6, 10, 9, 30), datetime(2026, 6, 15, 9, 30),
+            datetime(2026, 7, 20, 9, 30), datetime(2026, 6, 10, 9, 30),
+        ],
+    })
+    out = dict(
+        ((r["symbol"], r["_d"]), r["p_after"])
+        for r in minute_adjust.compute_p_after_pairs(df, tmp_path).iter_rows(named=True)
+    )
+    assert abs(out[(AA, date(2026, 6, 10))] - 3.0) < 1e-12    # 两个事件都在之后
+    assert abs(out[(AA, date(2026, 6, 15))] - 1.5) < 1e-12    # 只含 7/15
+    assert abs(out[(AA, date(2026, 7, 20))] - 1.0) < 1e-12    # 之后无事件
+    assert abs(out[(BB, date(2026, 6, 10))] - 1.0) < 1e-12    # 无事件标的恒 1
+
+
+def test_compute_p_after_pairs_no_factor_table(tmp_path):
+    df = pl.DataFrame({"symbol": [AA], "datetime": [datetime(2026, 6, 10, 9, 30)]})
+    out = minute_adjust.compute_p_after_pairs(df, tmp_path)
+    assert out.height == 1 and out["p_after"][0] == 1.0
+
+
+def test_classify_rows_three_states():
+    """R/A/U/N 四态与包络边界。"""
+    daily = _daily(100.0, 110.0, 90.0, 100.0)
+    p = 2.0
+    rows = [
+        {"close": 100.0},   # raw_ok; 100*2=200 越界 → R
+        {"close": 50.0},    # 50*2=100 raw 区间内 → A (raw_ok 也成立? 50 不在 [89.5,110.5] → A)
+        {"close": 100.0},   # R
+        {"close": 400.0},   # 两都不成立 → N
+    ]
+    labels = minute_adjust.classify_rows(rows, daily, p, eps=0.5)
+    assert labels == ["R", "A", "R", "N"]
+
+    # U: 价格在 [low, high] 内且乘 p 后仍在区间内
+    labels_u = minute_adjust.classify_rows(
+        [{"close": 100.0}], _daily(100.0, 300.0, 50.0, 100.0), 1.5, eps=0.5,
+    )
+    assert labels_u == ["U"]
+
+
+def test_classify_a_class_whole_day():
+    """整段前复权: kmean×P≈1、spread 小、n_R==0 → A。"""
+    p = 1.4
+    raw = [100.0 + i * 0.05 for i in range(240)]
+    rows = _day_rows(AA, date(2026, 1, 21), [round(x / p, 2) for x in raw])
+    daily = _daily(raw[0], max(raw) * 1.001, min(raw) * 0.999, raw[-1])
+    rec = minute_adjust.classify_symbol_day(rows, daily, p)
+    assert rec["class"] == "A"
+    assert rec["n_R"] == 0 and rec["n_changed"] == 240
+    assert abs(rec["kmean"] * p - 1.0) < 0.005
+
+
+def test_classify_a_rejects_incomplete_day():
+    """A 类要求完整交易日: 首根晚于 09:35 记 residual, 不整段乘。"""
+    p = 1.4
+    raw = [100.0 + i * 0.05 for i in range(36)]
+    rows = _day_rows(AA, date(2026, 6, 9), [round(x / p, 2) for x in raw], start_hhmm=(14, 25))
+    daily = _daily(raw[0], max(raw) * 1.001, min(raw) * 0.999, raw[-1])
+    rec = minute_adjust.classify_symbol_day(rows, daily, p)
+    assert rec["class"] is None
+    assert rec["reason"] == "a_incomplete_first_too_late"
+    fixed, summary = minute_adjust.repair_symbol_day(
+        pl.DataFrame(rows), daily, p,
+    )
+    assert summary["n_changed"] == 0
+    assert fixed["close"].to_list() == [r["close"] for r in rows]
+
+
+def test_classify_b_class_tail_suffix_and_repair():
+    """B 类: 尾盘后缀 × P, 前缀原始价不动, volume/amount 不变。"""
+    p = 1.5
+    raw = [20.0 + i * 0.01 for i in range(240)]
+    adjusted = [round(x / p, 2) for x in raw]
+    prices = raw[:236] + adjusted[236:]
+    rows = _day_rows(AA, date(2026, 7, 16), prices)
+    daily = _daily(raw[0], max(raw) * 1.001, min(raw) * 0.999, raw[-1])
+    rec = minute_adjust.classify_symbol_day(rows, daily, p)
+    assert rec["class"] == "B"
+    assert rec["boundary_idx"] == 236
+    assert rec["n_changed"] == 4
+
+    fixed, _summary = minute_adjust.repair_symbol_day(pl.DataFrame(rows), daily, p)
+    closes = fixed["close"].to_list()
+    assert abs(closes[235] - prices[235]) < 1e-12       # 边界前不动
+    assert abs(closes[236] - raw[236]) < 0.01           # 边界后 × P 回到原始 (2 位小数舍入)
+    assert abs(closes[239] - raw[239]) < 0.01
+    assert fixed["volume"].to_list() == [100.0] * 240
+    assert fixed["amount"].to_list() == [r["amount"] for r in rows]
+
+
+def test_classify_b_rejects_bad_boundary_ratio():
+    """边界比值守卫: 后缀 A 根与前一根原始价不成 1/P 关系 → 整例跳过。
+
+    "宁可漏改, 不可改坏": 边界比值守卫失败时不进入修复。
+    """
+    p = 1.5
+    # 日K 宽区间 16–24: c>16 判 R, c<16 判 A (c×1.5 落回区间)
+    daily = _daily(20.0, 24.0, 16.0, 20.0)
+    prices = [20.0] * 236 + [15.0] * 4
+    rows = _day_rows(AA, date(2026, 7, 16), prices)
+    rec = minute_adjust.classify_symbol_day(rows, daily, p)
+    assert rec["class"] is None
+    assert rec["reason"] == "b_boundary_ratio_bad"
+    fixed, summary = minute_adjust.repair_symbol_day(pl.DataFrame(rows), daily, p)
+    assert summary["n_changed"] == 0
+    assert fixed["close"].to_list() == prices
+
+
+def test_classify_c_class_auction_rows():
+    """C 类: 只改 09:30 / 13:00 两根; 其余原始价不动。"""
+    p = 1.5
+    raw = [20.0 + i * 0.01 for i in range(240)]
+    prices = list(raw)
+    prices[0] = round(raw[0] / p, 2)      # 09:30
+    prices[121] = round(raw[121] / p, 2)  # 13:00 (11:30 之后的下一根)
+    rows = _day_rows(AA, date(2026, 7, 16), prices)
+    assert rows[0]["datetime"].strftime("%H:%M") == "09:30"
+    assert rows[121]["datetime"].strftime("%H:%M") == "13:00"
+    daily = _daily(raw[0], max(raw) * 1.001, min(raw) * 0.999, raw[-1])
+    rec = minute_adjust.classify_symbol_day(rows, daily, p)
+    assert rec["class"] == "C"
+    assert rec["auction_times"] == ["09:30", "13:00"]
+    assert rec["n_changed"] == 2
+
+    fixed, _summary = minute_adjust.repair_symbol_day(pl.DataFrame(rows), daily, p)
+    closes = fixed["close"].to_list()
+    assert abs(closes[0] - raw[0]) < 0.01
+    assert abs(closes[121] - raw[121]) < 0.01
+    assert abs(closes[1] - raw[1]) < 1e-12
+
+
+def test_repair_skips_when_factor_too_small():
+    """|P-1| < 2% 无判别力 → residual, 一行不改。"""
+    rows = _day_rows(AA, date(2026, 7, 16), [10.0] * 240)
+    daily = _daily(10.0, 10.5, 9.5, 10.0)
+    rec = minute_adjust.classify_symbol_day(rows, daily, 1.01)
+    assert rec["class"] is None and rec["reason"] == "factor_too_small"
+    _fixed, summary = minute_adjust.repair_symbol_day(pl.DataFrame(rows), daily, 1.01)
+    assert summary["n_changed"] == 0
+
+
+def test_repair_requires_no_hard_hit():
+    """无 5% 硬越界根 → 不进修复 (召回门槛)。"""
+    rows = _day_rows(AA, date(2026, 7, 16), [10.0] * 240)
+    daily = _daily(10.0, 10.2, 9.8, 10.0)
+    rec = minute_adjust.classify_symbol_day(rows, daily, 1.5)
+    assert rec["class"] is None and rec["reason"] == "no_hard_hit"
+
+
+def test_factor_cross_check_rejects_mismatched_enriched():
+    """enriched 交叉校验: P 与 daily.close/enriched.close 偏差 > 0.5% → residual。"""
+    p = 1.5
+    raw = [100.0 + i * 0.05 for i in range(240)]
+    rows = _day_rows(AA, date(2026, 1, 21), [round(x / p, 2) for x in raw])
+    daily = _daily(raw[0], max(raw) * 1.001, min(raw) * 0.999, raw[-1],
+                   enriched_close=raw[-1] / 1.6)  # implied P=1.6, 与 1.5 差 6%
+    rec = minute_adjust.classify_symbol_day(rows, daily, p)
+    assert rec["class"] is None
+    assert rec["reason"] == "factor_cross_check_failed"

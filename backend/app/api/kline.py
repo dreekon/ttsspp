@@ -56,6 +56,45 @@ def _reject_over_limit(symbols: list, kind: str) -> None:
     )
 
 
+_MINUTE_PRICE_BASES = ("auto", "raw", "adjusted")
+
+
+def _apply_minute_basis(df, data_dir, asset_type: str, basis: str):
+    """按请求的 price_basis 收敛分时价格口径 (只对显式 adjusted 生效)。
+
+    - `auto` / `raw` → 原样返回: 仓库读取在 auto 下已返回原始价;
+    - `adjusted` → 仅当分区已是原始口径 (`.raw_basis` 存在) 时投影一次。
+      未迁移分区本身是"拉取时前复权", 再投影会二次复权, 故原样返回。
+    """
+    if basis != "adjusted" or df.is_empty():
+        return df
+    if not minute_adjust.minute_basis_is_raw(data_dir):
+        return df
+    return minute_adjust.apply_minute_adjustment(
+        df, data_dir, asset_type, price_basis="adjusted",
+    )
+
+
+def _minute_price_basis(value: str | None) -> str:
+    """校验并归一化分时价格基准参数。
+
+    - `auto` (缺省) → 交给 `apply_minute_adjustment` 按 `.raw_basis` 标记判定:
+      标记存在 (分区已是原始口径) → 原样返回原始价; 未迁移 → 维持旧行为。
+    - `raw` → 原样返回存储值;
+    - `adjusted` → 显式请求前复权投影 (仅对已是原始口径的分区有意义)。
+
+    注意: 涨跌幅 / 涨跌停线分母走 `_get_previous_closes` (enriched 除权参考价),
+    与这里的价格基准是两件事, 不要一起改 (docs/decision-2026-11-13-intraday-price-basis.md)。
+    """
+    basis = value.strip().lower() if isinstance(value, str) else "auto"
+    if basis not in _MINUTE_PRICE_BASES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"price_basis 仅支持 {'/'.join(_MINUTE_PRICE_BASES)} (当前 {value!r})",
+        )
+    return basis
+
+
 def _json_safe(obj):
     """把 nan/inf 换成 None, 保证 JSON 合法。
 
@@ -1069,6 +1108,8 @@ def get_minute_batch(request: Request, body: dict):
     # (本地分区由服务按间隔持续写入, 下一轮自然补全; 停牌/临停票补拉也是空, 无损)。
     # ETF 不在全量分钟 universe 内, 恒走补拉。服务不健康时回落现状补拉兜底。
     prefer_local = bool(body.get("prefer_local", False))
+    # 价格基准: 缺省 auto = 原始价 (读取不投影); 与涨跌幅分母无关。
+    basis = _minute_price_basis(body.get("price_basis"))
     if not symbols:
         return {"data": {}}
     # 同 daily-batch: 前端分块/视口化后单请求远低于此, 上限只挡异常规模 (可配置)
@@ -1219,10 +1260,7 @@ def get_minute_batch(request: Request, body: dict):
                        on_updated=qs.notify_data_updated if qs else None)
         if df_live.is_empty():
             return
-        if raw_basis:
-            df_live = minute_adjust.apply_minute_adjustment(
-                df_live, repo.store.data_dir, asset,
-            )
+        # 口径统一留到合并后的 post-filter 做一次, 避免与本地帧二次投影。
         for part in df_live.partition_by("symbol", maintain_order=True):
             live_map[part["symbol"][0]] = part.sort("datetime")
 
@@ -1267,6 +1305,16 @@ def get_minute_batch(request: Request, body: dict):
         result = {sym: sub for sym, sub in result.items() if sub.height}
     # since 过滤后已无行的 symbol 不再标记 truncated (标记与 data 键一致)
     truncated &= result.keys()
+
+    # 本地帧默认已是原始价 (仓库 auto 读取); 显式 price_basis="adjusted" 时补投影,
+    # 保证同一响应内本地/实时口径一致。auto 不在这里做, 免得对实时帧二次投影。
+    if basis == "adjusted":
+        result = {
+            sym: _apply_minute_basis(
+                sub, repo.store.data_dir, "etf" if sym in etf_set else "stock", basis,
+            )
+            for sym, sub in result.items()
+        }
 
     extra = {
         "full_minute_local": full_minute_healthy,
@@ -1366,6 +1414,9 @@ def get_minute(
     symbol: str = Query(..., description="标的代码"),
     trade_date: date | None = Query(None, alias="date", description="交易日期, 默认最新"),
     live: bool = Query(False, description="当日盘中跳过本地优先, 直接实时拉取(个股详情分时轮询用)"),
+    price_basis: str | None = Query(
+        None, description="价格基准: auto(默认, 原始价) / raw / adjusted(前复权)",
+    ),
 ):
     """读取某只股票某天的分钟 K 线。
 
@@ -1375,10 +1426,13 @@ def get_minute(
     - live=true 且当日连续竞价时段 → 跳过本地优先直接实时拉取:
       盘中分钟增量落盘的本地分区按 ≥60s 轮次更新, 90% 完整度启发式会让
       详情分时图停在上一增量轮, 与行情列表的节奏脱节
+    - price_basis 缺省 auto = 原始价 (读取不投影); 涨跌幅/涨跌停分母仍走
+      除权参考价, 不受此参数影响
     """
     repo = request.app.state.repo
     capset = request.app.state.capabilities
     raw_basis = minute_adjust.minute_basis_is_raw(repo.store.data_dir)
+    basis = _minute_price_basis(price_basis)
     asset_type = repo.resolve_asset_type(symbol)
     stock_info = _get_stock_info(repo, symbol) if asset_type == "stock" else _get_asset_info(repo, symbol, asset_type)
     stock_name = stock_info.get("name")
@@ -1410,8 +1464,7 @@ def get_minute(
             symbol, trade_date, asset_type=asset_type, capset=capset,
             raw_basis=raw_basis,
         )
-        if raw_basis:
-            df = minute_adjust.apply_minute_adjustment(df, repo.store.data_dir, asset_type)
+        df = _apply_minute_basis(df, repo.store.data_dir, asset_type, basis)
         price_limit = _get_price_limit_info(
             repo, symbol, trade_date, asset_type, stock_name,
         )
@@ -1446,10 +1499,9 @@ def get_minute(
             raw_basis=raw_basis,
         )
         if not live_df.is_empty():
-            if raw_basis:
-                live_df = minute_adjust.apply_minute_adjustment(
-                    live_df, repo.store.data_dir, asset_type,
-                )
+            live_df = _apply_minute_basis(
+                live_df, repo.store.data_dir, asset_type, basis,
+            )
             return _gzip_payload(
                 request,
                 {
@@ -1462,6 +1514,7 @@ def get_minute(
             )
 
     df = repo.get_minute(symbol, trade_date, asset_type=asset_type)
+    df = _apply_minute_basis(df, repo.store.data_dir, asset_type, basis)
 
     # 完整交易日应有 240 条分钟K；如果是今天(盘中)，期望条数按已交易分钟估算
     expected = 240
@@ -1539,10 +1592,8 @@ def get_minute(
         symbol, trade_date, asset_type=asset_type, capset=capset,
         raw_basis=raw_basis,
     )
-    if raw_basis and not live_df.is_empty():
-        live_df = minute_adjust.apply_minute_adjustment(
-            live_df, repo.store.data_dir, asset_type,
-        )
+    if not live_df.is_empty():
+        live_df = _apply_minute_basis(live_df, repo.store.data_dir, asset_type, basis)
     return _gzip_payload(
         request,
         {
