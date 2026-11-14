@@ -29,16 +29,17 @@
 > **2026-11-10 更新（日K扩展字段）**：`kline_daily_ext` / `kline_etf_daily_ext`
 > 的写入方默认改为 **AxData `daily` 宽表**（`services/axdata_daily_ext.py`），
 > 一次按日窗口取全，不再逐标的打 LGDB `日k:{code}:{ymd}`。表结构、分区名、
-> owner（`lgdb_ext_backfill`）与读取端全部不变；偏好键 `daily_ext_source`
-> 可切回 `lgdb` 回滚。2026-11-09 实测股票 5,522/5,522、ETF 2,066/2,066 键完全
-> 重合，13 个数值字段 0 差异。
+> owner（`lgdb_ext_backfill`）与读取端全部不变；2026-11-13 起 LGDB 回补分支
+> 已下线，`daily_ext_source` 仅接受 `axdata`。2026-11-09 实测股票
+> 5,522/5,522、ETF 2,066/2,066 键完全重合，13 个数值字段 0 差异。
 
 > **2026-11-10 更新（净值 / 资金流消费端）**：S10 溢价页净值默认改读 AxData
 > `fund_nav`（`services/axdata_fund_nav.py`），个股资金流面板默认改读 AxData
-> `moneyflow`（`services/axdata_moneyflow.py`）。两者都保留逐级回退：
-> 净值 `axdata → local → lgdb`，资金流 `axdata → lgdb 桥`；偏好键
-> `fund_nav_source` / `moneyflow_source` 可单独回滚。注意 AxData `acc_nav`
-> 是累计净值（元），与本地表「累计涨幅%」同名不同义，读取侧显式置空。
+> `moneyflow`（`services/axdata_moneyflow.py`）。**2026-11-13 起 LGDB 回退分支
+> 全部下线**：净值只剩 `axdata → local` 两级，资金流只剩 `axdata` 一级；
+> `fund_nav_source` 仅接受 `axdata`/`local`，`moneyflow_source` 仅接受 `axdata`。
+> 注意 AxData `acc_nav` 是累计净值（元），与本地表「累计涨幅%」同名不同义，
+> 读取侧显式置空。
 
 ## 二、一天的时间轴（谁先写谁后写）
 

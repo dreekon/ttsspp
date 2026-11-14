@@ -22,7 +22,7 @@ def test_ext_backfill_does_not_append_stage_errors():
     end = src.index("Step 2.5")
     block = src[start:end]
 
-    assert "backfill_dates" in block, "应调用 backfill_dates"
+    assert "export_day" in block, "应调用 AxData 写入方 export_day"
     assert "stage_errors.append" not in block, (
         "ext 回补失败绝不能进 stage_errors —— 否则管道抛 PipelineStageError, "
         "job 终态 failed, 用户会误以为数据没同步成"
@@ -53,20 +53,10 @@ def test_axdata_ext_uses_store_data_dir():
     )
 
 
-def test_backfill_dates_is_callable_entry():
-    """backfill_dates 必须存在且签名含 dates 参数 (供管道编程调用)。"""
-    from app.services.lgdb_daily_ext_backfill import backfill_dates
+def test_ext_backfill_has_no_lgdb_branch():
+    """LGDB 逐标的回补分支已随工具删除, 不得再被写回来。"""
+    src = inspect.getsource(daily_pipeline.run_now)
+    block = src[src.index("Step 2.4"): src.index("Step 2.5")]
 
-    sig = inspect.signature(backfill_dates)
-    assert "dates" in sig.parameters
-    assert "day_workers" in sig.parameters
-    assert "limit" in sig.parameters, "limit 用于冒烟, 管道虽不传但需保留"
-
-
-def test_backfill_dates_handles_empty_dates():
-    """空日期列表不应抛异常 (无交易日/周末场景)。"""
-    from app.services.lgdb_daily_ext_backfill import backfill_dates
-
-    r = backfill_dates([], log=lambda *a, **k: None)
-    assert r["days"] == 0
-    assert r["rows"] == 0
+    assert "lgdb_daily_ext_backfill" not in block
+    assert "backfill_dates" not in block

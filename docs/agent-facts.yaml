@@ -70,7 +70,7 @@ facts:
     value: "10.10.10.10:7899"
     probe: tcp
     verified_at: "2026-11-01"
-    note: "LGDB 读服务已迁至 NAS (10.10.10.10:7899, Linux 版 stockdb, 数据格式与 Windows 版兼容)。**原 10.10.10.15:7899 已降为备份机且常态不可用**: 同步期间停服释放 LevelDB 锁, 且编排器 stockdb_sync_v5.py 已设 STOCKDB_AUTOSTART=0 同步结束不自启 —— 故 .15 返 502/拒连属预期, 不是故障, 不要据此判读服务挂了。判断读服务只看 10.10.10.10:7899 (实测 cmd=len&t=日k 返 19981771, 与 .15 停服前一致)。代码统一走 backend/app/services/lgdb_endpoint.py, 可用环境变量 LGDB_URL 覆盖。"
+    note: "LGDB 读服务已迁至 NAS (10.10.10.10:7899, Linux 版 stockdb, 数据格式与 Windows 版兼容)。**原 10.10.10.15:7899 已降为备份机且常态不可用**: 同步期间停服释放 LevelDB 锁, 且编排器 stockdb_sync_v5.py 已设 STOCKDB_AUTOSTART=0 同步结束不自启 —— 故 .15 返 502/拒连属预期, 不是故障, 不要据此判读服务挂了。判断读服务只看 10.10.10.10:7899 (实测 cmd=len&t=日k 返 19981771, 与 .15 停服前一致)。代码侧 2026-11-14 起已无 LGDB 直连：最后 3 个 lgdb_* 模块随 AxData 迁移删除，历史日K/复权/分钟/财务一律经 AxData (127.0.0.1:8666)，ETF 实时仍走桥 3021；此处仅作读服务本体的探活事实。"
   nas.host:
     value: "10.10.10.10"
     probe: tcp_port

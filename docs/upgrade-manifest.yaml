@@ -1050,10 +1050,6 @@ new_modules:
   purpose: 09:25 竞价快照采集与核验（全市场竞价异动扫描）。
   wired_into:
   - backend/app/jobs/daily_pipeline.py
-- path: backend/app/services/backfill_minute_from_lgdb.py
-  kind: runtime
-  purpose: 历史分钟K回补：LGDB → TSP kline_minute 分区（股→手 ÷100）。
-  wired_into: []
 - path: scripts/ops/audit_index_source_parity.py
   kind: ops
   purpose: 指数日K多源对拍（fuyao / LGDB / 本地分区）。
@@ -1135,25 +1131,32 @@ new_modules:
   - backend/app/services/daily_health.py
   - backend/app/services/integrity_check.py
   - backend/app/services/data_health.py
-- path: backend/app/services/lgdb_backfill_lof_etf.py
+- path: backend/app/services/axdata_backfill_lof_etf.py
   kind: runtime
-  purpose: LOF/ETF 日K回补：维表优先分类、write_into 去污染、批量写入。
-  wired_into: []
-- path: backend/app/services/lgdb_daily_ext_backfill.py
-  kind: runtime
-  purpose: 日K扩展表回补：维表优先分类、ref_close、写入守卫。
-  wired_into: []
-- path: backend/app/services/lgdb_endpoint.py
-  kind: runtime
-  purpose: LGDB 读服务端点单一真源。
-  wired_into: []
-- path: backend/app/services/lgdb_fetch.py
-  kind: runtime
-  purpose: LGDB 空 body 退避重试的单一实现。
+  purpose: >-
+    LOF/ETF 日K 回补（AxData `daily` 按窗口查询）+ 通用写入原语 `write_into`
+    （A12 口径：白名单只过滤新行、既有列不裁、缺品守卫）。
+    2026-11-14 取代已删除的 `lgdb_backfill_lof_etf.py`。
   wired_into:
-  - backend/app/api/s10_premium.py
-  - backend/app/api/trades.py
-  - backend/app/services/s10_momentum.py
+  - scripts/ops/repair_etf_daily_missing.py
+  - scripts/ops/backfill_etf_daily_from_tdx.py
+  - backend/scripts/repair_etf_daily_pollution.py
+- path: backend/app/services/axdata_date_index.py
+  kind: runtime
+  purpose: >-
+    AxData 日期索引（date -> [ts_code]），直读 `core/table=daily/parquet/{YYYY}`
+    两个列聚合，无缓存。2026-11-14 取代已删除的 `lgdb_date_index.py`。
+  wired_into: []
+- path: backend/app/services/kline_ext_schema.py
+  kind: runtime
+  purpose: >-
+    `kline_daily_ext` / `kline_etf_daily_ext` 落盘契约：列定义 SCHEMA、股票/ETF
+    维表优先分流、write_partition（canonical owner 仍为 `lgdb_ext_backfill`）。
+    2026-11-13 从已删除的 LGDB 回补工具逐字搬出，写入方为 `axdata_daily_ext`。
+  wired_into:
+  - backend/app/services/axdata_daily_ext.py
+  - scripts/ops/audit_ext_boundary.py
+  - scripts/ops/repair_ext_boundary.py
 - path: backend/app/services/live_retention.py
   kind: runtime
   purpose: live 分区保留策略（按日裁剪 live_daily/live_enriched）。

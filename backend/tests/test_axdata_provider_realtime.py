@@ -4,7 +4,8 @@
 - `get_realtime` 500 码/批 + 并发 + 单批重试, 整轮缓存 TTL=10s + 最小轮间隔 3s;
 - `change_pct` 小数制、`volume` 手、`timestamp` 用源端快照时间;
 - 软失败: 整轮失败返回上一轮缓存 / `[]` + WARNING, **绝不抛给轮询线程**;
-- `covers_etf_realtime=True` (quote_service 据此跳过 3021 桥, 避免 ETF 重复行)。
+- `covers_etf_realtime=True` (AxData 自带 ETF/LOF 实时覆盖, quote_service 据此
+  不再需要任何跨源 ETF 补齐; 3021 桥补齐已于 2026-11-13 下线)。
 """
 from __future__ import annotations
 

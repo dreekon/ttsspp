@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""按 LGDB 权威源补回 ETF 日K 某日缺失的品种（不造数、不删行、不丢列）。
+"""按 AxData 权威源补回 ETF 日K 某日缺失的品种（不造数、不删行、不丢列）。
 
 ## 解决什么
 
@@ -10,10 +10,13 @@
 
 补数顺序按「权威优先、合成兜底」：
 
-1. LGDB 日k（权威）→ 打 `source=lgdb`
+1. AxData `daily`（权威；2026-11-14 起取代 LGDB 直连）→ 打 `source=axdata`
 2. 当日 `kline_etf_minute`（同源 gtimg 的分钟，按 O/H/L/C=首/最高/最低/末 聚合）
    → 打 `source=gtimg_agg`。这是同一天同一源的重新聚合，不是造假。
 3. 两处都没有 → **保持缺失并如实报告**，绝不拿前一天的价格冒充当天。
+
+单位：AxData `daily.vol` **已是手**，`mapping.daily_from_rows` 经 `norm_vol`
+严格校验 `vol_unit="lot"` 后透传，**不得再 ÷100**（LGDB 时代那一步随源一起删除）。
 
 ## 用法
 
@@ -24,21 +27,22 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import date
 from pathlib import Path
 
-import httpx
 import polars as pl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
 
-from app.services.lgdb_backfill_lof_etf import (  # noqa: E402
-    bare_code_to_symbol,
-    write_into,
-)
-from app.services.lgdb_endpoint import LGDB_URL  # noqa: E402
+from app.plugins.axdata.client import AxDataClient
+from app.plugins.axdata.mapping import daily_from_rows, date_to_vendor
+from app.services.axdata_backfill_lof_etf import write_into
 from app.services.table_reader import partition_parquets
 
 TABLE = "kline_etf_daily"
+# 与 `plugins.axdata.provider._DAILY_FIELDS` 一致：`vol_unit` 必须取回，
+# `norm_vol` 靠它确认「手」，缺了会按「未声明单位」返回 null。
+QUERY_FIELDS = ["ts_code", "trade_date", "open", "high", "low", "close", "vol", "amount", "vol_unit"]
 
 
 def _partition(data_dir: Path, table: str, day: str) -> list[Path]:
@@ -57,29 +61,30 @@ def _previous_day(data_dir: Path, table: str, day: str) -> tuple[str, list[str]]
     return prev.name[5:], syms
 
 
-def _fetch(client: httpx.Client, symbol: str, ymd: str) -> dict | None:
-    code = symbol.split(".")[0]
-    url = f"{LGDB_URL}/?cmd=get&t=日k:{code}:{ymd}&json=1"
-    try:
-        payload = client.get(url).json()
-    except Exception:  # noqa: BLE001
-        return None
-    if isinstance(payload, list):
-        payload = payload[0] if payload else None
-    if not payload or payload.get("close") is None:
-        return None
-    volume = payload.get("volume")
-    return {
-        "symbol": symbol,
-        "date": f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:]}",
-        "open": payload.get("open"),
-        "high": payload.get("high"),
-        "low": payload.get("low"),
-        "close": payload.get("close"),
-        # LGDB volume 是股, TSP 日K 是手
-        "volume": None if volume is None else round(volume / 100),
-        "amount": payload.get("amount"),
-    }
+def _fetch(client: AxDataClient, symbols: list[str], day: str) -> list[dict]:
+    """取 `symbols` 在 `day` 的 AxData 日K，返回 `write_into` 需要的行。
+
+    只认请求的标的：`daily_from_rows` 出来的 symbol 再与入参取交集，绝不把
+    同一天的其它标的带进 canonical（2026-10-29 事故的教训）。
+    """
+    vendor_day = date_to_vendor(date.fromisoformat(day))
+    rows: list[dict] = []
+    for page in client.query_paged(
+        "daily",
+        fields=QUERY_FIELDS,
+        filters={"ts_code": symbols},
+        start_date=vendor_day,
+        end_date=vendor_day,
+    ):
+        rows.extend(page)
+    if not rows:
+        return []
+    frame = daily_from_rows(rows, asset_type="etf").filter(
+        pl.col("symbol").is_in(symbols) & (pl.col("date").dt.strftime("%Y-%m-%d") == day)
+    )
+    if frame.is_empty():
+        return []
+    return frame.with_columns(pl.col("date").dt.strftime("%Y-%m-%d")).to_dicts()
 
 
 def _aggregate_minute(data_dir: Path, day: str, symbols: list[str]) -> list[dict]:
@@ -154,31 +159,28 @@ def main() -> int:
     if not missing:
         return 0
 
-    ymd = args.date.replace("-", "")
-    rows_lgdb = []
-    with httpx.Client(timeout=15.0, follow_redirects=True) as client:
-        for i, sym in enumerate(missing, 1):
-            row = _fetch(client, sym, ymd)
-            if row:
-                rows_lgdb.append(row)
-            if i % 20 == 0:
-                print(f"  取数 {i}/{len(missing)} 取回 {len(rows_lgdb)}", flush=True)
-    got = {r["symbol"] for r in rows_lgdb}
+    rows_axdata: list[dict] = []
+    client = AxDataClient()
+    try:
+        rows_axdata = _fetch(client, missing, args.date)
+    finally:
+        client.close()
+    got = {r["symbol"] for r in rows_axdata}
     rest = sorted(set(missing) - got)
     rows_minute = _aggregate_minute(data_dir, args.date, rest)
     got |= {r["symbol"] for r in rows_minute}
     unresolvable = sorted(set(missing) - got)
-    print(f"LGDB 权威可取回 {len(rows_lgdb)} 只；当日分钟K 可重聚合 {len(rows_minute)} 只；"
+    print(f"AxData 权威可取回 {len(rows_axdata)} 只；当日分钟K 可重聚合 {len(rows_minute)} 只；"
           f"仍缺 {len(unresolvable)} 只（源侧无数据, 不造假）")
     if unresolvable:
         print(f"  仍缺样例: {unresolvable[:10]}")
-    if not rows_lgdb and not rows_minute:
+    if not rows_axdata and not rows_minute:
         return 0
 
     report: dict = {}
     # D07 红线：gtimg 分钟聚合不得写 canonical ETF 日K。
-    # 权威 LGDB 行才进 canonical；分钟聚合只补 live 层，供盘中展示，次日由正式源覆盖。
-    for rows, source, table in ((rows_lgdb, "lgdb", args.table),
+    # 权威 AxData 行才进 canonical；分钟聚合只补 live 层，供盘中展示，次日由正式源覆盖。
+    for rows, source, table in ((rows_axdata, "axdata", args.table),
                                 (rows_minute, "gtimg_agg", f"{args.table}_live")):
         if not rows:
             continue
@@ -189,10 +191,10 @@ def main() -> int:
         )
     after = (
         len(pl.read_parquet(target, columns=["symbol"]))
-        if not args.dry_run else len(have) + len(rows_lgdb) + len(rows_minute)
+        if not args.dry_run else len(have) + len(rows_axdata) + len(rows_minute)
     )
     print(f"{'[dry-run] ' if args.dry_run else ''}canonical 写入后 {after} 行 "
-          f"(+{len(rows_lgdb)} lgdb；{len(rows_minute)} 行分钟聚合只写 live), "
+          f"(+{len(rows_axdata)} axdata；{len(rows_minute)} 行分钟聚合只写 live), "
           f"purge={report.get('purged', 0)}")
     return 0
 

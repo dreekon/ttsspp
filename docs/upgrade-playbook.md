@@ -107,7 +107,7 @@
 | 写路径 / schema | `tickflow/repository.py`、`data_providers/minute_normalizer.py` | 新增写入口是否绕过 `normalize_frame` / 品种守卫；分钟规范列必须含 `source` |
 | 分区读取 | `factors/ext_factors.py`、`services/mining_preflight.py`、`services/minute_gaps.py` | 一律走 `partition_parquets()` / `partition_has_data()`，不得退回 `d / "part.parquet"` |
 | 维表 / 数据源 | `services/index_sync.py`、`services/instrument_sync.py`、`plugins/fuyao/provider.py` | status 派生字段、ETF 复权窗口、provider 契约 |
-| LGDB 回补 | `services/lgdb_backfill_lof_etf.py`、`services/lgdb_daily_ext_backfill.py`、`api/s10_premium.py`、`api/trades.py`、`services/s10_momentum.py` | 维表优先分类、`ref_close`、空 body 退避 |
+| 数据回补（ETF 日K / 日期索引） | `services/axdata_backfill_lof_etf.py`、`services/axdata_date_index.py`、`services/kline_ext_schema.py` | 维表优先分类、`write_into` 写入纪律、AxData `vol` 已是手（**不再 ÷100**） |
 | 状态 / 覆盖率 | `services/pipeline_state.py`、`api/data.py`、`api/financials.py` | `core_ready`、ETF 覆盖审计、连续未就绪熔断、`last_unready_trading_day`、财务三态 |
 | 选股分钟层 | `services/screener.py`、`services/screener_work.py` | 只有盘中选股能 `include_live=True`；缓存签名必须覆盖 live 分区 |
 | 前端契约 | `frontend/src/lib/api.ts`、`components/data/DataIntegrityPanel.tsx` | 报告字段 `accepted/report_only/observed` |

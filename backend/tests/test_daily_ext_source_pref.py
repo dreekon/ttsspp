@@ -22,9 +22,10 @@ def test_default_is_axdata(pref_dir):
     assert preferences.get_daily_ext_source() == "axdata"
 
 
-def test_accepts_lgdb_for_rollback(pref_dir):
+def test_rejects_lgdb_after_removal(pref_dir):
+    """LGDB 回补分支已下线: 旧配置值不再合法, getter 自愈回默认 axdata。"""
     preferences.save({"daily_ext_source": "lgdb"})
-    assert preferences.get_daily_ext_source() == "lgdb"
+    assert preferences.get_daily_ext_source() == "axdata"
 
 
 def test_rejects_unknown_value_without_persisting(pref_dir):

@@ -766,11 +766,8 @@ def run_now(
     # Step 2.4: 日K扩展字段 (pre_close/pct_chg/pe_ttm/pb/total_mv…) 增量回补
     # 补 kline_daily_ext / kline_etf_daily_ext 当日分区。
     #
-    # 写入方由偏好 `daily_ext_source` 决定 (2026-11-10):
-    #   axdata —— 从 AxData `daily` 宽表按日窗口一次取全 (默认);
-    #   lgdb   —— 旧的逐标的 LGDB 回补 (保留回滚路径)。
-    # 两条路径写的是同一张表、同一个 owner, 分区形状逐字段一致
-    # (2026-11-09 实测 13 个数值列 0 差异)。
+    # 写入方只有 AxData: 从 `daily` 宽表按日窗口一次取全 (2026-11-10 起默认,
+    # 2026-11-13 起唯一合法值 —— LGDB 逐标的回补分支已随工具一起删除)。
     #
     # **刻意不进 stage_errors**(2026-10-23 用户定): 扩展字段是"锦上添花", 缺了
     # 页面/实时行情/策略主链路都照常工作(读取端只在显式传 ext_columns 时才 JOIN)。
@@ -781,17 +778,11 @@ def run_now(
     try:
         from app.services import preferences
         _ext_source = preferences.get_daily_ext_source()
-        if _ext_source == "axdata":
-            from app.services.axdata_daily_ext import export_day
-            # data_dir 在 DataStore 上, 不在 KlineRepository 上。写错会在下面的
-            # except 里被吞成「扩展字段跳过」, 看着像上游没数据 —— 加测试钉住。
-            _ext_written = export_day(today, data_dir=repo.store.data_dir)
-            ext_backfill_rows = int(sum(_ext_written.values()))
-        else:
-            from app.services.lgdb_daily_ext_backfill import backfill_dates
-            _ext_dates = [today.isoformat()]
-            _ext_res = backfill_dates(_ext_dates, day_workers=1, log=logger.info)
-            ext_backfill_rows = int(_ext_res.get("rows") or 0)
+        from app.services.axdata_daily_ext import export_day
+        # data_dir 在 DataStore 上, 不在 KlineRepository 上。写错会在下面的
+        # except 里被吞成「扩展字段跳过」, 看着像上游没数据 —— 加测试钉住。
+        _ext_written = export_day(today, data_dir=repo.store.data_dir)
+        ext_backfill_rows = int(sum(_ext_written.values()))
         if ext_backfill_rows:
             # 有效缓存键只有 daily/enriched/etf_daily/etf_enriched 等 (见 api/data._table_cache),
             # 写 "daily_ext" 会被静默跳过。ext 与 daily 同源, 清 daily 即可。

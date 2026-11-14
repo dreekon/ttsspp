@@ -24,7 +24,7 @@ import polars as pl
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "backend"))
 
-from app.services.lgdb_daily_ext_backfill import load_symbol_sets  # noqa: E402
+from app.services.kline_ext_schema import load_symbol_sets  # noqa: E402
 from app.services.table_reader import partition_parquets  # noqa: E402
 
 

@@ -10,8 +10,8 @@ from app.services import read_model
 
 def _cfg() -> CustomSourceConfig:
     return CustomSourceConfig(
-        name="lgdb",
-        display_name="LGDB",
+        name="custom",
+        display_name="Custom",
         auth=AuthConfig(),
         datasets={
             "daily": DatasetConfig(url="http://bridge/daily"),
@@ -24,7 +24,7 @@ def _cfg() -> CustomSourceConfig:
 def test_off_mode_keeps_every_url(monkeypatch):
     monkeypatch.delenv("TSP_READ_MODEL_MODE", raising=False)
     monkeypatch.delenv("TSP_READ_MODEL_URL", raising=False)
-    assert read_model.route_for("daily") == "lgdb"
+    assert read_model.route_for("daily") == "direct"
     assert read_model.route_url("daily", "http://bridge/daily") == "http://bridge/daily"
     cfg = read_model.apply_to_config(_cfg())
     assert cfg.datasets["daily"].url == "http://bridge/daily"
@@ -38,7 +38,7 @@ def test_on_mode_routes_only_market_datasets(monkeypatch):
     for dataset in ("daily", "minute", "full_minute", "adj_factor", "realtime"):
         assert read_model.route_for(dataset) == "read_model"
     for dataset in ("fund_nav", "sector", "sentiment", "lhb", "margin", "moneyflow"):
-        assert read_model.route_for(dataset) == "lgdb"
+        assert read_model.route_for(dataset) == "direct"
 
     cfg = read_model.apply_to_config(_cfg())
     assert cfg.datasets["daily"].url == "http://read-model"
@@ -50,14 +50,14 @@ def test_on_mode_routes_only_market_datasets(monkeypatch):
 def test_shadow_mode_does_not_switch(monkeypatch):
     monkeypatch.setenv("TSP_READ_MODEL_MODE", "shadow")
     monkeypatch.setenv("TSP_READ_MODEL_URL", "http://read-model")
-    assert read_model.route_for("daily") == "lgdb"
+    assert read_model.route_for("daily") == "direct"
     assert read_model.route_url("daily", "http://bridge/daily") == "http://bridge/daily"
 
 
-def test_unknown_dataset_defaults_to_lgdb(monkeypatch):
+def test_unknown_dataset_defaults_to_direct(monkeypatch):
     monkeypatch.setenv("TSP_READ_MODEL_MODE", "on")
     monkeypatch.setenv("TSP_READ_MODEL_URL", "http://read-model")
-    assert read_model.route_for("brand_new_table") == "lgdb"
+    assert read_model.route_for("brand_new_table") == "direct"
 
 
 def test_snapshot_status_missing_fresh_stale_and_late(tmp_path: Path, monkeypatch):
@@ -92,7 +92,7 @@ def test_status_exposes_boundary(monkeypatch, tmp_path: Path):
     payload = read_model.status()
     assert payload["mode"] == "on"
     assert payload["routes"]["daily"] == "read_model"
-    assert payload["routes"]["fund_nav"] == "lgdb"
+    assert payload["routes"]["fund_nav"] == "direct"
     assert payload["snapshot"]["state"] == "missing"
 
 

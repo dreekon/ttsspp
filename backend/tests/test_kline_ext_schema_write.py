@@ -1,32 +1,14 @@
-"""ext 回补的除权参考价列：股票按 pct_chg 分母算，ETF 直接用 pre_close。"""
+"""ext 落盘契约 (`app.services.kline_ext_schema`) 的写分区语义。
+
+2026-11-13 从 `lgdb_daily_ext_backfill` 逐字搬到本模块（LGDB 回补工具已删），
+这里钉住搬迁后仍然必须成立的两条口径 —— 它们决定除权日的 `ref_close` 正确性。
+"""
 
 from __future__ import annotations
 
 import polars as pl
 import pytest
-
-from app.services import lgdb_daily_ext_backfill as ext
-
-
-def test_fetch_symbol_day_computes_ref_close(monkeypatch):
-    monkeypatch.setattr(
-        ext,
-        "lgdb_vals",
-        lambda key: [
-            {
-                "date": "20261019",
-                "close": 79.21,
-                "pct_chg": -1.69,
-                "pre_close": 113.0,
-                "volume": 100,
-            }
-        ],
-    )
-
-    row = ext.fetch_symbol_day("688610", "20261019")[0]
-
-    assert row["pre_close"] == pytest.approx(113.0)   # 原始昨收
-    assert row["ref_close"] == pytest.approx(80.57, abs=0.005)  # 交易所参考价
+from app.services import kline_ext_schema as ext
 
 
 def test_write_partition_stock_keeps_pct_chg_ref_close(tmp_path):
@@ -63,3 +45,22 @@ def test_write_partition_etf_uses_pre_close_as_ref_close(tmp_path):
 
     out = pl.read_parquet(tmp_path / "kline_etf_daily_ext/date=2026-11-06/part.parquet")
     assert out["ref_close"][0] == pytest.approx(4.005)
+
+
+def test_write_partition_is_idempotent_and_dedups(tmp_path):
+    frame = pl.DataFrame(
+        {
+            "symbol": ["688610.SH"],
+            "date": ["2026-10-19"],
+            "pre_close": [113.0],
+            "pct_chg": [-1.69],
+            "source": ["lgdb"],
+        }
+    )
+    out_dir = tmp_path / "kline_daily_ext"
+    ext.write_partition(frame, out_dir, "2026-10-19")
+    ext.write_partition(frame, out_dir, "2026-10-19")
+
+    out = pl.read_parquet(out_dir / "date=2026-10-19" / "part.parquet")
+    assert out.height == 1
+    assert out.columns == list(ext.SCHEMA)

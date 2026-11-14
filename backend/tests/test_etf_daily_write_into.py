@@ -3,6 +3,9 @@
 2026-11-04 现场：`508001.SH` / `180101.SZ` 这类 REIT 在 ETF 维表和日K里都有，
 但不在 `kline_etf_daily_ext` 里；回补脚本用「ext∩维表」当白名单，既不给它们写
 新行，又把既有分区里的它们当"污染"清掉 —— 一天丢 87 只。以下用例锁死这条边界。
+
+`write_into` 与数据源无关（只做分区合并），LGDB 工具删除后随
+`axdata_backfill_lof_etf` 一起保留，运维脚本仍从这里引用。
 """
 
 from __future__ import annotations
@@ -13,7 +16,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from app.services.lgdb_backfill_lof_etf import write_into
+from app.services.axdata_backfill_lof_etf import write_into
 
 TABLE = "kline_etf_daily"
 DAY = "2026-11-04"
@@ -90,7 +93,7 @@ def test_preserves_extra_columns(tmp_path):
 
 
 def test_existing_value_wins_by_default(tmp_path):
-    """默认"既有值优先"：避免 LGDB 的 amount=0 盖掉盘中聚合的真值。"""
+    """默认"既有值优先"：避免权威源写下的 amount=0 盖掉盘中聚合的真值。"""
     part = _seed(tmp_path, ["160105.SZ"], close=1.154)
     write_into(
         tmp_path, TABLE, {DAY: _rows(["160105.SZ"], close=9.99)},
@@ -102,7 +105,7 @@ def test_existing_value_wins_by_default(tmp_path):
 
 
 def test_auth_columns_override_existing(tmp_path):
-    """列级权威：盘后权威源可以覆盖价格，但不碰 amount（LOF 的 amount LGDB 不可信）。"""
+    """列级权威：盘后权威源可以覆盖价格，但不碰 amount（LOF 的 amount 权威源不可信）。"""
     part = _seed(tmp_path, ["160105.SZ"], close=1.154)
     write_into(
         tmp_path, TABLE, {DAY: _rows(["160105.SZ"], close=1.178)},
@@ -148,12 +151,12 @@ def test_fill_columns_marks_only_new_rows(tmp_path):
     write_into(
         tmp_path, TABLE, {DAY: _rows(["508001.SH"])},
         dry_run=False, allowed=["510300.SH", "508001.SH"],
-        fill_columns={"source": "lgdb"},
+        fill_columns={"source": "axdata"},
     )
     got = pl.read_parquet(part)
     src = dict(zip(got["symbol"].to_list(), got["source"].to_list()))
     assert src["510300.SH"] == "gtimg_agg"
-    assert src["508001.SH"] == "lgdb"
+    assert src["508001.SH"] == "axdata"
 
 
 def test_keep_symbols_purges_pollution_but_keeps_table_members(tmp_path):

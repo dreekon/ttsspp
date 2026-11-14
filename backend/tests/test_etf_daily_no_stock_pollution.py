@@ -1,7 +1,7 @@
-"""`kline_etf_daily` 只能装 ETF/LOF —— 钉死 2026-10-29 污染事故的三道防线。
+"""`kline_etf_daily` 只能装 ETF/LOF —— 钉死 2026-10-29 污染事故的防线。
 
-事故经过（2026-10-29 19:47 跑 `lgdb_backfill_lof_etf.py` 时发生）
---------------------------------------------------------------------
+事故经过（2026-10-29 19:47 跑当时的 LGDB 回补脚本时发生）
+------------------------------------------------------------
 4 个分区（2026-10-20 ~ 10-23）被写进全市场股票数据，行数从 ~2100 涨到 7600+：
 
   * 5216 行普通股票（如 600519.SH 贵州茅台）；
@@ -11,12 +11,22 @@
 
   A. **后缀判定顺序错**：`f"{c}.{'SH' if c[0] in '569' else (...)}"`
      —— 920xxx 首位是 "9"，先命中 "569" 分支，北交所全被判成 `.SH`。
-  B. **标的来源只信 ext 表**：`symbols_from_ext` 把已废弃的
-     `kline_fund_daily_ext` 里 308 只误分类股票当成基金，纳入待补清单。
-  C. **LGDB 回报不校验**：`fetch_day` 取 `d[0]` 就用，没校验回报的裸码
-     是否就是请求的那只 —— 该接口会回整个市场，于是全市场帧被写进 ETF 表。
+  B. **标的来源只信 ext 表**：把已废弃的 `kline_fund_daily_ext` 里 308 只
+     误分类股票当成基金，纳入待补清单。
+  C. **回报不校验**：取回的第一行就用，没校验代码是否就是请求的那只 ——
+     接口回了整个市场，于是全市场帧被写进 ETF 表。
 
-本测试对应三道防线，全部离线（tmp_path + 假 provider），不触网、不碰 data/。
+AxData 版对应的防线（2026-11-14 切换后）
+----------------------------------------
+  A'. 后缀不再由回补脚本拼：AxData 直接返回 `ts_code`，归一唯一入口是
+      `plugins.axdata.mapping.to_symbol`（底层 `symbol_codec`）。这里用
+      `to_symbol` 钉住 920xxx → `.BJ`，防止有人再写一套前缀判定。
+  B'. 标的池**只来自 `instruments_etf` 维表**（`load_universe`），不看代码前缀、
+      不看 ext 表 —— ext 表里混入的股票连进池子的机会都没有。
+  C'. 落盘白名单 + 表域删除：`write_into` 的 `allowed` 只过滤新行，
+      `keep_symbols`（维表）才是删除域。
+
+全部离线（tmp_path + 假维表），不触网、不碰 data/。
 """
 
 from __future__ import annotations
@@ -24,104 +34,90 @@ from __future__ import annotations
 import polars as pl
 import pytest
 
-from app.services.lgdb_backfill_lof_etf import (
+from app.plugins.axdata.mapping import to_symbol
+from app.services.axdata_backfill_lof_etf import (
     SCHEMA,
-    bare_code_to_symbol,
-    symbols_from_ext,
+    load_universe,
     write_into,
 )
 
-# ── 防线 A：后缀判定 ────────────────────────────────────────────
+# ── 防线 A'：后缀判定走唯一入口 ─────────────────────────────────
 
 
 @pytest.mark.parametrize(
-    ("bare", "expected"),
+    ("vendor_code", "expected"),
     [
         # 北交所：920 段首位是 "9"，必须优先于 "569" 沪市判断
-        ("920000", "920000.BJ"),
-        ("920837", "920837.BJ"),
-        ("430047", "430047.BJ"),
-        ("830799", "830799.BJ"),
-        ("870204", "870204.BJ"),
-        ("889999", "889999.BJ"),
+        ("920000.BJ", "920000.BJ"),
+        ("920837.BJ", "920837.BJ"),
+        ("430047.BJ", "430047.BJ"),
+        ("830799.BJ", "830799.BJ"),
+        ("870204.BJ", "870204.BJ"),
         # 沪市（含 9 开头的 B 股）
-        ("600519", "600519.SH"),
-        ("688981", "688981.SH"),
-        ("510300", "510300.SH"),
-        ("501225", "501225.SH"),
-        ("900901", "900901.SH"),
+        ("600519.SH", "600519.SH"),
+        ("510300.SH", "510300.SH"),
+        ("900901.SH", "900901.SH"),
         # 深市
-        ("000001", "000001.SZ"),
-        ("159915", "159915.SZ"),
-        ("160723", "160723.SZ"),
+        ("000001.SZ", "000001.SZ"),
+        ("159915.SZ", "159915.SZ"),
     ],
 )
-def test_bare_code_to_symbol_suffix(bare: str, expected: str) -> None:
-    """裸码 → symbol：北交所后缀绝不能被 "569" 分支抢走。"""
-    assert bare_code_to_symbol(bare) == expected
+def test_axdata_ts_code_keeps_exchange_suffix(vendor_code: str, expected: str) -> None:
+    """AxData 已带交易所后缀：归一不得改写，尤其 920xxx 不能被判成 .SH。"""
+    assert to_symbol(vendor_code) == expected
 
 
 def test_beijing_suffix_wins_over_nine_prefix() -> None:
     """回归断言：920xxx 不能因首位是 9 被写成 .SH（事故本体）。"""
     for code in ("920000", "920001", "920978", "920992"):
-        assert bare_code_to_symbol(code).endswith(".BJ"), f"{code} 被判成了非 BJ"
+        assert to_symbol(code).endswith(".BJ"), f"{code} 被判成了非 BJ"
 
 
-# ── 防线 B：标的来源以 ETF 维表为准 ──────────────────────────────
+# ── 防线 B'：标的池只来自 ETF 维表 ──────────────────────────────
 
 
-def _write_ext(tmp: pl.DataFrame, data_dir, table="kline_etf_daily_ext") -> None:
-    part = data_dir / table / "date=2026-10-23"
-    part.mkdir(parents=True, exist_ok=True)
-    tmp.write_parquet(part / "part.parquet")
-
-
-def _write_etf_dim(symbols: list[str], data_dir) -> None:
+def _write_etf_dim(symbols: list[str], data_dir, asset_type: str = "etf") -> None:
     p = data_dir / "instruments_etf"
     p.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame({"symbol": symbols, "name": ["x"] * len(symbols)}).write_parquet(
-        p / "instruments_etf.parquet"
-    )
+    pl.DataFrame(
+        {"symbol": symbols, "asset_type": [asset_type] * len(symbols)}
+    ).write_parquet(p / "instruments_etf.parquet")
 
 
-def test_symbols_from_ext_drops_non_etf(tmp_path) -> None:
-    """ext 表里混入的股票必须被剔除（事故里的 308 只 920xxx）。"""
-    _write_ext(
-        pl.DataFrame({"symbol": ["510300.SH", "159915.SZ", "920000.BJ", "600519.SH"]}),
-        tmp_path,
-    )
-    _write_etf_dim(["510300.SH", "159915.SZ"], tmp_path)
+def test_load_universe_only_returns_etf_rows(tmp_path) -> None:
+    """维表里 `asset_type != "etf"` 的行一律不进标的池。"""
+    p = tmp_path / "instruments_etf"
+    p.mkdir(parents=True)
+    pl.DataFrame(
+        {
+            "symbol": ["510300.SH", "159915.SZ", "600519.SH"],
+            "asset_type": ["etf", "etf", "stock"],
+        }
+    ).write_parquet(p / "instruments_etf.parquet")
 
-    got = symbols_from_ext(tmp_path, "kline_etf_daily_ext")
-    assert got == ["159915.SZ", "510300.SH"]
-    assert "920000.BJ" not in got
-    assert "600519.SH" not in got
-
-
-def test_symbols_from_ext_empty_when_dim_missing(tmp_path) -> None:
-    """维表缺失时宁可空手而归，也不要把 ext 的可疑标的当 ETF 写库。"""
-    _write_ext(pl.DataFrame({"symbol": ["920000.BJ", "600519.SH"]}), tmp_path)
-    assert symbols_from_ext(tmp_path, "kline_etf_daily_ext") == []
+    assert load_universe(tmp_path) == ["159915.SZ", "510300.SH"]
 
 
-# ── 防线 C：write_into 白名单 + 清除既有污染 ────────────────────
+def test_load_universe_empty_when_dim_missing(tmp_path) -> None:
+    """维表缺失时直接失败 —— 静默空手会让人误以为「已经补完了」。"""
+    with pytest.raises(RuntimeError, match="维表"):
+        load_universe(tmp_path)
+
+
+def test_load_universe_rejects_empty_etf_rows(tmp_path) -> None:
+    _write_etf_dim(["600519.SH"], tmp_path, asset_type="stock")
+
+    with pytest.raises(RuntimeError, match="拒绝空跑"):
+        load_universe(tmp_path)
+
+
+# ── 防线 C'：write_into 白名单 + 清除既有污染 ────────────────────
 
 
 def _rows(symbols: list[str], day: str = "2026-10-23") -> list[dict]:
     return [
         {
-            "date": day,
             "symbol": s,
-            "open": 1.0,
-            "high": 1.0,
-            "low": 1.0,
-            "close": 1.0,
-            "volume": 1.0,
-            "amount": 1.0,
-        }
-        for s in []
-    ] or [
-        {
             "date": day,
             "open": 1.0,
             "high": 1.0,
@@ -129,7 +125,6 @@ def _rows(symbols: list[str], day: str = "2026-10-23") -> list[dict]:
             "close": 1.0,
             "volume": 1.0,
             "amount": 1.0,
-            "symbol": s,
         }
         for s in symbols
     ]

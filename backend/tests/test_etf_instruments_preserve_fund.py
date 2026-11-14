@@ -4,8 +4,8 @@
 `exchanges.get_instruments(type=etf)` 整表覆写 `instruments_etf.parquet`。
 上游只返回纯 ETF (1769 只), 不含 2026-10-23 手工并入的 383 只 LOF/REIT,
 于是覆写后 LOF 从维表消失 → `resolve_asset_type` 判成 "stock" →
-日K/分钟K 去查 kline_daily/kline_minute (LOF 不在其中) → 回退 LGDB
-拿到 2~3 天前的陈旧数据, 而 kline_etf_daily 里数据完好。
+日K/分钟K 去查 kline_daily/kline_minute (LOF 不在其中) → 拿到空数据,
+而 kline_etf_daily 里数据完好。
 
 本测试锁死修复后的契约: 无论上游返回什么, 基金码段标的都不能从维表消失。
 """
@@ -61,12 +61,6 @@ def _upstream_df() -> pl.DataFrame:
     })
 
 
-@pytest.fixture
-def no_lgdb(monkeypatch):
-    """隔离 LGDB 网络: 名称一律取不到, 走 symbol 兜底 (验证不编造名称)。"""
-    monkeypatch.setattr(index_sync, "_fetch_fund_names", lambda symbols: {})
-
-
 @pytest.fixture(autouse=True)
 def no_axdata(monkeypatch, request):
     """隔离 AxData 网络: 默认第三路来源为空。
@@ -88,7 +82,7 @@ def real_axdata():
     return None
 
 
-def test_restores_fund_symbols_from_daily_partitions(tmp_path, no_lgdb):
+def test_restores_fund_symbols_from_daily_partitions(tmp_path):
     """维表被冲掉后, 从 kline_etf_daily 分区把基金码段找回来。"""
     _write_daily_partition(tmp_path, "2026-10-23", _ETF_SYMBOLS + _FUND_SYMBOLS)
     repo = _FakeRepo(tmp_path, existing=pl.DataFrame())  # 模拟「已被冲成只剩 ETF」
@@ -100,16 +94,12 @@ def test_restores_fund_symbols_from_daily_partitions(tmp_path, no_lgdb):
     # 基金码段的 asset_type 必须是 etf, 否则 resolve_asset_type 仍判 stock
     fund_rows = out.filter(pl.col("symbol").is_in(_FUND_SYMBOLS))
     assert set(fund_rows["asset_type"].to_list()) == {"etf"}
-    # name 是必需列; LGDB 取不到时回退 symbol, 不能是 null
+    # name 是必需列; 名称取不到时回退 symbol, 不能是 null
     assert fund_rows["name"].null_count() == 0
 
 
 def test_keeps_names_from_existing_dim_table(tmp_path, monkeypatch):
-    """现有维表里的中文名优先沿用, 不去 LGDB 重复拉。"""
-    monkeypatch.setattr(
-        index_sync, "_fetch_fund_names",
-        lambda symbols: pytest.fail("现有维表已有名称, 不应再拉 LGDB"),
-    )
+    """现有维表里的中文名优先沿用, 不重复拉。"""
     _write_daily_partition(tmp_path, "2026-10-23", _FUND_SYMBOLS)
     existing = pl.DataFrame({
         "symbol": _FUND_SYMBOLS,
@@ -126,23 +116,19 @@ def test_keeps_names_from_existing_dim_table(tmp_path, monkeypatch):
     assert names["180101.SZ"] == "博时蛇口产园REIT"
 
 
-def test_lgdb_names_used_when_missing(tmp_path, monkeypatch):
-    """维表没有名称时从 LGDB 取; 取到的写进去, 取不到的回退 symbol。"""
-    monkeypatch.setattr(
-        index_sync, "_fetch_fund_names",
-        lambda symbols: {s: f"名称-{s}" for s in symbols if s != "508000.SH"},
-    )
+def test_missing_names_fall_back_to_symbol(tmp_path):
+    """维表与 AxData 都没有名称时回退 symbol, 不编造名称。"""
     _write_daily_partition(tmp_path, "2026-10-23", _FUND_SYMBOLS)
     repo = _FakeRepo(tmp_path)
 
     out = index_sync._preserve_fund_instruments(repo, _upstream_df())
     names = dict(zip(out["symbol"].to_list(), out["name"].to_list(), strict=False))
 
-    assert names["501225.SH"] == "名称-501225.SH"
-    assert names["508000.SH"] == "508000.SH"  # 取不到 → symbol 兜底, 不编造
+    assert names["501225.SH"] == "501225.SH"
+    assert names["508000.SH"] == "508000.SH"
 
 
-def test_no_fund_symbols_is_noop(tmp_path, no_lgdb):
+def test_no_fund_symbols_is_noop(tmp_path):
     """日K 分区和维表都没有基金码段时, 原样返回上游列表。"""
     _write_daily_partition(tmp_path, "2026-10-23", _ETF_SYMBOLS)
     repo = _FakeRepo(tmp_path)
@@ -154,7 +140,7 @@ def test_no_fund_symbols_is_noop(tmp_path, no_lgdb):
     assert set(out["symbol"].to_list()) == set(_ETF_SYMBOLS)
 
 
-def test_sync_etf_instruments_preserves_fund(tmp_path, monkeypatch, no_lgdb):
+def test_sync_etf_instruments_preserves_fund(tmp_path, monkeypatch):
     """端到端: sync_etf_instruments 落盘的维表里基金码段必须还在。"""
     _write_daily_partition(tmp_path, "2026-10-23", _ETF_SYMBOLS + _FUND_SYMBOLS)
     repo = _FakeRepo(tmp_path)
@@ -184,7 +170,7 @@ def test_empty_upstream_returns_unchanged(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_restores_fund_symbols_from_axdata(tmp_path, no_lgdb, monkeypatch):
+def test_restores_fund_symbols_from_axdata(tmp_path, monkeypatch):
     """维表与日K分区都没有, 但 AxData 维表有时, 必须补回。"""
     monkeypatch.setattr(
         index_sync,
@@ -204,14 +190,10 @@ def test_restores_fund_symbols_from_axdata(tmp_path, no_lgdb, monkeypatch):
     assert names["164902.SZ"] == "交银添利LOF"
 
 
-def test_axdata_names_skip_lgdb_lookup(tmp_path, monkeypatch):
-    """AxData 已给名称时不再打 LGDB。"""
+def test_axdata_names_used_when_dim_missing(tmp_path, monkeypatch):
+    """AxData 维表给了名称时直接采用。"""
     monkeypatch.setattr(
         index_sync, "_fund_symbols_from_axdata", lambda: {"164606.SZ": "信用增利LOF"},
-    )
-    monkeypatch.setattr(
-        index_sync, "_fetch_fund_names",
-        lambda symbols: pytest.fail("AxData 已有名称, 不应再拉 LGDB"),
     )
     repo = _FakeRepo(tmp_path, existing=pl.DataFrame())
 
@@ -221,7 +203,7 @@ def test_axdata_names_skip_lgdb_lookup(tmp_path, monkeypatch):
     assert names["164606.SZ"] == "信用增利LOF"
 
 
-def test_existing_dim_name_wins_over_axdata(tmp_path, no_lgdb, monkeypatch):
+def test_existing_dim_name_wins_over_axdata(tmp_path, monkeypatch):
     """名称优先级: 现有维表 > AxData (维表里是人工校对过的中文名)。"""
     monkeypatch.setattr(
         index_sync, "_fund_symbols_from_axdata", lambda: {"164606.SZ": "AxData名"},

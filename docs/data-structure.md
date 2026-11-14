@@ -17,7 +17,7 @@
 | 股票日K / 复权 / 财务 | fuyao dump | 全市场 | |
 | 分钟K / 全量分钟 | gtimg 盘中 + LGDB 盘后 | 沪深 5216 只 | 北交所 352 只只有 buffer 合成，无官方 OHLC |
 | **ETF 日K（日常增量）** | **axdata**（`daily` 表，本地 `127.0.0.1:8666`；**内容是 LGDB 日k 的副本**） | 随日更写入 canonical；**LGDB 对 508/180 自 2026-10-08 断供**，见下方专节 | TSP 侧 `daily_data_provider` 只有 axdata 一个；但 axdata 只直连 LGDB `.15:7899` 复制，**不是独立数据源**。不复权原始价，volume=手、amount=元 |
-| **ETF 日K（历史底仓）** | **LGDB 回补**（`services/lgdb_backfill_lof_etf.py`，10 月前一次性） | 2005-02-23 起，5264 分区，1699 只 | 脚本写入，**不走 provider 路由**；写的是 2026-10 之前的历史，不是当前增量来源 |
+| **ETF 日K（历史底仓）** | **AxData 回补**（`services/axdata_backfill_lof_etf.py`，2026-11-14 起；10 月前那批历史由已删除的 LGDB 脚本写入） | 2005-02-23 起，5264 分区，1699 只 | 脚本写入，**不走 provider 路由**；写的是 2026-10 之前的历史，不是当前增量来源 |
 | **ETF 日K（当日盘中）** | **gtimg 分钟聚合** | 当日写 `*_live`，日更后由 `_promote_live_only_rows` 并入 canonical | 见下方「当日盘中」段 |
 | **涨停/跌停/炸板明细** | **eltdx**（通达信），经网关 `127.0.0.1:8775/limit-board` | 2016 起全市场 | 表 `data/ext_data/ext_limit_board/`。含涨停原因、封单额、连板高度、炸板次数。**TSP 其它源都没有**（fuyao/TickFlow/LGDB 均无） |
 | **市场情绪（涨跌家数 + 最热概念）** | **eltdx**，经网关 `127.0.0.1:8775/market-mood` | **2019-10-28 起** | 表 `data/ext_data/ext_market_mood/`。边界日之前通达信无此汇总，网关返 404 |
@@ -55,7 +55,9 @@
 | volume 口径 | 按「手」解释 vwap 落在 close ±5%：**1699/1699 = 100%**；按「股」：0/1699 | 符合 LGDB 回补的 `round(股/100)` |
 | 标的数增长 | 2005 年 1 只 → 2014 年 61 → 2020 年 228 → 2026 年 1699 | 随 ETF 上市增长，典型历史回补特征 |
 
-**真实来源**：`services/lgdb_backfill_lof_etf.py` 一次性回补（`--what etf`）。这是**脚本写入**，不走日常 `daily_data_provider` 路由 —— 所以看 `daily_data_provider=fuyao` 无法推出 ETF 日K 的来源，必须查数据本身。
+**真实来源**：历史上那批历史底仓由已删除的 LGDB 回补脚本一次性写入（`--what etf`），
+2026-11-14 起同类回补改由 `services/axdata_backfill_lof_etf.py` 从 AxData `daily` 取数。
+两者都是**脚本写入**，不走日常 `daily_data_provider` 路由 —— 所以看 `daily_data_provider=fuyao` 无法推出 ETF 日K 的来源，必须查数据本身。
 
 **当日盘中 ETF 日K（2026-10-23 已补，2026-11-07 改 live）**：由 `services/intraday_persist.py`
 在分钟落盘后聚合（`_aggregate_minute_to_daily` → `append_live_daily_asset("etf", …)` +
@@ -146,7 +148,9 @@ ETF 分钟K 齐全（86/86），可由分钟聚合回补；`10-08 ~ 10-13`（320
 降到备份机并已停服：`stockdb-service` 计划任务已删，`.15` 只负责下载与快照。
 所以 **`.15:7899` 返 502/拒连属预期，不是故障，也不要试图启它**。
 
-代码统一走 `backend/app/services/lgdb_endpoint.py`（可用环境变量 `LGDB_URL` 覆盖）。
+代码侧 2026-11-14 起已无 LGDB 直连：`services/lgdb_endpoint.py` 等最后 3 个模块
+随 AxData 迁移删除。本节描述的是**读服务本身**的部署事实（`docs/agent-facts.yaml`
+的 `lgdb.endpoint` 是真源）；TSP 运行时不再调用它。
 `docs/agent-facts.yaml` 的 `lgdb.endpoint` 是这一事实的真源。
 
 ### 查询语法
@@ -282,7 +286,7 @@ curl -s "http://10.10.10.10:3021/realtime?symbols=510300.SH,501225.SH"
 | `同花顺大单` | 同花顺采集 | ❌ 缺 |
 | `同花顺自选` | 同花顺采集 | ❌ 缺 |
 | `同花顺行业资金流` | 同花顺采集 | ❌ 缺 |
-| `资金流水` | 用户交易记录 | ✅ `data/user_trades/` 读侧主源；LGDB 侧主键 `(date,seq)` 双写备份 |
+| `资金流水` | 用户交易记录 | ✅ `data/user_trades/`（唯一来源；个人账目不进行情数据平台） |
 
 ---
 
@@ -399,8 +403,7 @@ data/
 | :--- | :--- | :--- |
 | `scripts/trading/scripts/import_trades.py` | 同花顺「查询 → 历史成交」导出流水导入 | backend venv |
 | `scripts/trading/scripts/s10_live_signal.py` | S10 动量实盘信号 | backend venv |
-| `scripts/trading/scripts/lgdb_backfill_lof_etf.py` | ETF/LOF 日K 历史回补（写 `kline_etf_daily`） | backend venv |
-| `scripts/trading/scripts/lgdb_backfill_lof_minute.py` | ETF/LOF 分钟K 回补 | backend venv |
+| `backend/app/services/axdata_backfill_lof_etf.py`（`python -m app.services.axdata_backfill_lof_etf`） | ETF/LOF 日K 回补（写 `kline_etf_daily`），从 AxData `daily` 取数 | backend venv |
 | `scripts/trading/scripts/build_news_count.py` | 新闻热度聚合 | **`scripts/trading/.venv/bin/python3`**（venv 内无该依赖） |
 | `scripts/trading/scripts/import_news_to_ext.py` | 新闻写入 ext 表 | trading venv |
 | `scripts/trading/scripts/collect_etf_adj_factor.py` | ~~ETF 复权因子采集（LGDB 方案 B）~~ **已弃用**：LGDB 源已下线，功能由 `app.services.etf_adj_factor_derive` 接管（读本地 axdata 数据，不依赖外部源）。脚本保留仅供回滚 | 原 trading venv（缺 pydantic_settings，11-07 起写盘即崩） |
@@ -409,7 +412,7 @@ data/
 
 ### 4.2 `kline_etf_daily` 曾被股票数据污染（2026-11-02 发现并已修复）
 
-**事故**：2026-10-29 19:47 跑 `lgdb_backfill_lof_etf.py` 时，4 个分区被写进全市场股票数据，行数从 ~2100 涨到 7600+：
+**事故**：2026-10-29 19:47 跑当时的 LGDB 回补脚本（已于 2026-11-14 删除）时，4 个分区被写进全市场股票数据，行数从 ~2100 涨到 7600+：
 
 | 分区 | 修复前行数 | 其中 ETF | 其中股票 | 其中 `920xxx.SH` | 修复后 |
 | :--- | :-: | :-: | :-: | :-: | :-: |
@@ -652,8 +655,9 @@ curl -s -X POST -b "tf_session=$SID" \
 
 - 读：`app/api/s10_premium.py::_load_navs()` —— 2026-11-10 起按偏好
   `fund_nav_source` 分派，默认 **AxData `fund_nav` 表**
-  （`services/axdata_fund_nav.py`），为空再回退本地 `data/fund_nav/part.parquet`，
-  最后回退 LGDB。进程内缓存 600s（净值日内不变）。
+  （`services/axdata_fund_nav.py`），为空再回退本地 `data/fund_nav/part.parquet`。
+  2026-11-13 起 LGDB `基金净值` 直连已下线，不再是合法取值。
+  进程内缓存 600s（净值日内不变）。
   - AxData 侧 `acc_nav` 是**累计净值（元）**，与本表「累计净值涨幅%」同名不同义，
     TSP 读取时显式置空，不透传。
   - AxData 查询层日期为 `YYYYMMDD`，TSP 侧必须归一成 `YYYY-MM-DD` 再判新鲜度。

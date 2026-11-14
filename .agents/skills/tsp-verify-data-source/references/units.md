@@ -12,9 +12,11 @@
 | `total_share`/`float_share` | 错（股本停在除权时点）；但 `total_mv`/`float_mv` 可信 | 算 `total_mv/total_share/close`，恒不等于 1 即股本没更新 |
 
 **换算函数不统一，别照抄相邻文件**：`plugins/fuyao/provider.py`、`plugins/tdxquant/provider.py`
-用 `math.floor(股/100)`，而 `services/lgdb_minute_backfill.py`、`lgdb_daily_ohlcv_backfill.py`、
-`lgdb_daily_ext_backfill.py`、`lgdb_backfill_lof_etf.py` 用 `round(股/100)`。
+用 `math.floor(股/100)`，而历史上那批 LGDB 回补脚本用 `round(股/100)`
+（**全部已删除**：2026-11-13 删 4 个，2026-11-14 删最后 3 个）。
 整百股等价，非整百股差 1 手 —— 改回补代码前先看目标文件用的是哪个。
+**AxData 侧不换算**：`daily.vol` 已是手，`mapping.norm_vol` 只放行
+`vol_unit="lot"`，再 ÷100 就是错。
 
 ```bash
 # 验单位：桥 vs 本地同日同标的

@@ -300,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     if backup:
         print(f"已备份到 {backup}")
 
-    from app.services.lgdb_backfill_lof_etf import write_into
+    from app.services.axdata_backfill_lof_etf import write_into
 
     written = write_into(
         args.data_dir,

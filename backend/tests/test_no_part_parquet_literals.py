@@ -35,7 +35,7 @@
 | `app/tickflow/repository.py` | `partition_parquets` 定义处；写路径本来就要拼 `part.parquet` | 不退出 |
 | `app/services/table_reader.py` | 读路径收敛的实现处 | 不退出 |
 | `app/plugins/**` | 插件自带写路径，且不 import `app.services` | 插件改走 read_table 后 |
-| `app/services/lgdb_*` | 一次性回补脚本，按旧布局直写 | 回补脚本迁到 `scripts/ops/` 后 |
+| `app/services/kline_ext_schema.py` | `lgdb_daily_ext_backfill` 的继任者（2026-11-13 逐字搬运），沿用它原有的 `lgdb_` 前缀豁免 | 该模块迁到 `scripts/ops/` 或改用 `partition_parquets` 后 |
 | `app/indicators/pipeline.py` | 指标管道写 enriched 分区 | 写路径，不退出 |
 
 ## `scripts/ops/` 也已纳入扫描（2026-11-13）
@@ -70,7 +70,7 @@ WHITELIST_PREFIXES = (
     "tickflow/repository.py",
     "services/table_reader.py",
     "plugins/",
-    "services/lgdb_",
+    "services/kline_ext_schema.py",
     "indicators/pipeline.py",
 )
 

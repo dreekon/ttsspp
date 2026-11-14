@@ -59,7 +59,7 @@
 | `auction_snapshot` / `auction_benchmark` | 早盘采集 | `api/abnormal.py` | 异常波动页 | A |
 | `screener_results` | — | `api/data.py:732`（仅统计/清理） | **空目录，无业务读方** | D |
 | `backtest_results` | `services/backtest.py:396` | `api/data.py:732`（仅统计/清理） | **当前 0 文件；回测结果走 job_store/前端会话** | D |
-| `user_trades` | 手动导入 | `api/trades.py` | Trades 页 | A |
+| `user_trades` | 手动导入（同花顺历史成交） | `api/trades.py` | Trades 页 | A |
 | `strategies` | 用户保存 / 种子 | `api/strategy.py`、`api/screener.py`、`api/lab.py`、`api/mining.py` | 策略构建、选股、回测 | A |
 | `research` | 因子挖掘 | `api/mining.py`、`api/screener.py`、`api/strategy.py` | 因子研究、候选 | A |
 | `paper` | 模拟盘服务 | `api/paper.py`、`api/strategy.py`、`api/monitor_rules.py` | 模拟盘页 | A |

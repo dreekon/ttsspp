@@ -218,7 +218,7 @@ backend/.venv/bin/python scripts/ops/recompute_etf_enriched.py --dates 2026-10-0
 ### 7.1 补齐 `kline_etf_daily_ext`（2026-11-12 新增，之前漏了）
 
 `kline_etf_enriched` 只是行情聚合，**不含 ext 字段**。ext 是另一张表、另一个写入方
-（`axdata_daily_ext.export_day` 或 `lgdb_daily_ext_backfill`），补完日K 不会自动补它。
+（`axdata_daily_ext.export_day`），补完日K 不会自动补它。
 
 补完日K 后必须核对键重合：
 

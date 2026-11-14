@@ -73,7 +73,7 @@ TSP 当前接入了 **5 个数据源** + **1 个外部候选**。下表是「**�
 | 股票实时价 | fuyao | TickFlow(付费) | fuyao 盘中只推活跃股，中小盘靠盘后 dump 补 |
 | **ETF 实时价** | **gtimg（经桥）** | — | `quote_service._fetch_etf_realtime_via_bridge()`，桥 v1.3.0 起主源即 gtimg |
 | 股票日K | fuyao | LGDB | fuyao 给复权价；LGDB 给**不复权**原价 |
-| ETF 日K | **LGDB 回补脚本** | — | 2005 起，`services/lgdb_backfill_lof_etf.py` |
+| ETF 日K | **AxData 回补脚本** | — | 2005 起，`services/axdata_backfill_lof_etf.py`（2026-11-14 起取代 LGDB 直连） |
 | 指数日K | fuyao | gtimg | |
 | 分钟K | LGDB 盘后 | gtimg 盘中 | **同一天两个源分工不同时段** |
 | 五档盘口 | **未接入** | eltdx / tdxquant | `data/depth5/` 是空目录 |
@@ -82,7 +82,7 @@ TSP 当前接入了 **5 个数据源** + **1 个外部候选**。下表是「**�
 
 | 需求 | 首选 | 存放位置 | 备注 |
 | :--- | :--- | :--- | :--- |
-| PE/PB/市值 | **LGDB 日k 表** | `kline_daily_ext` | 已每日自动写入（`lgdb_daily_ext_backfill.py`） |
+| PE/PB/市值 | **AxData `daily` 宽表** | `kline_daily_ext` | 已每日自动写入（`axdata_daily_ext.export_day`，契约在 `kline_ext_schema.py`） |
 | 换手率/振幅/量比 | 同上 | `kline_daily_ext` | |
 | ST 标记 | 同上 | `kline_daily_ext.is_st` | |
 | **资金流 5 档** | **LGDB 资金流表** | ❌ 未落盘 | `data/moneyflow/` 不存在 |

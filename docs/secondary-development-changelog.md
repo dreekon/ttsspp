@@ -4108,3 +4108,339 @@ fixture 里用 `monkeypatch.setattr(service, "_process_full_market_records", ...
 **`glob("date=*")` 数天数**：空壳目录会被当成一天。这类在 `jobs/daily_pipeline.py`
 （9 处）、`services/extend_history.py`、`api/kline.py` 等约 21 个文件里还有。
 它不会读到错数据，只会让「已同步天数」偏大，优先级低于本次，留待阶段 3 一并处理。
+
+## 56. 运行时去掉 LGDB 回退分支（2026-11-13）
+
+### 56.1 为什么改
+
+AxData 已是唯一数据平台（`preferences.json` 中 7 项路由全部为 `axdata`），
+LGDB 回退分支只会在 AxData 抖动时把**陈旧/不同源**的数据混进结果，属于
+「静默换用错误数据」的风险面，而不是可用性保障。用户决策：fuyao 不动，
+TSP 运行时里的 LGDB 依赖全部改走 AxData，回退分支直接删除。
+
+### 56.2 改了什么（只删回退分支，不新增逻辑）
+
+| 文件 | 改动 | 净行数（删 / 增） |
+| :--- | :--- | ---: |
+| `backend/app/api/s10_premium.py` | 删 `_load_navs_lgdb` / `_lgdb_keys` / `_lgdb_get` / `_lgdb_latest_row` / `_lgdb_latest_daily`；删 LOF 现价兜底、名称回填、昨收回填三段 LGDB 日K 逻辑；净值只留 `axdata → local`。池配置 `available_etfs` 改由 AxData `fund_nav` 近 30 日代码清单提供（`_nav_codes_axdata`，与净值同 600s 缓存）。 | −115（−170 / +55） |
+| `backend/app/services/s10_momentum.py` | 删 `_fetch_rows`（LGDB `日k:<code>:*`）与其进程内缓存；`compute()` 本地取不到时直接 `basis=unavailable`，`basis` 取值收敛为 `local_daily` / `local_daily+realtime` / `unavailable`。 | −37（−60 / +23） |
+| `backend/app/services/index_sync.py` | 删 `_fetch_fund_names` / `_recent_trading_days`（LGDB 日K 取基金名称）与 `_LGDB_URL` 导入；基金码段名称优先级变为「现有维表 > AxData 维表 > symbol 兜底」。 | −84（−93 / +9） |
+| `backend/app/services/quote_service.py` | 删 `_fetch_etf_realtime_via_bridge`（3021 桥 ETF 补齐）；`covers_etf_realtime` 仍保留为 provider 能力声明（AxData=True），未声明的源本轮 ETF 只来自自身。 | −68（−72 / +4） |
+| `backend/app/services/read_model.py` | 路由值 `"lgdb"` → `"direct"`（语义是「源直连」，不再暗示 LGDB）。 | ±0（−6 / +6） |
+| `backend/app/services/preferences.py` | `DAILY_EXT_SOURCES=("axdata",)`、`FUND_NAV_SOURCES=("axdata","local")`、`MONEYFLOW_SOURCES=("axdata",)`。旧值 `lgdb` 由 getter 自愈回默认；`save()` 本身不做白名单校验（只合并写入），所以旧值可能仍留在 `preferences.json` 里，但已不再被任何读取路径接受。 | ±0（−13 / +13） |
+| `backend/app/api/moneyflow.py` | 删桥 `/moneyflow` 回退与 `BRIDGE_URL`；只读 AxData。 | −17（−23 / +6） |
+
+### 56.3 明确不动
+
+- ~~`backend/app/api/trades.py` —— 资金流水是 TSP 私有交易记录，AxData 无对应表，
+  继续走 LGDB `资金流水` 表。~~ **2026-11-13 当日改判，见 §57**：私有账目留在
+  TSP 本地，不进行情数据平台，读侧直接读 `data/user_trades/part.parquet`。
+- 17 个 `lgdb_*.py` 回补/运维工具 —— 不属于运行时，删除是另一阶段的事。
+- `services/lgdb_endpoint.py` / `services/lgdb_fetch.py` —— 仍被 `trades.py`
+  与回补工具依赖。
+- `data/data_sources/lgdb.yaml` —— 自定义源配置仍在，只是运行时不再引用它。
+
+### 56.4 降级语义（删回退后的 fail-closed 行为）
+
+| 场景 | 现在 |
+| :--- | :--- |
+| AxData `fund_nav` 空/失败 | 回退本地 `data/fund_nav/part.parquet`；两者都空 → 每只 `status=no_data` / `stale`，不伪造净值 |
+| 本地 `kline_etf_daily` 缺该标的/停更/末尾缺日 | 动量 `basis=unavailable`，`slope/rank=null`；**不再跨源补数** |
+| AxData `moneyflow` 失败 | 返回空行 + `error` 字段，面板显示空，不换源 |
+| 未声明 `covers_etf_realtime` 的实时源 | 该源本轮只有股票，ETF 当日日K 等盘后聚合 |
+
+### 56.5 验证（2026-11-13 实测）
+
+- 全量后端测试：`5560 passed, 8 skipped, 4 xfailed`，0 failed / 0 error（339.46s）。
+  基线为 `5561 passed, 8 skipped, 4 xfailed` + 9 个既有 collection error；收集项
+  5573 → 5572，差额 −1 即 §56.6 里从 `CONSUMERS` 移除的 `index_sync` 参数化用例。
+  既有 9 个 collection error 本轮未复现（它们来自未跟踪的 minute-basis-v5 脚本/
+  测试，与本次改动无关，本次未动）。
+- 功能验证（本机 AxData 8666 + 真实 `data/`，走真实启动路径 `refresh_cache()`）：
+  - `s10_momentum.compute()` 池内 10 只全部 `basis=local_daily`，`kline_date=2026-11-13`，
+    候选池 513290(rank1)/588000(rank2)；
+  - `s10_premium` 端点：`count=10`，10 只全部有名称/现价/昨收/净值/溢价/涨跌幅，
+    `nav_date` 2026-11-11/12，`warn_count=1`（501225 溢价 29.39% → `strong`）；
+  - `_load_navs()` 10 只，`src=axdata:eastmoney`；
+  - `_nav_codes_axdata()` 返回 2153 只（30 日窗口 4.3 万行，未撞 10 万行单页上限）；
+  - `axdata_moneyflow.load_daily("600519.SH", days=5)` 正常返回 5 行。
+- `ruff check`：改动文件 18 条告警，HEAD 为 23 条（只减不增）。
+- `scripts/ops/upgrade_surface.py`：`OK: 所有官方文件改动都已登记`。
+
+### 56.6 测试改动
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `tests/test_fund_nav_source_pref.py` | 回退顺序从四级改为两级；新增「两条都空 → 空表」与 `lgdb` 旧值自愈用例 |
+| `tests/test_daily_ext_source_pref.py` | `lgdb` 从「可回滚」改为「不再合法」 |
+| `tests/test_s10_momentum.py` | 去掉 LGDB 路径用例；`_rows` 改为本地表形态；新增固定序列斜率数值断言与「无 repo → unavailable」 |
+| `tests/test_etf_instruments_preserve_fund.py` | 删 `no_lgdb` fixture 与全部 `_fetch_fund_names` 补丁；`test_lgdb_names_used_when_missing` → `test_missing_names_fall_back_to_symbol`（名称缺失回退 symbol）；`test_axdata_names_skip_lgdb_lookup` → `test_axdata_names_used_when_dim_missing`。用例数不变（11）。 |
+| `tests/test_read_model.py` | 路由值断言 `lgdb` → `direct` |
+| `tests/test_lgdb_endpoint_single_source.py` | `index_sync` 移出 LGDB 端点消费者清单 |
+
+### 56.7 回滚
+
+代码级回滚（`git revert` 本次提交）是唯一路径 —— 偏好开关已随分支一起删除，
+**不再有 `fund_nav_source=lgdb` / `moneyflow_source=lgdb` 这类运行时回滚开关**。
+若只是要临时避开 AxData，可把 `fund_nav_source` 设为 `local`（净值仍有本地表）。
+
+## 57. 交易流水彻底脱离 LGDB：读本地 parquet，写本地 parquet（2026-11-13）
+
+### 57.1 为什么改
+
+用户决策：TSP 运行时彻底去掉 LGDB 依赖。行情数据走 AxData；**个人交易流水属于
+私有账目，不是行情数据，不进 AxData**，留在 TSP 本地。
+
+改前状态是「本地 parquet 主源 + LGDB 回退」的混合架构（§56.3 原本把它列为不动项）：
+本地文件一旦缺失或读坏，`/api/trades` 会静默回退到全库前缀扫描（45~75s，且 18:00
+同步期必然不可用），既慢又让「数据从哪来」变得不可判定。导入脚本也仍在双写 LGDB。
+
+### 57.2 改了什么
+
+| 文件 | 改动 | 净行数（删 / 增） |
+| :--- | :--- | ---: |
+| `backend/app/api/trades.py` | 删 LGDB 回退链路：`_load_all_lgdb` / `_lgdb_keys` / `_lgdb_get` / `_parse_key` / `_TABLE`，以及 `httpx`、`app.services.lgdb_fetch` 导入；`_load_all` 收敛为 `_load_local`。路径由模块常量改为 `_local_parquet()`，跟随 `settings.data_dir`（支持 `DATA_DIR` 覆盖，与桌面版/Docker 一致）。列表空态文案去掉 LGDB 字样。**API 参数与返回结构未变。** | −83（−95 / +12） |
+| `scripts/trading/scripts/import_trades.py` | 删 `write_lgdb` 与其调用；导入目标只有本地 parquet。保留 Excel 解析、`(date,seq)` 去重、tmp + `replace` 原子替换；删掉因此不再需要的 `sys.path` 注入与 `os`/`sys` 导入。 | −23（−28 / +5） |
+| `frontend/src/pages/Trades.tsx`、`lib/api.ts`、`lib/queryKeys.ts` | 注释与页面副标题的「LGDB 资金流水」改为本地流水（纯文案，无逻辑/契约变化）。 | ±0 |
+| `docs/data-structure.md`、`docs/data-consumption-map.md` | `资金流水` 行改为「`data/user_trades/` 唯一来源」。 | ±0 |
+| `backend/tests/test_trades_api.py`（新增） | 钉住 API 契约（字段集合/倒序/total 与 limit 语义/各过滤参数）、本地缺失时 fail-closed（空列表 + `error`，不回退）、health 口径、导入幂等与「不丢表里已有其它流水」。 | +190 |
+
+### 57.3 降级语义
+
+| 场景 | 现在 |
+| :--- | :--- |
+| `data/user_trades/part.parquet` 不存在 | 列表返回 `{"items": [], "total": 0, "error": "本地交易流水表为空或不可用"}`；health `ok=false, source=none` 并提示跑 `import_trades.py`。**不回退任何远端源。** |
+| parquet 损坏/读取异常 | 同上（WARNING 日志带异常原因） |
+| 导入写盘中途失败 | 写 `.parquet.tmp` 后 `replace`；失败时旧文件保持不变，读侧不会读到半个文件 |
+| 重复导入同一份导出 | `unique(subset=["date","seq"], keep="last")` 整表重写，行数不变；`updated_at` 会刷新为本次导入时间 |
+
+### 57.4 验证（2026-11-13 实测）
+
+- `grep -n "lgdb\|LGDB\|httpx" backend/app/api/trades.py` → 零命中；
+  `scripts/trading/scripts/import_trades.py` 同样零命中。
+- 真实数据前后对比（重启服务后走真实 HTTP，883 行全量）：
+  `/api/trades?limit=5000` 改动前快照与改动后响应 **`items` 完全相等**
+  （`a['items'] == b['items']` → `True`，`total` 883→883，字段集合一致）。
+  health：`rows=883, days=328, first=2024-10-21, last=2026-10-30, source=local_parquet`；
+  summary `count=96`；positions `count=2, total_cost=24946.02, cash_balance=23048.03`。
+- 幂等（在真实表的**副本**上跑 `write_local`，不碰生产文件）：首次并入 877 条后
+  总数 883，第二次仍 883，`unique(date,seq)=883`，无 `.tmp` 残留；
+  除 `updated_at` 外 883 行内容与原件完全一致。
+- `pytest tests/test_trades_api.py` 7 passed；`test_lgdb_endpoint_single_source` /
+  `test_no_part_parquet_literals` / `test_openapi_contract` 共 31 passed（契约面未变）。
+- `ruff check` 三个改动文件：All checks passed。
+
+### 57.5 明确不动
+
+- `backend/app/services/lgdb_fetch.py`、`lgdb_endpoint.py` 及 17 个 `lgdb_*.py`
+  回补/运维工具 —— 仍有其他工具在用，只是 `trades.py` 不再 import 它们。
+- `scripts/trading/scripts/s10_live_signal.py` 的 `fetch_current_holdings`
+  仍读 LGDB 资金流水（交易脚本侧，独立于 TSP 运行时，另行处理）。
+
+### 57.6 回滚
+
+`git revert` 本次提交即可恢复「本地主源 + LGDB 回退」的混合架构；本地 parquet
+schema 与内容未变，无数据迁移步骤。
+
+## 58. 删除 12 个零运行时引用的 LGDB 回补工具（2026-11-13）
+
+### 58.1 为什么改
+
+用户决策：TSP 运行时彻底去 LGDB。§56 已删运行时回退分支、§57 已让交易流水改读本地
+parquet，本阶段收尾：删除只剩测试引用、没有任何运行时调用点的回补/运维工具。
+§56.3 / §57.5 把「17 个 `lgdb_*.py` 回补工具」列为不动项，本阶段推翻该结论。
+
+### 58.2 删了什么
+
+`backend/app/services/` 下 12 个文件（2482 行）：
+
+| 文件 | 行数 |
+| :--- | ---: |
+| `lgdb_clean_ext_tables.py` | 112 |
+| `lgdb_finalize_pct.py` | 152 |
+| `lgdb_rebuild_ext_split.py` | 200 |
+| `lgdb_recalc_preclose.py` | 246 |
+| `lgdb_trim_ext_columns.py` | 92 |
+| `backfill_minute_from_lgdb.py` | 136 |
+| `lgdb_adj_factor_backfill.py` | 210 |
+| `lgdb_backfill_lof_minute.py` | 249 |
+| `lgdb_daily_ohlcv_backfill.py` | 285 |
+| `lgdb_minute_backfill.py` | 296 |
+| `lgdb_quality_audit.py` | 380 |
+| `lgdb_fetch.py` | 124 |
+
+删除判据：`grep -rnE "^\s*(from|import)\s+.*<模块名>" backend/ scripts/ --include='*.py'`
+在排除自身后为空；`backend/app/jobs/`、`api/`、`plugins/`、`main.py` 零命中。
+
+**保留 5 个**（有运行时/脚本依赖）：`lgdb_endpoint.py`（端点真源）、
+`lgdb_daily_ext_backfill.py`（jobs 调度 + 3 个 `scripts/ops` 修数脚本）、
+`lgdb_date_index.py`、`lgdb_backfill_lof_etf.py`（`scripts/ops/repair_etf_daily_missing.py`
+等在用）、`lgdb_ext_backfill_mp.py`。这 5 个均不依赖已删的 `lgdb_fetch.py`。
+
+### 58.3 同步清理
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `backend/tests/test_lgdb_endpoint_single_source.py` | `CONSUMERS` 从 9 项收敛为 2 项（`lgdb_backfill_lof_etf` / `lgdb_daily_ext_backfill`）；`DELEGATING_MODULES` 原样保留为「不许重新写死地址」护栏 |
+| `backend/tests/test_lgdb_fetch.py` | 整体删除（被测模块已删，9 个用例） |
+| `backend/tests/test_no_part_parquet_literals.py` | **不改**：`services/lgdb_` 白名单仍被保留的 3 个回补脚本命中（实测 10 行），删除后 `test_no_new_partition_part_parquet_reads` 会失败 |
+| `docs/upgrade-manifest.yaml` | 删 `new_modules` 中 `backfill_minute_from_lgdb.py` / `lgdb_fetch.py` 两条（`test_upgrade_manifest.py` 要求清单路径必须存在） |
+| `docs/data-structure.md` | 删 `lgdb_backfill_lof_minute.py` 的脚本书（该路径本就不存在） |
+| `.agents/skills/tsp-verify-data-source/{SKILL.md,references/units.md}` | 股→手换算说明去掉两个已删文件名，保留 `floor` vs `round` 的事实 |
+
+### 58.4 验证（2026-11-13 实测）
+
+- 删除前定向基线：`test_lgdb_endpoint_single_source` / `test_lgdb_fetch` /
+  `test_upgrade_manifest` / `test_no_part_parquet_literals` → 40 passed。
+- 删除后全量后端测试：见本次任务报告（基线 `5567 passed, 8 skipped, 4 xfailed, 0 errors`）。
+- `ls backend/app/services/lgdb_*.py` → 仅剩 5 个保留文件；
+  `grep -rn "lgdb_fetch" backend/app/` → 零命中。
+
+### 58.5 回滚
+
+`git revert` 本次提交即可恢复 12 个工具与 `test_lgdb_fetch.py`；未改动任何业务代码、
+数据文件或 Parquet schema，无迁移步骤。
+
+## 59. 删除日K扩展回补工具（LGDB → AxData 迁移第 1 批，2026-11-13）
+
+### 59.1 为什么改
+
+用户决策：TSP 里所有 LGDB 依赖全部改到 AxData，包括最后 5 个历史回补工具。
+本批处理其中 2 个**已有 AxData 等价实现**的工具：
+
+| 工具 | 行数 | 状态 |
+| :--- | ---: | :--- |
+| `lgdb_daily_ext_backfill.py` | 680 | 删除（写入方已由 `axdata_daily_ext` 接管） |
+| `lgdb_ext_backfill_mp.py` | 227 | 删除（多进程只为绕 LGDB 的 GIL 瓶颈，AxData 一次查一天无此问题） |
+
+### 59.2 解耦：表契约搬进独立模块
+
+`axdata_daily_ext.py` 原先直接 import 那 6 个符号，删源文件前必须先解耦。
+新增 `backend/app/services/kline_ext_schema.py`，**逐字搬运、不改逻辑**：
+
+| 符号 | 说明 |
+| :--- | :--- |
+| `TABLE` | `kline_daily_ext` |
+| `ETF_TABLE` | `kline_etf_daily_ext` |
+| `SCHEMA` | 17 列 polars schema |
+| `classify()` | stock / etf 分流（维表都没有时兜底 etf） |
+| `load_symbol_sets()` | 维表优先，缺失退回历史日K并集 |
+| `write_partition()` | 写 `date=*/part.parquet`，合并去重 + canonical 守卫 |
+
+**`assert_canonical_write_path(..., "lgdb_ext_backfill")` 的 owner 名保持不变** ——
+它是这两张表的 canonical owner（`schema_registry` / `data_catalog` 同此），不是
+「谁在写」的记录；改名会让所有历史修复脚本一起被守卫拒绝。
+
+`FUND_TABLE` 别名与 `WORKERS` 常量未搬（前者零消费者，后者只服务已删的 LGDB 并发路径）。
+
+### 59.3 消费者改动
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `backend/app/services/axdata_daily_ext.py` | import 改指 `kline_ext_schema`（业务逻辑零改动） |
+| `backend/app/jobs/daily_pipeline.py` | Step 2.4 删掉不可达的 `else: backfill_dates(...)` 分支（`DAILY_EXT_SOURCES` 自 §56 起只有 `axdata`） |
+| `scripts/ops/audit_ext_boundary.py` | `load_symbol_sets` 改指新模块 |
+| `scripts/ops/repair_ext_boundary.py` | `SCHEMA` / `load_symbol_sets` 改指新模块；`fetch_symbol_day`（LGDB 逐标的取数）改为复用 `axdata_daily_ext.fetch_day_rows` + `rows_to_ext`，并删掉只为 LGDB 并发服务的 `--workers` |
+| `backend/tests/test_lgdb_endpoint_single_source.py` | `CONSUMERS` 从 2 项收敛为 1 项 |
+| `backend/tests/test_lgdb_ext_classification.py` → `test_kline_ext_classification.py` | 改名 + import 改指新模块 |
+| `backend/tests/test_lgdb_daily_ext_ref_close.py` → `test_kline_ext_schema_write.py` | 删掉随 `fetch_symbol_day` 一起消失的用例，补 `write_partition` 幂等/列序断言 |
+| `backend/tests/test_ext_backfill_day_resolution.py` → `test_lgdb_date_index_probe.py` | 删掉 `symbols_for_day_plus` 四级兜底链的用例（被测函数已删），只留 `probe_day` 三态语义 |
+| `backend/tests/test_ext_backfill_pipeline.py` | 源码断言从 `backfill_dates` 改为 `export_day`，新增「不得写回 LGDB 分支」 |
+| `backend/tests/test_no_part_parquet_literals.py` | 新模块的读点改用 `partition_parquets`；`write_partition` 登记 `WRITE_PATHS` |
+
+### 59.4 文档同步
+
+`docs/upgrade-manifest.yaml`（`lgdb_daily_ext_backfill.py` → `kline_ext_schema.py`）、
+`docs/data-dictionary.md`、`docs/upgrade-playbook.md`、`docs/axdata-integration-design.md`、
+`docs/etf-gap-execution-plan-2026-11-10.md`、`.agents/skills/tsp-verify-data-source/`
+两处股→手换算说明。
+
+### 59.5 验证（2026-11-13 实测）
+
+- `ls backend/app/services/lgdb_*.py` → 3 个：`lgdb_endpoint` / `lgdb_date_index` /
+  `lgdb_backfill_lof_etf`（对应第 2、3 批）。
+- `grep -rn "lgdb_daily_ext_backfill\|lgdb_ext_backfill_mp" backend/app/ scripts/ --include='*.py'`
+  → 零命中。
+- 全量后端测试：见本次任务报告（基线 `5553 passed, 8 skipped, 4 xfailed`）。
+- `ruff check`（改动文件，仓库配置）：新模块与两个测试 0 告警；`daily_pipeline.py`
+  告警数 15 → 14（只减不增）。
+
+### 59.6 回滚
+
+`git revert` 本次提交即可恢复两个工具；`kline_ext_schema.py` 是纯搬运，回滚后
+`axdata_daily_ext` 的 import 需一并指回。无数据文件或 Parquet schema 变更。
+
+## 60. 删除最后 3 个 LGDB 模块（LGDB → AxData 迁移第 3 批，2026-11-14）
+
+### 60.1 为什么改
+
+第 1 批（§59）删了日K扩展回补两个工具，第 2 批建了 `axdata_date_index.py` /
+`axdata_backfill_lof_etf.py`。本批把这三个文件的消费者全部切到 AxData 版，
+然后删除文件，TSP 代码侧自此**没有任何 LGDB 直连**。
+
+| 删除文件 | 行数 | 替代 |
+| :--- | ---: | :--- |
+| `backend/app/services/lgdb_date_index.py` | 260 | `axdata_date_index.py`（直读年分区，无缓存） |
+| `backend/app/services/lgdb_backfill_lof_etf.py` | 533 | `axdata_backfill_lof_etf.py`（`write_into` 原语随迁） |
+| `backend/app/services/lgdb_endpoint.py` | 31 | 无（端点常量，零消费者后无意义） |
+
+### 60.2 写入口径原语随迁
+
+`lgdb_backfill_lof_etf.write_into` / `_merge_partition_frame` 与数据源无关，
+只做「按日合并 + 只增不删 + 缺品守卫」，但有 3 个运维脚本在用，**不能跟着删**。
+逐字搬进 `axdata_backfill_lof_etf`（A12 口径不变），并把
+`_previous_partition_symbols` 的 `glob("date=*/part.parquet")` 改成
+`partition_files()` —— 旧写法匹配不到 `part-stream-{i}.parquet`，刚写第一天的
+参照日会被当成空。`assert_canonical_write_path` 的 owner 仍是 `etf_daily_pipeline`。
+
+### 60.3 消费者改动
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `backend/app/services/axdata_backfill_lof_etf.py` | 新增 `write_into` / `_merge_partition_frame` / `_previous_partition_symbols`；docstring 去掉对已删文件的指向 |
+| `backend/app/services/axdata_date_index.py` | 新增 `main()` / `resolve_data_root()`，`python -m` 可跑；docstring 去掉旧模块名 |
+| `scripts/ops/repair_etf_daily_missing.py` | 权威源 LGDB → AxData `daily`（`query_paged` + `daily_from_rows`）；**删掉 `volume ÷ 100`**（AxData 已是手）；`source` 标记 `lgdb` → `axdata` |
+| `scripts/ops/backfill_etf_daily_from_tdx.py` | `write_into` 改指新模块 |
+| `backend/scripts/repair_etf_daily_pollution.py` | 直连 LGDB 7899 → AxData `daily`；`load_index()` 读 LGDB 索引缓存整段删除；`SCHEMA` 就地声明（不再从被删模块借） |
+| `backend/app/services/symbol_codec.py` | 两处注释改为描述性文字，不保留对已删文件的 import 语义 |
+
+### 60.4 测试
+
+| 文件 | 处理 |
+| :--- | :--- |
+| `test_lgdb_date_index_cache.py` → `test_axdata_date_index.py` | 重写：mtime 过期/重建/降级语义随 LGDB 缓存一起消失；改测「后缀、日期键归一、只读指定分区、失败降级 `{}`」（12 例） |
+| `test_lgdb_date_index_probe.py` | 删除（`probe_day` 是 LGDB 单键探测，AxData 按日查询不需要） |
+| `test_lgdb_endpoint_single_source.py` | 删除（「端点单一真源」语义已不存在） |
+| `test_lgdb_daily_index_staleness.py` | 删除（同上，缓存已不存在） |
+| `test_lgdb_backfill_write_into.py` → `test_etf_daily_write_into.py` | import 改指新模块，`fill_columns` 示例改 `axdata` |
+| `test_etf_daily_no_stock_pollution.py` | 三道防线改测 AxData 版：`to_symbol` 后缀、`load_universe` 只认维表、`write_into` 白名单/删除域 |
+
+### 60.5 守卫与文档同步
+
+`test_no_part_parquet_literals.py` 删掉 `services/lgdb_` 白名单（该前缀已无文件，
+留着等于永久豁免将来同名文件）；`docs/upgrade-manifest.yaml` 两条 `lgdb_*` 换成
+`axdata_backfill_lof_etf` / `axdata_date_index`；`docs/upgrade-playbook.md`、
+`docs/data-dictionary.md`、`docs/data-structure.md`（4 处）、`docs/agent-facts.yaml`
+（`lgdb.endpoint` 的 note）、`AGENTS.md`（数据源表 2 行）、
+`.agents/skills/tsp-verify-data-source/`（股→手说明）同步更新。
+
+### 60.6 验证（2026-11-14 实测）
+
+- `ls backend/app/services/lgdb_*.py` → 无输出。
+- `grep -rn "lgdb_date_index\|lgdb_backfill_lof_etf\|lgdb_endpoint" backend/ scripts/ --include='*.py'`
+  → 仅 `symbol_codec.py` 两行历史说明，无 import、无调用。
+- `python -m app.services.axdata_date_index --year 2026` → 208 天 / 1,561,450 条。
+- `python -m app.services.axdata_backfill_lof_etf --help` / `repair_etf_daily_missing.py --help` → exit 0。
+- `repair_etf_daily_missing.py --date 2026-11-12 --data-dir <合成缺口> --dry-run`
+  → 缺 20 只、AxData 取回 20 只（真实 8666 端点，未写盘）。
+- `repair_etf_daily_pollution.py --dry-run` → 4 天各取回 2062~2071 只，删除 0 行。
+- 全量后端测试：`5524 passed, 8 skipped, 4 xfailed`（基线 5544；差额 = 删 29 个
+  LGDB 用例 + 新增 12 个 AxData 索引用例 − 污染测试 3 个参数化用例）。
+  另有一次全量跑出现 `test_data_integrity_api.py` 2 个用例失败，单跑 3/3 通过、
+  再次全量通过 —— 该文件与本批改动零交集（无 lgdb/axdata 引用），是既有的
+  15s 轮询超时抖动。
+
+### 60.7 回滚
+
+`git revert` 本次提交即可恢复三个模块与四个测试；`write_into` 是逐字搬运，
+回滚后调用方 import 需一并指回。无数据文件或 Parquet schema 变更。

@@ -81,8 +81,9 @@ TSP 的分类**只由维表决定**（`repository.py::resolve_asset_type`）：�
 2026-11-01 起读服务迁到 NAS。`.15`（Windows 采集机）只做「下载 + 备份」，**它的 7899 常年不启动，
 这是设计不是故障**。所以：
 
-- **查数据用 `10.10.10.10:7899`**。代码里统一走 `backend/app/services/lgdb_endpoint.py`，
-  可用环境变量 `LGDB_URL` 覆盖。
+- **查数据用 `10.10.10.10:7899`**（这是读服务本体）。**TSP 代码侧 2026-11-14 起已无
+  LGDB 直连**：最后 3 个 `lgdb_*.py` 随 AxData 迁移删除，历史数据一律查 AxData
+  （`127.0.0.1:8666`）。要核对 LGDB 与 AxData 是否一致时才直连 7899。
 - **`.15:7899` 返回 502 / 拒绝连接属预期**，不要据此判读「服务挂了」，也**不要**去启它 ——
   `stockdb-service` 计划任务已删除，`.15` 上没有 7899 的启动入口。
 - **NAS 7899 不通才叫故障**：`systemctl is-active stockdb` + `journalctl -u stockdb -n 50 --no-pager`
@@ -118,9 +119,10 @@ TSP 的分类**只由维表决定**（`repository.py::resolve_asset_type`）：�
 | `total_share`/`float_share` | 错（股本停在除权时点）；但 `total_mv`/`float_mv` 可信 | `total_mv/total_share/close` 恒 ≠ 1 即股本未更新 |
 
 ⚠️ **换算函数不统一，别照抄相邻文件**：`plugins/fuyao`、`plugins/tdxquant` 用
-`math.floor(股/100)`；`services/lgdb_minute_backfill.py`、`lgdb_daily_ohlcv_backfill.py`、
-`lgdb_daily_ext_backfill.py`、`lgdb_backfill_lof_etf.py` 用 `round(股/100)`。
-整百股等价，非整百股差 1 手。
+`math.floor(股/100)`；历史上那批 LGDB 回补脚本用 `round(股/100)`（**全部已删除**：
+2026-11-13 删 4 个，2026-11-14 删最后 3 个）。
+整百股等价，非整百股差 1 手。**AxData 侧不换算**：`daily.vol` 已是手，
+`mapping.norm_vol` 只放行 `vol_unit="lot"`，再 ÷100 就是错。
 
 完整对照表与可跑的比值验证脚本见 [`references/units.md`](references/units.md)。
 

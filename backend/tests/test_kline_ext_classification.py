@@ -1,10 +1,9 @@
-"""LGDB ext 分流必须以当前维表为准，不能用历史 kline_daily 并集。"""
+"""ext 分流必须以当前维表为准，不能用历史 kline_daily 并集。"""
 
 from __future__ import annotations
 
 import polars as pl
-
-from app.services.lgdb_daily_ext_backfill import classify, load_symbol_sets
+from app.services.kline_ext_schema import classify, load_symbol_sets
 
 
 def _write_dimension(data_dir, name: str, symbols: list[str]) -> None:

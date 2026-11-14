@@ -3,7 +3,7 @@
 
 只做三件事：
 1. 股票 ext 只保留 `instruments` 维表内的品种；
-2. 被移出的 ETF/LOF 用 LGDB 重新取扩展字段，写入 `kline_etf_daily_ext`
+2. 被移出的 ETF/LOF 用 AxData `daily` 重新取扩展字段，写入 `kline_etf_daily_ext`
    （不能直接搬股票 ext 的 `pre_close`，两者语义不同）；
 3. 维表外且无 ETF 日K的品种只移出股票 ext，不伪造数据。
 
@@ -18,8 +18,7 @@ import argparse
 import json
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import polars as pl
@@ -28,11 +27,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "backend"))
 
 from app.services.fs_utils import atomic_write_parquet  # noqa: E402
-from app.services.lgdb_daily_ext_backfill import (  # noqa: E402
-    SCHEMA,
-    fetch_symbol_day,
-    load_symbol_sets,
-)
+from app.services.kline_ext_schema import SCHEMA, load_symbol_sets  # noqa: E402
 from app.services.table_reader import partition_parquets  # noqa: E402
 
 
@@ -57,17 +52,27 @@ def _normalize_ext(frame: pl.DataFrame) -> pl.DataFrame:
     return out.unique(subset=["symbol", "date"], keep="last").sort("symbol")
 
 
-def _fetch_etf_rows(symbols: list[str], day: str, workers: int) -> list[dict]:
-    ymd = day.replace("-", "")
-    rows: list[dict] = []
+def _fetch_etf_rows(symbols: list[str], day: str) -> list[dict]:
+    """用 AxData `daily` 取该日扩展字段，只留被移出的标的。
 
-    def _fetch(symbol: str) -> list[dict]:
-        return fetch_symbol_day(symbol.split(".")[0], ymd)
+    取数与口径全部复用 `axdata_daily_ext`（与每日管道同一路径），本脚本不再
+    自带一套换算 —— 否则修数脚本写出来的分区会和管道写的不是同一个口径。
+    """
+    from app.plugins.axdata.client import AxDataClient
+    from app.services import axdata_daily_ext
 
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        for part in pool.map(_fetch, symbols):
-            rows.extend(part)
-    return rows
+    wanted = set(symbols)
+    client = AxDataClient()
+    try:
+        rows = axdata_daily_ext.fetch_day_rows(client, date.fromisoformat(day))
+    finally:
+        client.close()
+    frame = axdata_daily_ext.rows_to_ext(rows)
+    if frame.is_empty():
+        return []
+    kept = frame.filter(pl.col("symbol").is_in(sorted(wanted)))
+    kept = kept.with_columns(pl.col("date").dt.strftime("%Y-%m-%d"))
+    return kept.to_dicts()
 
 
 def repair(
@@ -75,7 +80,6 @@ def repair(
     day: str,
     *,
     apply: bool,
-    workers: int = 12,
 ) -> dict:
     stocks, etfs = load_symbol_sets(data_dir)
     stock_dir = _partition_dir(data_dir, "kline_daily_ext", day)
@@ -91,7 +95,7 @@ def repair(
     moved_etf = sorted(set(outside["symbol"].to_list()) & etfs)
     unknown = sorted(set(outside["symbol"].to_list()) - etfs)
 
-    fetched = _fetch_etf_rows(moved_etf, day, workers) if moved_etf else []
+    fetched = _fetch_etf_rows(moved_etf, day) if moved_etf else []
     fetched_symbols = {row["symbol"] for row in fetched}
     still_missing = sorted(set(moved_etf) - fetched_symbols)
 
@@ -163,7 +167,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--date", required=True, help="交易日 YYYY-MM-DD")
     parser.add_argument("--apply", action="store_true", help="真正写盘（默认 dry-run）")
-    parser.add_argument("--workers", type=int, default=12, help="LGDB 取数并发")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     parser.add_argument("--data-dir", type=Path, default=REPO / "data")
     args = parser.parse_args(argv)
@@ -172,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERR] data 目录不存在: {args.data_dir}", file=sys.stderr)
         return 2
 
-    report = repair(args.data_dir, args.date, apply=args.apply, workers=args.workers)
+    report = repair(args.data_dir, args.date, apply=args.apply)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0

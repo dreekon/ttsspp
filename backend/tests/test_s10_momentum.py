@@ -14,28 +14,26 @@ import pytest
 from app.services import s10_momentum as m
 
 
-def _rows(closes: list[float], *, start: date = date(2026, 1, 1),
-          highs: list[float] | None = None, lows: list[float] | None = None,
-          pct_chgs: list[float | None] | None = None) -> list[dict]:
-    """构造 LGDB 形态的日K行 (date=YYYYMMDD 整数, 与库内一致)。"""
+def _rows(closes: list[float], *, start: date = date(2026, 1, 1)) -> list[dict]:
+    """构造本地 `kline_etf_daily` 形态的日K行 (date 为 date 对象, 无 pct_chg)。"""
     out = []
     for i, c in enumerate(closes):
         d = start + timedelta(days=i)
         out.append({
-            "date": int(d.strftime("%Y%m%d")),
+            "date": d,
             "close": c,
-            "high": highs[i] if highs else c * 1.01,
-            "low": lows[i] if lows else c * 0.99,
-            "pct_chg": (pct_chgs[i] if pct_chgs else None),
+            "high": c * 1.01,
+            "low": c * 0.99,
         })
     return out
 
 
 def _patch(monkeypatch, rows_by_code: dict[str, list[dict] | None]):
-    def fake_fetch(code: str, *, attempts: int = 3):
+    """替换唯一的本地日K读取入口 (LGDB 兜底已于 2026-11-13 下线)。"""
+    def fake_local(code: str, repo, today=None):
         return rows_by_code.get(code)
 
-    monkeypatch.setattr(m, "_fetch_rows", fake_fetch)
+    monkeypatch.setattr(m, "_rows_from_local", fake_local)
 
 
 # ── 指标原语 ──────────────────────────────────────────────
@@ -103,29 +101,29 @@ def test_compute_ranks_pool_by_slope_and_excludes_below_threshold(monkeypatch):
 
 
 def test_compute_uses_realtime_price_when_kline_is_stale(monkeypatch):
-    """LGDB 最新日K不是今天 → 用现价替换最后一根 close（与脚本 load_klines 一致）。"""
+    """最新日K不是今天 → 用现价替换最后一根 close（与脚本 load_klines 一致）。"""
     closes = [10.0] * 19 + [10.0]
     rows = _rows(closes)
     _patch(monkeypatch, {"AAAAAA": rows})
     today = date(2026, 1, 25)
 
     stale = m.compute(["AAAAAA"], {}, today=today)["AAAAAA"]
-    assert stale["basis"] == "lgdb_daily"
+    assert stale["basis"] == "local_daily"
     assert stale["slope"] == pytest.approx(0.0, abs=1e-9)
 
     # 现价 +20% 抬高最后一根 → 斜率必须变正（说明现价确实参与了计算）
     live = m.compute(["AAAAAA"], {"AAAAAA": 12.0}, today=today)["AAAAAA"]
-    assert live["basis"] == "lgdb_daily+realtime"
+    assert live["basis"] == "local_daily+realtime"
     assert live["slope"] > stale["slope"]
 
 
-def test_compute_keeps_lgdb_close_when_kline_is_today(monkeypatch):
-    """LGDB 已有当日收盘（盘后）→ 不用现价覆盖，避免重复计入当日涨幅。"""
+def test_compute_keeps_daily_close_when_kline_is_today(monkeypatch):
+    """已有当日收盘（盘后）→ 不用现价覆盖，避免重复计入当日涨幅。"""
     rows = _rows([10.0] * 20)
-    rows[-1]["date"] = int(date(2026, 1, 25).strftime("%Y%m%d"))
+    rows[-1]["date"] = date(2026, 1, 25)
     _patch(monkeypatch, {"AAAAAA": rows})
     out = m.compute(["AAAAAA"], {"AAAAAA": 20.0}, today=date(2026, 1, 25))["AAAAAA"]
-    assert out["basis"] == "lgdb_daily"
+    assert out["basis"] == "local_daily"
     assert out["kline_date"] == "2026-01-25"
     assert out["slope"] == pytest.approx(0.0, abs=1e-9)
 
@@ -139,69 +137,9 @@ def test_strategy_params_match_signal_script_constants():
     }
 
 
-# ── 本地 kline_etf_daily 优先 / LGDB 兜底 ─────────────────────────────
-def _local_rows(closes: list[float], *, start: date = date(2026, 1, 1)) -> list[dict]:
-    """构造本地表形态的行 (date 为 date 对象, 无 pct_chg)。"""
-    return [
-        {"date": start + timedelta(days=i), "close": c,
-         "high": c * 1.01, "low": c * 0.99}
-        for i, c in enumerate(closes)
-    ]
-
-
-def _patch_local(monkeypatch, rows_by_code: dict[str, list[dict] | None]):
-    def fake_local(code: str, repo, today=None):
-        return rows_by_code.get(code)
-
-    monkeypatch.setattr(m, "_rows_from_local", fake_local)
-
-
-def test_compute_prefers_local_daily_over_lgdb(monkeypatch):
-    """本地有可用序列 → 走 local_daily，且完全不碰 LGDB。"""
-    _patch_local(monkeypatch, {"AAAAAA": _local_rows([10.0] * 20)})
-    _patch(monkeypatch, {"AAAAAA": None})  # LGDB 不可用也必须有结果
-
-    out = m.compute(["AAAAAA"], {}, today=date(2026, 1, 20), repo=object())["AAAAAA"]
-    assert out["basis"] == "local_daily"
-    assert out["slope"] == pytest.approx(0.0, abs=1e-9)
-    assert out["kline_date"] == "2026-01-20"
-
-
-def test_compute_falls_back_to_lgdb_when_local_missing(monkeypatch):
-    """本地取不到（缺数据/停更/缺日）→ 回落 LGDB，basis 标 lgdb_daily。"""
-    _patch_local(monkeypatch, {"AAAAAA": None})
-    _patch(monkeypatch, {"AAAAAA": _rows([10.0] * 20)})
-
-    out = m.compute(["AAAAAA"], {}, today=date(2026, 1, 20), repo=object())["AAAAAA"]
-    assert out["basis"] == "lgdb_daily"
-    assert out["slope"] == pytest.approx(0.0, abs=1e-9)
-
-
-def test_compute_local_and_lgdb_produce_same_slope(monkeypatch):
-    """同一份价格序列，两条取数路径的斜率必须一致（口径不漂移的护栏）。"""
-    closes = [10.0 + i * 0.1 for i in range(20)]
-    rows_lg = _rows(closes)
-    # 用相邻 close 反推 pct_chg，与本地路径的反推口径一致
-    for i, r in enumerate(rows_lg):
-        r["pct_chg"] = None if i == 0 else (closes[i] / closes[i - 1] - 1) * 100
-    _patch(monkeypatch, {"AAAAAA": rows_lg})
-
-    today = date(2026, 1, 20)
-    # 只在这一步挂上本地数据，算完立刻还原：这样 repo=None 时才是真正的 LGDB 路径
-    with monkeypatch.context() as mp:
-        _patch_local(mp, {"AAAAAA": _local_rows(closes)})
-        local = m.compute(["AAAAAA"], {}, today=today, repo=object())["AAAAAA"]
-    lgdb = m.compute(["AAAAAA"], {}, today=today, repo=None)["AAAAAA"]
-
-    assert local["basis"] == "local_daily"
-    assert lgdb["basis"] == "lgdb_daily"
-    assert local["slope"] == pytest.approx(lgdb["slope"], abs=1e-9)
-    assert local["atr14"] == pytest.approx(lgdb["atr14"], abs=1e-9)
-
-
-def test_compute_unavailable_when_both_sources_fail(monkeypatch):
-    """本地与 LGDB 都取不到 → fail-closed，slope/rank 为 None，不猜。"""
-    _patch_local(monkeypatch, {"AAAAAA": None})
+# ── 本地 kline_etf_daily (唯一数据源) ─────────────────────────────────
+def test_compute_marks_unavailable_when_local_missing(monkeypatch):
+    """本地取不到（缺数据/停更/缺日）→ fail-closed，不回退其它数据源。"""
     _patch(monkeypatch, {"AAAAAA": None})
 
     out = m.compute(["AAAAAA"], {}, today=date(2026, 1, 20), repo=object())["AAAAAA"]
@@ -209,8 +147,29 @@ def test_compute_unavailable_when_both_sources_fail(monkeypatch):
     assert out["slope"] is None and out["rank"] is None
 
 
+def test_compute_without_repo_is_unavailable(monkeypatch):
+    """不传 repo（无本地仓库）→ 动量标不可用，不再直连其它数据源。"""
+    out = m.compute(["AAAAAA"], {}, today=date(2026, 1, 20))["AAAAAA"]
+    assert out["basis"] == "unavailable"
+
+
+def test_compute_matches_expected_slope_on_fixed_series(monkeypatch):
+    """固定序列的斜率数值断言（口径不漂移的护栏，权威口径见 s10_live_signal.py）。
+
+    期望值 0.8825 是独立算出的字面量，不调用被测函数本身，否则等于自证。
+    """
+    closes = [10.0 + i * 0.1 for i in range(20)]
+    _patch(monkeypatch, {"AAAAAA": _rows(closes)})
+
+    out = m.compute(["AAAAAA"], {}, today=date(2026, 1, 20), repo=object())["AAAAAA"]
+
+    assert out["basis"] == "local_daily"
+    assert out["slope"] == pytest.approx(0.8825, abs=1e-9)
+    assert out["atr14"] == pytest.approx(0.225, abs=1e-9)
+
+
 def test_local_rows_rejects_stale_and_short_sequences(monkeypatch):
-    """本地最后一根过旧 / 行数不足 → 返回 None（交给 LGDB 兜底）。"""
+    """本地最后一根过旧 / 行数不足 → 返回 None（动量标不可用）。"""
     class _FakeDF:
         def __init__(self, rows):
             self._rows = rows
@@ -237,10 +196,10 @@ def test_local_rows_rejects_stale_and_short_sequences(monkeypatch):
 
     today = date(2026, 10, 31)
     # 过旧：最后一根在 7 天以外
-    stale = _local_rows([10.0] * 20, start=date(2026, 9, 1))
+    stale = _rows([10.0] * 20, start=date(2026, 9, 1))
     assert m._rows_from_local("AAAAAA", _FakeRepo(stale), today) is None
     # 行数不足
-    short = _local_rows([10.0] * 5, start=date(2026, 10, 20))
+    short = _rows([10.0] * 5, start=date(2026, 10, 20))
     assert m._rows_from_local("AAAAAA", _FakeRepo(short), today) is None
     # 无 repo
     assert m._rows_from_local("AAAAAA", None, today) is None

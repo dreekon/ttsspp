@@ -40,10 +40,10 @@
 | 数据 | 来源 | 备注 |
 | :--- | :--- | :--- |
 | **股票/各资产日K、复权、分钟K、财务、五档** | **axdata**（`127.0.0.1:8666`，本机常驻数据平台） | 2026-11-09 23:57 起六项路由全部切到 axdata，适配层 `backend/app/plugins/axdata/`。**实时报价仍关闭**（`realtime_quotes_enabled=false`） |
-| ETF 日K 历史回补 | LGDB 回补脚本（`lgdb_backfill_lof_etf.py`） | 回补脚本直连 LGDB，不经路由；当日盘中由 `intraday_persist.py` 分钟聚合写 `gtimg_agg`，次日转正 |
+| ETF 日K 历史回补 | AxData 回补（`services/axdata_backfill_lof_etf.py`） | 2026-11-14 起取代 LGDB 直连；`daily.vol` 已是手，**不再 ÷100**。当日盘中由 `intraday_persist.py` 分钟聚合写 `gtimg_agg`，次日转正 |
 | **ETF/LOF 实时价** | **gtimg**（qt.gtimg.cn），经桥 `10.10.10.10:3021/realtime` | 路由切 axdata 后**这条不变**：ETF 实时仍走桥。实现是 `quote_service._fetch_etf_realtime_via_bridge()`（`services/gtimg_realtime.py` 已于 2026-10-26 删除，别再引用）。覆盖数以 `docs/agent-facts.yaml` 和健康检查为准，本表不写死 |
 | 分钟K | axdata（路由 `minute`/`full_minute`） | 北交所分钟至今为 0 行（axdata 分钟源不返回 BJ），属**数据源缺口**，与 `source` 列是两件事（判缺口看 `source` 不看行数） |
-| 历史日K / 净值 / 板块 / 情绪 / 龙虎榜 / 两融 | **LGDB**（NAS `10.10.10.10:7899`，TSP 唯一读源，经 `3021` 适配层） | TSP 1 分钟 K **不走** LGDB（`full_minute` 自 v0.3.9 起指向的源当日恒空，见遗留待办）；端点真源 `services/lgdb_endpoint.py` |
+| 历史日K / 净值 / 板块 / 情绪 / 龙虎榜 / 两融 | **LGDB**（NAS `10.10.10.10:7899`，经 `3021` 适配层） | TSP 1 分钟 K **不走** LGDB（`full_minute` 自 v0.3.9 起指向的源当日恒空，见遗留待办）。**代码侧 2026-11-14 起已无 LGDB 直连**：最后 3 个 `lgdb_*.py` 随 AxData 迁移删除，别再引用 `services/lgdb_endpoint.py` / `lgdb_date_index.py` / `lgdb_backfill_lof_etf.py` |
 | 五档盘口 | **tdxquant**（通达信 TdxAiData） | 需 `TDXQUANT_API_KEY`，**当前未配置 → 灰显不可切换** |
 | 交易日历 | 通达信日历 → `data/trading_calendar/` | 独立表，服务 `backend/app/services/trading_calendar.py` |
 

@@ -243,7 +243,7 @@ close=79.21  pre_close=80.57  ref_close=80.5716610721188  pct_chg=-1.69
 
 | 场景 | 方案 | 精度影响 |
 | --- | --- | --- |
-| **P0 日K落盘（canonical `kline_daily`）** | **不派生、不透传**：只返回 8 列。`kline_daily` schema 本就无 `pre_close/change_pct`，`DAILY_COLUMNS`（`data_providers/schemas.py`）在全仓**无任何消费方**（grep 确认），且 `kline_daily_ext` 由 `lgdb_daily_ext_backfill` 独立回补，与本 provider 无关 | **零**。不存在除法链，不存在除权日误差 |
+| **P0 日K落盘（canonical `kline_daily`）** | **不派生、不透传**：只返回 8 列。`kline_daily` schema 本就无 `pre_close/change_pct`，`DAILY_COLUMNS`（`data_providers/schemas.py`）在全仓**无任何消费方**（grep 确认），且 `kline_daily_ext` 由独立的按日宽表路径回补（2026-11-13 起即 `axdata_daily_ext`，契约见 `services/kline_ext_schema.py`），与本 provider 无关 | **零**。不存在除法链，不存在除权日误差 |
 | **P1 若接管 `kline_daily_ext`** | `AxData.pct_chg`(百分数) → `ext.pct_chg`(百分数) 直接；`AxData.ref_close` → `ext.ref_close` 直接 | **零**，优于现状（lgdb 路径的 `pre_close` 需 `lgdb_recalc_preclose.py` 事后洗数） |
 | **TSP 特有 `ext.pre_close`（原始昨收）** | P2 才做，且只在有消费方时做：算法 `pre_close[t] = close[t-1]`（同 symbol 按 date 升序），首日置 `null` | 该列不参与任何计算（TSP 明确规定算涨跌幅用 `pct_chg`、算涨跌停用 `ref_close`），派生错也不产生脏数据 |
 
@@ -298,7 +298,9 @@ PY
 # 彻底停用插件：在 plugin.yaml 加 hidden: true 后重启（或直接删掉 backend/app/plugins/axdata/）
 ```
 
-原源全部**保留不动**：`fuyao` 插件、`lgdb_endpoint.py`/`lgdb_fetch.py` 与 30 个 lgdb 引用点一行不删（R-11 只收敛不删除）。
+原源**在设计阶段**保留不动（R-11 只收敛不删除）。**后续变更（2026-11-13/14）**：
+用户决策改为「TSP 里所有 LGDB 依赖全部改到 AxData」，`lgdb_fetch.py` 等 17 个
+`lgdb_*.py` 已分三批全部删除，代码侧不再有 LGDB 直连。`fuyao` 插件仍保留。
 
 ---
 

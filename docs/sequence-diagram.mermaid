@@ -62,7 +62,7 @@ sequenceDiagram
         V->>V: 写缓存 (rt:round, ts)
         V-->>Q: records
     end
-    Q->>Q: covers_etf_realtime=True → 跳过 _fetch_etf_realtime_via_bridge()
+    Q->>Q: covers_etf_realtime=True → ETF 由 AxData 自身覆盖（3021 桥补齐已于 2026-11-13 下线）
 
     Note over K,A: 降级（R-05 / AC-8）
     alt AxData 不可达（日K/分钟）

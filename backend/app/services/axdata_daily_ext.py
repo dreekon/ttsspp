@@ -2,9 +2,10 @@
 
 为什么单独一个模块
 ------------------
-`lgdb_daily_ext_backfill` 是**逐标的**打 LGDB `日k:{code}:{ymd}` 取扩展字段，
-一个交易日 ≈ 7.6k 次请求。AxData 侧 `daily` 已经把这些列落成宽表，一次按日
-窗口查询就能拿全，所以停 LGDB 后需要一条**同形状、同口径**的写入路径。
+`kline_daily_ext` 原先由 LGDB 逐标的回补工具（2026-11-13 删除）打
+`日k:{code}:{ymd}` 取扩展字段，一个交易日 ≈ 7.6k 次请求。AxData 侧 `daily`
+已经把这些列落成宽表，一次按日窗口查询就能拿全，所以停 LGDB 后需要一条
+**同形状、同口径**的写入路径（表契约与写分区原语见 `kline_ext_schema`）。
 
 口径对齐（2026-11-09 实测，13 个数值列逐字段 0 差异）
 ----------------------------------------------------
@@ -36,7 +37,7 @@ import polars as pl
 
 from app.plugins.axdata.client import AxDataClient
 from app.plugins.axdata.mapping import date_to_vendor, to_date, to_symbol
-from app.services.lgdb_daily_ext_backfill import (
+from app.services.kline_ext_schema import (
     ETF_TABLE,
     SCHEMA,
     TABLE,

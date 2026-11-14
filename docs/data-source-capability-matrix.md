@@ -257,6 +257,6 @@ TSP 对 eltdx 的实际依赖只有三块：`ext_limit_board`（涨停/跌停/�
 延时源，且把 `920xxx` 标成 `.SH`）、`etf_realtime_rank_tdx` 做全量（榜单按涨跌幅排序，
 翻页期间漂移 → 重复/漏行）。
 
-**ETF 实时去重门**：`quote_service._fetch_full_market_quotes` 原本无条件追加
-`_fetch_etf_realtime_via_bridge()`（3021 桥）。axdata 声明 `covers_etf_realtime=True`
-后必须跳过桥补齐，否则同一轮里 ETF 会有两份快照。
+**ETF 实时覆盖**：`quote_service._fetch_full_market_quotes` 曾无条件追加 3021 桥的
+ETF 补齐。2026-11-13 起该补齐已下线；ETF/LOF 实时改由数据源自身声明
+`covers_etf_realtime=True`（AxData 即如此）提供，未声明的源本轮只有股票。
