@@ -885,22 +885,10 @@ class QuoteService:
                     now_ts = time.perf_counter()
                     provider = custom_sources.get_provider(provider_name)
                     records = provider.get_realtime()
-                    # ETF/LOF 实时补齐: A 股快照普遍不含 ETF/LOF (fuyao 实测 0 条),
-                    # 只声明 realtime 的股票源会让 etf_symbol_count 恒为 0、ETF 当日
-                    # 日K 只能等盘后聚合。走 LGDB 桥 (10.10.10.10:3021) 的 /realtime
-                    # —— 桥自 v1.3.0 起实时主源就是腾讯 gtimg, 已处理科创板 688
-                    # 股/手单位修正、500 只/批、60s 进程缓存, 不要另写一份直连。
-                    #
-                    # 门控: 已经自带 ETF/LOF 覆盖的源 (如 axdata, 声明
-                    # covers_etf_realtime=True) 必须**跳过**桥补齐 —— 否则同一轮
-                    # 会同时出现「axdata 的 ETF」与「桥的 ETF」两份快照, 下游
-                    # _process_full_market_records 按 symbol 落盘时互相覆盖/重复计数。
-                    if getattr(provider, "covers_etf_realtime", False):
-                        logger.debug("数据源 %s 自带 ETF/LOF 实时覆盖, 跳过 3021 桥补齐", provider_name)
-                    else:
-                        records = records + self._fetch_etf_realtime_via_bridge()
-                    # 订阅缺口补拉必须在桥补齐之后算 received, 否则桥已覆盖的
-                    # ETF 会被再拉一遍, 并把 etf 误记为 partial 走 merge 路径。
+                    # ETF/LOF 覆盖由数据源自身声明 (`covers_etf_realtime`): AxData
+                    # 自带 ETF/LOF 快照; 未声明的源本轮就只有股票, ETF 当日日K
+                    # 只能等盘后聚合。原 LGDB 桥跨源补齐已于 2026-11-13 下线。
+                    # 订阅缺口补拉: 已订阅但本轮没拿到的标的按码补。
                     partial_assets = set()
                     fetch_symbols = getattr(provider, "get_realtime_symbols", None)
                     if callable(fetch_symbols):
@@ -1230,62 +1218,6 @@ class QuoteService:
     # ================================================================
     # 工具
     # ================================================================
-
-    def _fetch_etf_realtime_via_bridge(self) -> list[dict]:
-        """按 ETF/LOF 维表, 经 LGDB 桥的 `/realtime` 补实时快照 → realtime records。
-
-        为什么走桥而不是直连 gtimg:
-          - 桥 (`10.10.10.10:3021/lgdb-tsp-bridge`, v1.3.4) 的 realtime 主源
-            **本来就是腾讯 gtimg** (v1.3.0 起), 且已处理这些坑:
-            · v1.3.2 科创板 688/689 gtimg 返回「股」而非「手」的单位修正
-            · 500 只/批、60s 进程缓存 + 在途请求共享
-            · ts_code/vol/amt/pct 字段归一
-          - 2026-10-26 曾另写一份 `services/gtimg_realtime.py` 直连, 属于重复劳动
-            (少做了 688 单位修正), 已删除。改数据源前先查 `docs/data-structure.md`
-            §三 适配层。
-
-        只取 ETF/LOF 段, 股票由调用方原有的实时源提供, 避免重复行。
-        失败软返回 []: 补量路径不能因为桥抖动让整轮行情失败。
-        开关沿用 realtime_pull_etf (与 TickFlow 路径同语义)。
-        """
-        from app.services import preferences
-
-        if not preferences.get_realtime_pull_etf():
-            return []
-        if self._repo is None:
-            return []
-        try:
-            etf_inst = self._repo.get_etf_instruments()
-        except Exception as e:  # noqa: BLE001
-            logger.warning("ETF 维表读取失败, 本轮跳过 ETF 实时补齐: %s", e)
-            return []
-        if etf_inst.is_empty() or "symbol" not in etf_inst.columns:
-            return []
-        wanted = set(etf_inst["symbol"].cast(pl.Utf8).to_list())
-        if not wanted:
-            return []
-
-        try:
-            from app.data_providers.custom import get_provider, provider_has_dataset
-
-            if not provider_has_dataset("lgdb", "realtime"):
-                logger.warning("lgdb 数据源未注册或未声明 realtime 数据集, 跳过 ETF 实时补齐")
-                return []
-            provider = get_provider("lgdb")
-            raw = provider.get_realtime()
-        except Exception as e:  # noqa: BLE001
-            logger.warning("桥 /realtime ETF 补齐失败: %s", e)
-            return []
-
-        records = [r for r in raw if r.get("symbol") in wanted]
-        if not records:
-            logger.warning(
-                "桥 /realtime 本轮 ETF 命中 0 条 (桥返回 %d 条, 维表 %d 只), 疑似接口异常",
-                len(raw), len(wanted),
-            )
-            return []
-        logger.info("桥 /realtime ETF 补齐: %d/%d 只", len(records), len(wanted))
-        return records
 
     def _collect_monitor_index_symbols(self) -> set[str]:
         """启用中的指数监控规则标的 (asset_type=index & scope=symbols)。"""

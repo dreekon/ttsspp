@@ -4,14 +4,13 @@
 实盘信号的唯一权威口径）。页面只做只读展示，不参与交易决策；参数若要改，必须先改
 交易脚本并重跑回测，再同步本文件的常量。
 
-数据源 = **本地 `kline_etf_daily` 优先，LGDB `日k`（LGDB 直连）兜底**。
+数据源 = **本地 `kline_etf_daily`**（唯一来源）。
 
 历史背景：早期本地表对 LOF（501225/160723）近几年长期缺分区，故只读 LGDB。该缺陷
 已在 LOF 回补（`load_index(max_age_days=1)` 修复 + 95 只 LOF 补进维表）后消失，实测
 最近 60 个分区 160723 缺 0 天、501225 缺 1 天（2026-10-21）、159915/588000 缺 0 天。
-
-降级理由：LGDB 每月有数次数十秒级断连（`ConnectTimeoutError`），直连会让整块动量
-面板不可用。改为本地优先后，仅当本地缺当日或序列不足时回落到 LGDB。
+2026-11-13 起 LGDB `日k` 直连兜底已下线：本地缺数据/停更时该标的动量直接标为
+`unavailable`（fail-closed），不再跨源回退。
 
 口径差异：本地表无 `pct_chg` 列，除息修正所需的涨跌幅由相邻 `close` 反推；该修正
 只在 `pct_chg < -15%`（拆分/大比例分红）时触发，与 ETF 复权因子口径等价。
@@ -21,14 +20,11 @@ from __future__ import annotations
 
 import logging
 import math
-import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-import httpx
 import polars as pl
 
-from app.services import lgdb_fetch
 from app.services.symbol_codec import symbol_from_bare
 
 logger = logging.getLogger(__name__)
@@ -44,12 +40,9 @@ TOP_N = 3                # 持仓跌出前 N 名 → 切换
 RANK_GAP_SWITCH = 0.15   # 第 2~3 名与第 1 名斜率差距 > 15% → 切换
 KLINE_LIMIT = 60         # 取最近 60 根日K（ATR14/ADX 预热足够）
 
-_CACHE_TTL = 600.0       # 日K 历史盘后才会变，10 分钟缓存足够（页面 30s 轮询）
-_CACHE: dict[str, tuple[float, list[dict]]] = {}
-
 # 本地 kline_etf_daily 读取窗口：往回取 180 自然日（覆盖节假日/长假，确保 ≥ KLINE_LIMIT 根）
 _LOCAL_LOOKBACK_DAYS = 180
-# 本地最后一根日K 距今超过该天数 → 视为本地停更，回落 LGDB
+# 本地最后一根日K 距今超过该天数 → 视为本地停更，动量标为不可用
 _LOCAL_STALE_DAYS = 7
 # 交易日历默认位置：backend/app/services/s10_momentum.py → parents[3] 才是仓库根。
 # 有 repo 时优先用 `repo.store.data_dir`（测试/多数据目录部署才拿得到正确日历）。
@@ -125,7 +118,7 @@ def atr14(highs: list[float], lows: list[float], closes: list[float]) -> float |
     return sum(tr[-ATR_PERIOD:]) / ATR_PERIOD
 
 
-# ── 本地日K 读取（首选数据源，失败才回落 LGDB）────────────────────────
+# ── 本地日K 读取（唯一数据源）────────────────────────────────────────
 def _symbol_of(code: str) -> str:
     """6 位代码 → 带交易所后缀的 symbol（走 `symbol_codec` 的唯一判据）。
 
@@ -140,16 +133,17 @@ def _symbol_of(code: str) -> str:
 def _rows_from_local(code: str, repo, today: date | None = None) -> list[dict] | None:
     """本地 `kline_etf_daily` → 同构日K行（升序，最近 KLINE_LIMIT 根）。
 
-    返回 None 表示本地不可用（无 repo / 无该标的 / 序列不足或已过旧），由调用方
-    回落 LGDB。不做缓存：repo 侧已有分区级缓存，这里再缓存反而会在盘后更新后读到旧值。
+    返回 None 表示本地不可用（无 repo / 无该标的 / 序列不足或已过旧），该标的动量
+    标为 `unavailable`。不做缓存：repo 侧已有分区级缓存，这里再缓存反而会在盘后
+    更新后读到旧值。
 
     新鲜度判定：最后一根必须落在最近 `_LOCAL_STALE_DAYS` 个自然日内，否则视为停更
-    （例如回补任务挂了），交回 LGDB 兜底 —— 宁可慢一点，也不给过期的动量数值。
+    （例如回补任务挂了），宁可标不可用，也不给过期的动量数值。
 
-    完整性判定：末尾 SLOPE_PERIOD 根内若缺任一交易日，回落 LGDB。本地 enriched 分区
-    存在已知单日空洞（2026-10-20~10-23 四个分区被股票数据污染后重算丢行，160723/501225
-    在 10-22 缺失），缺一天会让末尾窗口整体错位、斜率偏移约 0.1 —— 这种时候宁可用 LGDB
-    的一手历史，也不拿错位的序列算斜率。
+    完整性判定：末尾 SLOPE_PERIOD 根内若缺任一交易日，视为本地不可靠。本地 enriched
+    分区存在已知单日空洞（2026-10-20~10-23 四个分区被股票数据污染后重算丢行，
+    160723/501225 在 10-22 缺失），缺一天会让末尾窗口整体错位、斜率偏移约 0.1 ——
+    这种时候宁可标不可用，也不拿错位的序列算斜率。
     """
     if repo is None:
         return None
@@ -174,11 +168,11 @@ def _rows_from_local(code: str, repo, today: date | None = None) -> list[dict] |
     last = _to_date(rows[-1].get("date"))
     if last is None or (end - last).days > _LOCAL_STALE_DAYS:
         return None
-    # 完整性：末尾窗口内缺交易日 → 本地不可靠，回落 LGDB
+    # 完整性：末尾窗口内缺交易日 → 本地不可靠，标不可用
     window = [_to_date(r.get("date")) for r in rows[-SLOPE_PERIOD:]]
     data_dir = getattr(getattr(repo, "store", None), "data_dir", None)
     if any(d is None for d in window) or not _is_contiguous(window, data_dir):  # type: ignore[arg-type]
-        logger.debug("S10 动量: 本地日K %s 末尾窗口存在缺日，回落 LGDB", code)
+        logger.debug("S10 动量: 本地日K %s 末尾窗口存在缺日, 动量标为不可用", code)
         return None
     # 本地表无 pct_chg：按相邻 close 反推涨跌幅，供 adjust_for_ex_dividend 识别拆分断崖
     out: list[dict] = []
@@ -204,7 +198,7 @@ def _is_contiguous(days: list[date], data_dir: Path | None = None) -> bool:
     会把节假日判成缺日、也会把「周中缺一天」误判成连续（2026-10-22 空洞即此故，
     错位的 15 日窗口会让斜率偏移约 0.1）。
 
-    日历不可用时退化为「中间只允许周末」：长假后的窗口会被判为不连续并回落 LGDB。
+    日历不可用时退化为「中间只允许周末」：长假后的窗口会被判为不连续并标不可用。
     这是刻意的保守取舍 —— 少用几天本地数据只是慢一点，把缺日当连续会直接算错动量。
     """
     if len(days) < 2:
@@ -248,33 +242,6 @@ def _to_date(v) -> date | None:
         return None
 
 
-# ── LGDB 日K 读取（兜底数据源，带重试 + 进程内缓存）────────────────────
-def _fetch_rows(code: str, *, attempts: int = 3) -> list[dict] | None:
-    """LGDB `日k:<code>:*` → 升序日K行（只保留最近 KLINE_LIMIT 根）。
-
-    桥会**成簇**返空 body（同一请求连发几次随机跳），空 body 按 2s/5s/10s 退避，
-    见 `services/lgdb_fetch.py`；
-    连续失败返回 None，由调用方把该标的的动量标为不可用，不伪造数值。
-    """
-    now = time.time()
-    hit = _CACHE.get(code)
-    if hit and now - hit[0] < _CACHE_TTL:
-        return hit[1]
-    with httpx.Client() as client:
-        rows = lgdb_fetch.vals(client, f"日k:{code}:*", timeout=15.0, attempts=attempts)
-    if not rows:
-        logger.warning("S10 动量: LGDB 日k %s 读取失败（%d 次）", code, attempts)
-        return None
-    rows = [x for x in rows if isinstance(x, dict) and x.get("close") is not None]
-    if not rows:
-        logger.warning("S10 动量: LGDB 日k %s 无可用行", code)
-        return None
-    rows.sort(key=lambda x: str(x.get("date") or ""))
-    rows = rows[-KLINE_LIMIT:]
-    _CACHE[code] = (now, rows)
-    return rows
-
-
 def _num(v) -> float:
     try:
         return float(v)
@@ -294,22 +261,18 @@ def compute(codes: list[str], prices: dict[str, float | None],
     prices: {6 位代码: 盘中现价} —— 仅当最新日K不是今天时才用它替换最后一根 close
     （与脚本 load_klines 的实时价拼接规则一致；盘后已有当日收盘则不动）。
 
-    repo: KlineRepository。传入时优先读本地 `kline_etf_daily`，本地缺数据/停更才回落
-    LGDB；不传（或本地都取不到）时保持原有 LGDB 直连行为。
+    repo: KlineRepository。读本地 `kline_etf_daily`；不传（或本地取不到）时该标的
+    动量标为不可用。
 
     返回 {code: {slope, rank, in_pool, atr14, kline_date, basis}}；basis 取值
-    `local_daily` / `local_daily+realtime` / `lgdb_daily` / `lgdb_daily+realtime` /
-    `unavailable`。取不到日K的标的 slope/rank 为 None（fail-closed，不猜）。
+    `local_daily` / `local_daily+realtime` / `unavailable`。取不到日K的标的
+    slope/rank 为 None（fail-closed，不猜）。
     """
     today_str = (today or date.today()).isoformat()
     out: dict[str, dict] = {}
     slopes: dict[str, float] = {}
     for code in codes:
         rows = _rows_from_local(code, repo, today)
-        src = "local_daily"
-        if not rows:
-            rows = _fetch_rows(code)
-            src = "lgdb_daily"
         if not rows:
             out[code] = {"slope": None, "rank": None, "in_pool": False,
                          "atr14": None, "kline_date": None, "basis": "unavailable"}
@@ -319,13 +282,13 @@ def compute(codes: list[str], prices: dict[str, float | None],
         lows = [_num(r.get("low")) for r in rows]
         pct_chgs = [(_num(r.get("pct_chg")) if r.get("pct_chg") is not None else None) for r in rows]
         kline_date = _norm_date(rows[-1].get("date"))
-        basis = src
+        basis = "local_daily"
         if kline_date != today_str:
             px = prices.get(code)
             if px:
-                # 盘中本地/LGDB 都只有到昨收；用现价替换最后一根 close，斜率才反映当日
+                # 盘中本地日K只有到昨收；用现价替换最后一根 close，斜率才反映当日
                 closes[-1] = float(px)
-                basis = f"{src}+realtime"
+                basis = "local_daily+realtime"
         adjusted = adjust_for_ex_dividend(closes, pct_chgs)
         slope = weighted_slope(adjusted)
         atr = atr14(highs, lows, closes)

@@ -1,7 +1,7 @@
 """S10 ETF 溢价监控 API — 现价(fuyao实时快照) vs T-1净值(AxData `fund_nav` 表)。
 
-净值读取路径由偏好 `fund_nav_source` 决定 (axdata/local/lgdb, 默认 axdata);
-LGDB「基金净值」仅保留为回退, 见 `_load_navs()`。
+净值读取路径由偏好 `fund_nav_source` 决定 (axdata/local, 默认 axdata);
+AxData 不可用时回退本地净值表, 见 `_load_navs()`。
 
 规则口径 (2026-08-07 用户定稿, 搬自 trading/scripts/s10_live_signal.py):
 - 160723 / 513100: 溢价 >10% → ⚠️提示 + 历史胜率 (回测: 160723 后20日胜率23%/均值-6.1%,
@@ -21,7 +21,7 @@ import httpx
 import polars as pl
 from fastapi import APIRouter, Request
 
-from app.services import lgdb_fetch, s10_events, s10_momentum
+from app.services import s10_events, s10_momentum
 from app.services.table_reader import read_table, recent_available_days
 
 logger = logging.getLogger(__name__)
@@ -57,12 +57,15 @@ WIN_RATE_NOTE = {
     "513100": "溢价>10%后20日胜率30%/均值-2.9% (2026-08-07回测)",
 }
 
-_NAV_TABLE = "基金净值"
-# 本地净值表 (首选数据源, 由采集脚本双写维护; LGDB 仅作回退)
+# 本地净值表 (AxData 不可用时的降级源, 由采集脚本双写维护)
 _NAV_LOCAL_PATH = Path(__file__).resolve().parents[3] / "data" / "fund_nav" / "part.parquet"
 _NAV_CACHE: dict[str, dict] = {}   # {code: {date, nav, acc_nav, src}}
 _NAV_CACHE_TS = 0.0
 _NAV_TTL = 600.0  # 净值日内不变, 10 分钟缓存足够
+# 池配置可选清单 (AxData `fund_nav` 近 N 日出现过的代码), 与净值同 TTL
+_NAV_CODES_LOOKBACK_DAYS = 30
+_NAV_CODES_CACHE: list[str] = []
+_NAV_CODES_CACHE_TS = 0.0
 
 # ── gtimg 实时行情 (ETF/LOF 盘中价) ─────────────────────────────
 # 背景 (2026-10-23 实测): fuyao snapshot_all 只返股票 (5578 条全是
@@ -139,21 +142,10 @@ def _gtimg_code_for(code: str) -> str | None:
     return tsp_symbol_to_gtimg(code)
 
 
-def _lgdb_keys(client: httpx.Client, table: str, *, attempts: int = 3) -> list | None:
-    """LGDB keys 查询（统一重试口径见 `services/lgdb_fetch.py`）。
-
-    LGDB 直连 (桥接服务) 会**间歇性返回空 body** (同一请求连发几次, 结果
-    在 68KB 正常 JSON 与 0 字节之间随机跳)。单次失败曾导致 S10 溢价页部分标的
-    拿不到昨收 → 「今日涨跌」列整列 null (10 只里 4 只), 且每轮轮询缺的还不是
-    同一批, 表现为涨跌幅忽有忽无。
-    """
-    return lgdb_fetch.keys(client, table, attempts=attempts)
-
-
 def _load_navs_local() -> dict[str, dict]:
     """本地净值表 data/fund_nav/part.parquet → {code: {date, nav, acc_nav, src}}。
 
-    只取每只代码的最新一条。文件不存在/为空返回 {} (调用方据此回退 LGDB)。
+    只取每只代码的最新一条。文件不存在/为空返回 {} (调用方据此把净值标为缺失)。
     """
     import polars as pl
 
@@ -181,37 +173,10 @@ def _load_navs_local() -> dict[str, dict]:
         return {}
 
 
-def _load_navs_lgdb() -> dict[str, dict]:
-    """LGDB 基金净值表 → {code: {date, nav, acc_nav, src}} (回退路径)。"""
-    out: dict[str, dict] = {}
-    try:
-        with httpx.Client() as c:
-            keys = _lgdb_keys(c, _NAV_TABLE)
-            if not isinstance(keys, list):
-                return out
-            # keys: ["基金净值:159915:2026-10-15", ...] — 每只取最新
-            latest: dict[str, str] = {}
-            for k in keys:
-                parts = k.split(":")
-                if len(parts) < 3:
-                    continue
-                sym, day = parts[1], parts[2]
-                if sym not in latest or day > latest[sym]:
-                    latest[sym] = day
-            for sym, day in latest.items():
-                # 净值是全池依赖 (缺一只整行溢价就空), 必须扛住桥的间歇返空
-                v = _lgdb_get(c, f"{_NAV_TABLE}:{sym}:{day}")
-                if isinstance(v, dict) and v.get("nav") is not None:
-                    out[sym] = {"date": day, "nav": float(v["nav"]), "acc_nav": v.get("acc_nav"), "src": v.get("source")}
-    except Exception as e:  # noqa: BLE001
-        logger.warning("load NAVs from LGDB failed: %s", e)
-    return out
-
-
 def _load_navs_axdata() -> dict[str, dict]:
     """AxData `fund_nav` → {code: {date, nav, acc_nav, src}} (默认路径)。
 
-    只取每只代码最新一条。AxData 不可达/表为空时返回 {} (调用方回退 local/lgdb),
+    只取每只代码最新一条。AxData 不可达/表为空时返回 {} (调用方回退 local),
     但**不吞异常细节** —— 失败原因必须落日志, 否则页面悄悄退回旧表无人察觉。
 
     必须按池代码过滤: `fund_nav` 是历史全表, 每次同步都在增长。不带过滤的
@@ -231,10 +196,9 @@ def _load_navs() -> dict[str, dict]:
     """净值表 → {code: {date, nav, acc_nav, src}}。
 
     取数路径由偏好 `fund_nav_source` 决定 (2026-11-10):
-      axdata — AxData `fund_nav` 表 (默认, 替代 LGDB 直连);
-      local  — data/fund_nav/part.parquet (旧本地表, 采集脚本 09:13 双写);
-      lgdb   — 直连 LGDB「基金净值」表 (旧回退路径)。
-    `axdata` 失败时**回退 local**, 再回退 lgdb: 净值缺一只整行溢价就空, 宁可用旧表
+      axdata — AxData `fund_nav` 表 (默认);
+      local  — data/fund_nav/part.parquet (旧本地表, 采集脚本 09:13 双写)。
+    `axdata` 失败时**回退 local**: 净值缺一只整行溢价就空, 宁可用旧表
     也不能让页面整列 null。进程内缓存 _NAV_TTL (净值日内不变)。
     """
     global _NAV_CACHE, _NAV_CACHE_TS
@@ -257,57 +221,13 @@ def _load_navs() -> dict[str, dict]:
             logger.warning("AxData fund_nav 为空, 回退本地净值表")
             out = _load_navs_local()
             src = "local"
-    elif source == "local":
+    else:
         out = _load_navs_local()
-    if source == "lgdb":
-        out = _load_navs_lgdb()
-    elif not out:
-        out = _load_navs_lgdb()
-        src = "lgdb"
-        if out:
-            logger.warning("本地净值表缺失/为空, 已回退 LGDB (共 %d 只)", len(out))
     if out:
         _NAV_CACHE = out
         _NAV_CACHE_TS = now
         logger.debug("净值表加载完成 (source=%s, %d 只)", src, len(out))
     return _NAV_CACHE
-
-
-def _lgdb_get(client: httpx.Client, table: str, *, attempts: int = 3) -> dict | None:
-    """LGDB get 单键（空 body 按 2s/5s/10s 退避，见 `lgdb_fetch`）。"""
-    return lgdb_fetch.get(client, table, attempts=attempts)
-
-
-def _lgdb_latest_row(client: httpx.Client, code: str) -> dict | None:
-    """LGDB「日k:{code}」字典序最后一根 = 最新交易日整行。取不到返回 None。
-
-    单独抽出共用: 名称回填只关心 name, 昨收回填关心 close/pre_close, 但两者都需要
-    「最新一根」这个动作 (先 keys 再取末键), 避免各自重复实现踩同一坑。
-    """
-    ks = _lgdb_keys(client, f"日k:{code}")
-    if not isinstance(ks, list) or not ks:
-        return None
-    v = _lgdb_get(client, sorted(ks)[-1])
-    return v if isinstance(v, dict) else None
-
-
-def _lgdb_latest_daily(client: httpx.Client, code: str) -> dict | None:
-    """LGDB 日k 最新一根 → {date, close, prev_close}。取不到返回 None。
-
-    用途: ①LOF 兜底现价时一并带上昨收; ②ETF enriched 缺 prev_close 时补昨收。
-    LGDB 同一根日K自带的 pre_close 即交易所口径, 优先于本地推导。
-    """
-    v = _lgdb_latest_row(client, code)
-    if not isinstance(v, dict) or v.get("close") is None:
-        return None
-    day = str(v.get("date") or "")
-    if len(day) == 8:  # LGDB 日期是 20261019 形态
-        day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
-    return {
-        "date": day,
-        "close": float(v["close"]),
-        "prev_close": float(v["pre_close"]) if v.get("pre_close") is not None else None,
-    }
 
 
 def _pick_nav(info: dict | None, today: date) -> tuple[dict | None, str | None]:
@@ -382,8 +302,8 @@ def s10_premium(request: Request):
     cfg = _s10_config()
 
     # ── gtimg 实时快照: S10 唯一的 ETF/LOF 盘中价来源 ──────────────
-    # 必须放在 LOF 兜底与 LGDB 回填之前: gtimg 给的是盘中真价 + 交易所口径昨收,
-    # 优先级高于「昨日 enriched 收盘价」。拿不到的标的保持原状, 由后续 LGDB 兜底。
+    # 必须放在 items 计算前: gtimg 给的是盘中真价 + 交易所口径昨收,
+    # 优先级高于「昨日 enriched 收盘价」。拿不到的标的保持原状。
     _gtimg_map: dict[str, dict] = {}
     try:
         _pool_codes = sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"]))
@@ -419,76 +339,11 @@ def s10_premium(request: Request):
             if len(_ts) >= 8:
                 _q["quote_date"] = f"{_ts[:4]}-{_ts[4:6]}-{_ts[6:8]}"
 
-    # LOF 兜底 (160723/501225 等场外 ETF-enriched 覆盖不到的): LGDB 日k 最新 close
-    # 放在 items 计算前, 保证循环内可取到。昨收同表带出, 供「今日涨跌」列使用。
-    try:
-        with httpx.Client() as c:
-            for code in sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"])):
-                ex = "sh" if code[0] in "569" else ("bj" if code.startswith(("920", "43", "83", "87")) else "sz")
-                symbol = f"{code}.{ex.upper()}"
-                if symbol in quote_by_symbol:
-                    continue
-                d = _lgdb_latest_daily(c, code)
-                if d:
-                    quote_by_symbol.setdefault(symbol, {
-                        "symbol": symbol, "last_price": d["close"], "close": d["close"],
-                        "prev_close": d["prev_close"], "quote_date": d["date"],
-                        "src": "lgdb_daily",
-                    })
-    except Exception as e:  # noqa: BLE001
-        logger.warning("LOF lgdb fallback failed: %s", e)
-
-    # ── LGDB 日k「最新一根」按代码取一次, 名称与昨收回填共用 ──────────
-    # 两处都需要最新一根, 却曾各自查一遍 keys (日k 表每只 3600+ 键 ≈ 200KB),
-    # 且名称回填曾用 f"日k:{code}:{今天}" 硬拼当日键 —— LGDB 是历史库, 当日键
-    # 必然不存在, 返回 [] 被 _lgdb_get 判失败并重试 3 次(含退避), 单只白烧 ~0.5s。
-    # 这里一次取齐, 两边都从 _latest_rows 里读。
-    _latest_rows: dict[str, dict] = {}
-    _need_codes: set[str] = set()
-    for code in sorted(set(S10_POOL_DEFAULT) | set(cfg["pool"])):
-        ex = "sh" if code[0] in "569" else ("bj" if code.startswith(("920", "43", "83", "87")) else "sz")
-        q = quote_by_symbol.get(f"{code}.{ex.upper()}")
-        if not isinstance(q, dict):
-            continue
-        # 只补真正缺的: 名称或昨收任一为空才去查 (多数标的 enriched 已齐, 不该白查)
-        if not q.get("name") or (code in cfg["pool"] and q.get("prev_close") is None):
-            _need_codes.add(code)
-    if _need_codes:
-        try:
-            with httpx.Client() as c:
-                for code in sorted(_need_codes):
-                    row = _lgdb_latest_row(c, code)
-                    if isinstance(row, dict):
-                        _latest_rows[code] = row
-        except Exception as e:  # noqa: BLE001
-            logger.debug("LGDB latest row batch skipped: %s", e)
-
-    # LOF 名称回填 (LGDB 日k 行自带 name)
-    for code, row in _latest_rows.items():
-        ex = "sh" if code[0] in "569" else ("bj" if code.startswith(("920", "43", "83", "87")) else "sz")
-        q = quote_by_symbol.get(f"{code}.{ex.upper()}")
-        if isinstance(q, dict) and not q.get("name") and row.get("name"):
-            q["name"] = row["name"]
-
-    # 昨收回填 (ETF enriched 窄表可能缺 prev_close; LGDB 同一根的 pre_close 即交易所口径)
-    for code in cfg["pool"]:
-        sym = f"{code}.SZ" if code[0] in "0123" else f"{code}.SH"
-        q = quote_by_symbol.get(sym)
-        row = _latest_rows.get(code)
-        if isinstance(q, dict) and q.get("prev_close") is None and isinstance(row, dict):
-            if row.get("pre_close") is not None:
-                q["prev_close"] = float(row["pre_close"])
-                day = str(row.get("date") or "")
-                if len(day) == 8:
-                    day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
-                q.setdefault("quote_date", day)
-
     threshold = cfg["threshold"]
     items = []
     # ── 动量口径 (15 日加权斜率 / ATR14 / 候选池排名) ──────────────
     # 与 14:50 实盘信号脚本 s10_live_signal.py 同一套公式 (原语在 services.s10_momentum)。
-    # 数据源优先本地 kline_etf_daily (已完整覆盖 LOF 501225/160723), LGDB 日k 仅作兜底,
-    # 避免 LGDB 数十秒级断连时整块动量面板不可用。
+    # 数据源为本地 kline_etf_daily (已完整覆盖 LOF 501225/160723)。
     # 只做只读展示, 不参与溢价告警判定; 取不到日k的标的 slope/rank 为 null (fail-closed)。
     repo = getattr(request.app.state, "repo", None)
     _mom: dict[str, dict] = {}
@@ -528,9 +383,9 @@ def s10_premium(request: Request):
         if last is not None and nav:
             premium_pct = round((last - nav) / nav * 100, 2)
 
-        # 今日涨跌: 现价 vs 昨收。口径 = 交易所 pct_chg (LGDB 日k 的 pre_close),
+        # 今日涨跌: 现价 vs 昨收。口径 = 交易所 pct_chg (日K 的 pre_close),
         # 因此 LOF 的现价已是当日价、昨收是前一日收, 比例对得上。
-        # 优先级: 实时通道给的 prev_close > LGDB 补的 prev_close;
+        # 优先级: 实时通道给的 prev_close > 日K 补的 prev_close;
         # 只有「日线日期≠今天」时才算 (避免把旧收盘当今日涨跌幅)。
         prev_close = q.get("prev_close") if isinstance(q, dict) else None
         change_pct = None
@@ -732,16 +587,46 @@ def s10_config_get():
         "threshold": cfg["threshold"],
         "defaults": {"pool": sorted(S10_POOL_DEFAULT), "warn": sorted(PREMIUM_WARN_DEFAULT),
                       "strong": sorted(STRONG_POOL_DEFAULT), "threshold": WARN_THRESHOLD_DEFAULT},
-        "available_etfs": sorted({k.split(":")[1] for k in (all_navs_keys() or [])}),
+        "available_etfs": sorted(_nav_codes_axdata()),
     }
 
 
-def all_navs_keys() -> list | None:
+def _nav_codes_axdata() -> list[str]:
+    """AxData `fund_nav` 近 N 日出现过的基金代码 (池配置候选清单)。
+
+    按日期窗口取而不是全表: `fund_nav` 是历史累积表, 全表查询会撞上
+    `/v1/query` 单页上限 (10 万行)。30 日窗口实测约 4.3 万行 / 2150 只,
+    覆盖在售基金绰绰有余。失败返回空清单 (Dialog 只是少几个勾选项)。
+    """
+    global _NAV_CODES_CACHE, _NAV_CODES_CACHE_TS
+    now = time.time()
+    if _NAV_CODES_CACHE and now - _NAV_CODES_CACHE_TS < _NAV_TTL:
+        return _NAV_CODES_CACHE
     try:
-        with httpx.Client() as c:
-            return _lgdb_keys(c, _NAV_TABLE)
-    except Exception:  # noqa: BLE001
-        return None
+        from app.plugins.axdata.client import AxDataClient
+
+        end = date.today()
+        start = end - timedelta(days=_NAV_CODES_LOOKBACK_DAYS)
+        client = AxDataClient()
+        try:
+            codes: set[str] = set()
+            for page in client.query_paged(
+                "fund_nav",
+                fields=["code"],
+                start_date=start.strftime("%Y%m%d"),
+                end_date=end.strftime("%Y%m%d"),
+            ):
+                codes.update(str(r.get("code") or "").strip() for r in page)
+        finally:
+            client.close()
+        out = sorted(c for c in codes if c)
+        if out:
+            _NAV_CODES_CACHE = out
+            _NAV_CODES_CACHE_TS = now
+        return out
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取 AxData fund_nav 代码清单失败: %s", e)
+        return _NAV_CODES_CACHE
 
 
 @router.post("/config")

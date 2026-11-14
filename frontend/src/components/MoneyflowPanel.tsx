@@ -1,7 +1,7 @@
 /**
  * 个股主力资金面板 — /api/moneyflow/daily 近 60 日资金流。
  * 展示: 汇总行(近5/20日主力净额) + ECharts 柱状图(主力净流入, 红涨绿跌)。
- * 数据源: AxData `moneyflow` 表 (默认; 桥 /moneyflow 仅作回退, 单位元)。
+ * 数据源: AxData `moneyflow` 表 (唯一来源, 单位元)。
  */
 import { useEffect, useRef, useState } from 'react'
 import * as echarts from 'echarts'

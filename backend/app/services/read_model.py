@@ -3,7 +3,7 @@
 边界
 ----
 - **行情**（日K、分钟K、复权因子）可以切到 NAS 发布的水位快照读模型；
-- **旁路表**（净值、板块、情绪、龙虎榜、两融、资金流）仍只走 LGDB，
+- **旁路表**（净值、板块、情绪、龙虎榜、两融、资金流）仍走各自数据源直连，
   不假装物理单源。
 
 切换是显式三态，默认 `off`，不允许“悄悄切”：
@@ -53,13 +53,13 @@ def snapshot_dir() -> Path:
 
 
 def route_for(dataset: str) -> str:
-    """数据集应走哪条读路径：read_model / lgdb。"""
+    """数据集应走哪条读路径：read_model / direct（源直连）。"""
     if dataset in BYPASS_DATASETS:
-        return "lgdb"
+        return "direct"
     if dataset not in MARKET_DATASETS:
-        return "lgdb"
+        return "direct"
     if mode() != "on" or not read_model_url():
-        return "lgdb"
+        return "direct"
     return "read_model"
 
 
@@ -79,7 +79,7 @@ def apply_to_config(config):
     for name, dataset in config.datasets.items():
         if name in MARKET_DATASETS and not gate_ok:
             # require_snapshot 开启且快照不新鲜：行情数据集直接不可用（fail-closed），
-            # 旁路表继续走 LGDB，避免“整源一起消失”。
+            # 旁路表继续走各自源直连，避免“整源一起消失”。
             changed = True
             continue
         url = route_url(name, dataset.url)

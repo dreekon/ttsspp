@@ -1,8 +1,7 @@
 /**
  * 交易记录页 — 同花顺历史成交导入后的流水 / 持仓 / 汇总。
  *
- * 数据来源: LGDB「资金流水」表（读服务在 NAS 10.10.10.10:7899，见
- * backend/app/services/lgdb_endpoint.py），由
+ * 数据来源: 本地 `data/user_trades/part.parquet`（单文件全历史），由
  * scripts/trading/scripts/import_trades.py 从同花顺「历史成交」导出导入。
  * 本页只读，不提供录入 —— 保证账目只有导出这一个入口。
  *
@@ -119,7 +118,7 @@ export function Trades() {
           <h1 className="text-lg font-semibold">交易记录</h1>
           {health && (
             <span className="text-xs text-muted">
-              LGDB 资金流水 {health.rows} 条 · {health.days} 个交易日
+              本地流水 {health.rows} 条 · {health.days} 个交易日
               {health.first && health.last ? ` · ${health.first} ~ ${health.last}` : ''}
             </span>
           )}

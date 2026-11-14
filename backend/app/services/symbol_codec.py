@@ -4,13 +4,13 @@
 
 为什么要有这个模块
 ------------------
-成交/持仓（`data/user_trades/part.parquet`）、LGDB 回报、自选导入拿到的都是
+成交/持仓（`data/user_trades/part.parquet`）、外部回报、自选导入拿到的都是
 **裸 6 位代码**（`600519`），而 `kline_daily` / `kline_etf_daily` / `instruments*`
 里存的是 **带交易所后缀的 symbol**（`600519.SH`）。这条转换规则过去只散落在
 skill 与 docs 里、由每个调用方各自重写一遍，于是出现过分叉（每处分叉都是真实事故）：
 
-    lgdb_backfill_lof_etf.bare_code_to_symbol   北交所最前 + 569→SH   ✅ 与维表一致
-    lgdb_minute_backfill.bare_to_symbol         同上 + 9→SH            ✅（9 段只剩沪 B 900xxx）
+    lgdb_backfill_lof_etf.bare_code_to_symbol   北交所最前 + 569→SH   ✅ 与维表一致（2026-11-14 随 LGDB 工具删除）
+    lgdb_minute_backfill.bare_to_symbol         同上 + 9→SH            ✅（9 段只剩沪 B 900xxx；已删除）
     s10_momentum._symbol_of                     569→SH 在北交所之前    ⚠️ 顺序反了，只是运气好
     dragon_tiger._normalize_ticker              920xxx 返回 None       ❌ 北交所券源被静默丢弃
     ext_data.normalize_symbol 维表查不到时回退   6→SH 其余→SZ           ❌ ETF 全进股票分支
@@ -23,7 +23,8 @@ skill 与 docs 里、由每个调用方各自重写一遍，于是出现过分�
 **维表优先，规则兜底。** 裸码先在 `instruments`（股票）与 `instruments_etf`
 （ETF/LOF）两张维表里查 `code → symbol`：实测两张表 code 唯一且互不重叠
 （5890 + 2269 只），所以维表命中即确定，不存在歧义。维表缺失（新上市、维表未同步）
-才回退纯规则，规则口径与 5 个 lgdb 回补脚本逐字一致 —— **北交所判断必须排最前**。
+才回退纯规则，规则口径与历史上那批回补脚本（2026-11-13/14 已删除）逐字一致 ——
+**北交所判断必须排最前**。
 
 不要在本模块之外再写 `.SH/.SZ/.BJ` 的拼接；也不要拿 `resolve_asset_type`
 代替本模块：它吃的是**带后缀**的 symbol，裸码一律落到 "stock" 分支。
@@ -73,7 +74,9 @@ def bare_code(code: str | None) -> str:
 def symbol_from_bare(code: str | None) -> str | None:
     """纯规则：裸 6 位代码 → symbol（不查维表）。无法判定返回 None。
 
-    与 `lgdb_backfill_lof_etf.bare_code_to_symbol` 等 5 个回补脚本同一判据。
+    判据与已删除的历史回补脚本（`lgdb_backfill_lof_etf.bare_code_to_symbol` 等）
+    逐字一致：**北交所必须最先判**。新的 AxData 回补路径不再拼后缀（源端直接给
+    `ts_code`），本函数只服务裸码入口（成交/持仓/自选导入）。
     """
     c = bare_code(code)
     if len(c) != 6 or not c.isdigit():

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""同花顺「历史成交」导出 → LGDB `资金流水` 表。
+"""同花顺「历史成交」导出 → TSP 本地 `data/user_trades/part.parquet`。
+
+个人交易流水是私有账目，不进行情数据平台，只落 TSP 本地 parquet；
+`backend/app/api/trades.py` 直接读这张表。
 
 ## 数据源
 
@@ -33,7 +36,8 @@
 
 ## 幂等
 
-按 `(date, seq)` 主键 `mset` 覆盖；重复导入同一天不产生重复行。
+按 `(date, seq)` 主键去重后**整表重写**（`unique(keep="last")`），重复导入同一天
+不产生重复行；写 tmp 后 `replace` 原子替换，读侧不会读到半个文件。
 
 ## 用法
 
@@ -44,21 +48,15 @@
 from __future__ import annotations
 
 import argparse
-import os
-import sys
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
 JZZ_CODE = "132001"
 SOURCE = "ths_trades"
 
-# 本地 parquet（读侧主源）。LGDB 是备份 + 原始归档。
-# 为什么本地优先: LGDB 的 keys/vals 是全库扫描（约 2000 万 key），单次查询
-# 实测 45~75 秒；且每日 18:00 同步期间 stockdb 会停机 15+ 分钟，完全不可用。
-# 落本地后读侧毫秒级，与 data/fund_nav/part.parquet 同架构。
+# 本地 parquet（读侧唯一来源）。落盘名固定 `part.parquet`：这是单文件表契约，
+# 不是 `date=` 分区（见 backend/tests/test_no_part_parquet_literals.py）。
 LOCAL_PARQUET = Path(__file__).resolve().parents[3] / "data" / "user_trades" / "part.parquet"
 
 # 列索引（对照表头）
@@ -195,20 +193,8 @@ def write_local(records: list[dict]) -> int:
     return merged.height
 
 
-def write_lgdb(records: list[dict]) -> int:
-    from lgdb_client import make_client
-
-    entries = [
-        {"table": "资金流水", "keys": [r["date"], r["seq"]],
-         "value": {k: v for k, v in r.items()}}
-        for r in records
-    ]
-    make_client().mset(entries)
-    return len(entries)
-
-
 def main() -> int:
-    ap = argparse.ArgumentParser(description="同花顺历史成交 → LGDB 资金流水")
+    ap = argparse.ArgumentParser(description="同花顺历史成交 → 本地 user_trades parquet")
     ap.add_argument("xls")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--keep-jzz", action="store_true")
@@ -236,16 +222,9 @@ def main() -> int:
         print("\n[dry-run] 未写库")
         return 0
 
-    # 本地优先：读侧（/api/trades）用本地，LGDB 写失败不影响主链路
     total = write_local(records)
     print(f"\n✅ 本地 {LOCAL_PARQUET.relative_to(Path(__file__).resolve().parents[3])}: "
           f"共 {total} 条（本次并入 {len(records)}）")
-
-    try:
-        n = write_lgdb(records)
-        print(f"✅ 已写入 LGDB `资金流水`: {n} 条")
-    except Exception as e:  # noqa: BLE001 — LGDB 是备份，失败不回滚本地
-        print(f"⚠️ LGDB 写入失败（本地已落盘，不影响读侧）: {e}")
     return 0
 
 

@@ -49,7 +49,7 @@ const PARAMS_FALLBACK: S10Params = {
 }
 function slopeHint(it: S10Item, period: number): string {
   if (it.slope == null) return '日K 不足或无数据, 斜率不可算'
-  const parts = [`${period}日加权斜率 ${it.slope.toFixed(4)} (${it.slope_basis ?? 'lgdb_daily'})`]
+  const parts = [`${period}日加权斜率 ${it.slope.toFixed(4)} (${it.slope_basis ?? 'local_daily'})`]
   if (it.atr14 != null) parts.push(`ATR14 ${it.atr14.toFixed(4)}`)
   if (it.kline_date) parts.push(`日K至 ${it.kline_date}`)
   return parts.join(' · ')
@@ -334,7 +334,7 @@ export function S10Premium() {
           <span>第1名差距 &gt; {Math.round(p.rank_gap_switch * 100)}% 切换</span>
         </div>
         <div className="mt-1.5 text-[11px] text-muted/80">
-          口径与 14:50 实盘信号脚本 s10_live_signal.py 一致 (日K=LGDB, 盘中用现价替换最后一根收盘) · 只读展示, 不参与溢价告警
+          口径与 14:50 实盘信号脚本 s10_live_signal.py 一致 (日K=本地 kline_etf_daily, 盘中用现价替换最后一根收盘) · 只读展示, 不参与溢价告警
         </div>
       </div>
 

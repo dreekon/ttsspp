@@ -83,7 +83,7 @@ export const QK = {
   limitLadder:          (asOf?: string) => ['limit-ladder', asOf] as const,
   /** S10 溢价快照 (看板卡与 /s10 页共用, 60s 轮询; 不进 SSE 失效前缀 — 净值/日K 不随 tick 变) */
   s10Premium:           ['s10-premium'] as const,
-  /** 交易流水 / 持仓 / 汇总（LGDB 资金流水表, 手动导入后刷新） */
+  /** 交易流水 / 持仓 / 汇总（本地 user_trades parquet, 手动导入后刷新） */
   trades:               ['trades'] as const,
   tradePositions:       ['trade-positions'] as const,
   tradeSummary:         ['trade-summary'] as const,

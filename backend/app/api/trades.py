@@ -1,10 +1,11 @@
-"""/api/trades — 交易流水 (LGDB `资金流水` 表)。
+"""/api/trades — 交易流水（本地 `data/user_trades/part.parquet`）。
 
-数据来源: `scripts/trading/scripts/import_trades.py` 把同花顺导出的资金流水
-Excel 写入 LGDB 的 `资金流水` 表（主键 `(date, seq)`）。
+数据来源: `scripts/trading/scripts/import_trades.py` 把同花顺导出的历史成交
+Excel 写成本地 parquet（主键 `(date, seq)`）。个人账目属于私有数据，不进行情
+数据平台，因此这里只读本地文件、不接任何远端数据源。
 本模块只读，不提供写入端点 —— 导入走脚本，避免误操作改坏账目。
 
-## 表结构（15 字段，见 scripts/trading/scripts/lgdb_schema.py）
+## 表结构（15 字段）
 
     date / trade_date   成交(交收)日 YYYY-MM-DD
     code / name         证券代码 / 名称（资金类流水 code=CASH）
@@ -17,11 +18,12 @@ Excel 写入 LGDB 的 `资金流水` 表（主键 `(date, seq)`）。
     market / source / updated_at
     seq                 合同编号；无合同号的流水用 AUTO-… 合成稳定键
 
-## 为什么带重试
+## 为什么只读本地
 
-LGDB 直连会**间歇性返回空 body**（与 s10_premium 同一问题，实测
-同一请求连发几次结果在正常 JSON 与 0 字节之间随机跳）。单次失败会导致列表
-整页空白，故 keys / get 都带短重试。
+读侧原先走远端 KV 库，其 keys/vals 是全库前缀扫描（库内约 2000 万 key），
+实测单次查询 45~75 秒，且每日 18:00 同步期间服务停机 15+ 分钟。本地 parquet
+是导入脚本每次原子替换落盘的完整副本，毫秒级可读；文件缺失/损坏时返回空表
+并给出明确错误，不静默换源。
 """
 from __future__ import annotations
 
@@ -30,25 +32,16 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-import httpx
 from fastapi import APIRouter, Query
 
-from app.services import lgdb_fetch
+from app.config import settings
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/trades", tags=["trades"])
 
-_TABLE = "资金流水"
-
 # 资金类流水（无证券代码）的占位 code
 CASH_CODE = "CASH"
-
-# 本地 parquet（读侧主源）。LGDB 是备份。
-# 为什么本地优先: LGDB 的 keys/vals 是全库前缀扫描（库内约 2000 万 key），
-# 实测单次查询 45~75 秒；且每日 18:00 同步期间 stockdb 停机 15+ 分钟完全不可用。
-# 与 data/fund_nav/part.parquet 同架构：本地主 + 远端备。
-_LOCAL_PARQUET = Path(__file__).resolve().parents[3] / "data" / "user_trades" / "part.parquet"
 
 # 操作名。历史成交导出用「买入/卖出」，交割单用「证券买入/证券卖出」，
 # 两版共存过一段时间，故两种写法都要认。
@@ -57,31 +50,20 @@ SELL_ACTIONS = ("卖出", "证券卖出")
 TRADE_ACTIONS = BUY_ACTIONS + SELL_ACTIONS + ("通用回购逆回", "通用回购逆回购")
 
 
-def _lgdb_keys(client: httpx.Client, table: str, *, attempts: int = 3) -> list | None:
-    """LGDB keys（空 body 按 2s/5s/10s 退避，见 `services/lgdb_fetch.py`）。"""
-    return lgdb_fetch.keys(client, table, timeout=15.0, attempts=attempts)
-
-
-def _lgdb_get(client: httpx.Client, key: str, *, attempts: int = 3) -> dict | None:
-    return lgdb_fetch.get(client, key, timeout=15.0, attempts=attempts)
-
-
-def _parse_key(key: str) -> tuple[str, str] | None:
-    """`资金流水:2026-10-23:0155000929` → (date, seq)。"""
-    parts = key.split(":")
-    if len(parts) < 3:
-        return None
-    return parts[1], ":".join(parts[2:])
+def _local_parquet() -> Path:
+    """本地交易流水表（单文件全历史）。跟随 `settings.data_dir`，支持 DATA_DIR 覆盖。"""
+    return Path(settings.data_dir) / "user_trades" / "part.parquet"
 
 
 def _load_local() -> list[dict]:
-    """读本地 parquet（主源）。文件不存在/损坏返回 []。"""
+    """读本地 parquet。文件不存在/损坏返回 []（由调用方 fail-closed）。"""
     import polars as pl
 
-    if not _LOCAL_PARQUET.exists():
+    path = _local_parquet()
+    if not path.exists():
         return []
     try:
-        df = pl.read_parquet(_LOCAL_PARQUET)
+        df = pl.read_parquet(path)
     except Exception as e:  # noqa: BLE001
         logger.warning("本地 user_trades parquet 读取失败: %s", e)
         return []
@@ -97,47 +79,14 @@ def _load_local() -> list[dict]:
     return out
 
 
-def _load_all() -> list[dict]:
-    """读全表 → record 列表（按 date 升序、seq 升序）。
-
-    本地 parquet 优先（毫秒级）；本地缺失才回退 LGDB 逐条 get（慢，45~75s）。
-    """
-    local = _load_local()
-    if local:
-        return local
-    logger.warning("本地 user_trades 为空，回退 LGDB（慢，约 45-75s）")
-    return _load_all_lgdb()
-
-
-def _load_all_lgdb() -> list[dict]:
-    """LGDB 全表读取（回退路径）。"""
-    with httpx.Client() as c:
-        keys = _lgdb_keys(c, _TABLE)
-        if not keys:
-            return []
-        parsed = [p for p in (_parse_key(k) for k in keys) if p]
-        # 按日期升序，但**同日保持 keys 原序**（Excel 导出为时间倒序，
-        # 原序下同一天第一条即当日最后一笔成交，其 position_balance 才是当日终值）。
-        # 用 enumerate 作稳定化键，避免 sort 打乱同日内顺序。
-        parsed = [p for _, p in sorted(enumerate(parsed), key=lambda x: (x[1][0], x[0]))]
-        out: list[dict] = []
-        for d, seq in parsed:
-            v = _lgdb_get(c, f"{_TABLE}:{d}:{seq}")
-            if v:
-                v.setdefault("date", d)
-                v.setdefault("seq", seq)
-                out.append(v)
-    return out
-
-
 @router.get("/health")
 def trades_health() -> dict:
-    """本地 parquet 规模 + 数据来源。不再查 LGDB（keys 要 45-75s）。"""
+    """本地 parquet 规模 + 数据来源。"""
     recs = _load_local()
     if not recs:
         return {"ok": False, "rows": 0, "days": 0, "first": None, "last": None,
                 "source": "none",
-                "error": f"本地 {_LOCAL_PARQUET} 不存在或为空，请先跑 import_trades.py"}
+                "error": f"本地 {_local_parquet()} 不存在或为空，请先跑 import_trades.py"}
     days = sorted({str(r.get("date")) for r in recs if r.get("date")})
     return {
         "ok": True,
@@ -159,9 +108,9 @@ def list_trades(
     limit: int = Query(500, ge=1, le=5000),
 ) -> dict:
     """交易流水列表（按日期倒序，最新在前）。"""
-    recs = _load_all()
+    recs = _load_local()
     if not recs:
-        return {"items": [], "total": 0, "error": "LGDB 资金流水表为空或不可用"}
+        return {"items": [], "total": 0, "error": "本地交易流水表为空或不可用"}
 
     if start:
         recs = [r for r in recs if str(r.get("date")) >= start]
@@ -185,7 +134,7 @@ def trades_summary(
     end: str | None = Query(None, description="结束日期 YYYY-MM-DD"),
 ) -> dict:
     """按标的汇总：买卖次数/数量/金额/费用，用于看「在这只上买卖了多少」。"""
-    recs = _load_all()
+    recs = _load_local()
     if start:
         recs = [r for r in recs if str(r.get("date")) >= start]
     if end:
@@ -235,7 +184,7 @@ def current_positions(as_of: str | None = Query(None, description="截止日期 
     口径：买入 qty - 卖出 qty = 持仓股数；成本用加权平均买入价估算
     （不含费用，仅作参考，非会计口径）。空头/已清仓的标的不返回。
     """
-    recs = _load_all()
+    recs = _load_local()
     if as_of:
         recs = [r for r in recs if str(r.get("date")) <= as_of]
 

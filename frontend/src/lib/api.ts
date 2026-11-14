@@ -2715,7 +2715,7 @@ export interface S10StrategyParams {
   rank_gap_switch: number
 }
 
-/** 交易流水（LGDB 资金流水表，由 scripts/trading/scripts/import_trades.py 导入） */
+/** 交易流水（本地 data/user_trades/part.parquet，由 scripts/trading/scripts/import_trades.py 导入） */
 export interface TradeRecord {
   date: string
   trade_date: string
@@ -2992,7 +2992,7 @@ export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
 
   /** S10 溢价快照 (二开: api/s10_premium.py, 含动量斜率/候选池排名) */
-  /** 交易流水列表（LGDB 资金流水） */
+  /** 交易流水列表（本地 user_trades parquet） */
   trades: (params?: { start?: string; end?: string; code?: string; action?: string; limit?: number }) => {
     const q = new URLSearchParams()
     if (params?.start) q.set('start', params.start)

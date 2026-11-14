@@ -426,15 +426,15 @@ def get_intraday_minute_source() -> str:
 
 
 # 日K 扩展字段 (`kline_daily_ext` / `kline_etf_daily_ext`) 的写入方。
-#   axdata —— 从 AxData `daily` 宽表一次取全当日行 (2026-11-10 起默认);
-#   lgdb   —— 旧的逐标的 LGDB `日k:{code}:{ymd}` 回补 (保留用于回滚)。
+#   axdata —— 从 AxData `daily` 宽表一次取全当日行 (2026-11-10 起默认, 2026-11-13
+#             起为唯一合法值: LGDB 回补分支已下线)。
 # 只影响**写入方**, 表结构/分区名/读取端完全不变。
-DAILY_EXT_SOURCES = ("axdata", "lgdb")
+DAILY_EXT_SOURCES = ("axdata",)
 _DAILY_EXT_SOURCE_DEFAULT = "axdata"
 
 
 def get_daily_ext_source() -> str:
-    """日K扩展字段写入方。非法值回退默认 axdata (不回退 lgdb, 便于发现配置写错)。"""
+    """日K扩展字段写入方。非法值回退默认 axdata, 便于发现配置写错。"""
     raw = str(load().get("daily_ext_source", _DAILY_EXT_SOURCE_DEFAULT) or "").strip().lower()
     if raw not in DAILY_EXT_SOURCES:
         if raw:
@@ -447,16 +447,16 @@ def get_daily_ext_source() -> str:
 
 
 # S10 溢价页净值读取路径。
-#   axdata —— AxData `fund_nav` 表 (2026-11-10 起默认);
-#   local  —— 旧的本地 `data/fund_nav/part.parquet` (09:13 采集脚本维护);
-#   lgdb   —— 直连 LGDB `基金净值` 表 (旧回退路径)。
-# 只影响读取, 不改变任何表结构; 三种路径的出参都是 {code: {date, nav, acc_nav, src}}。
-FUND_NAV_SOURCES = ("axdata", "local", "lgdb")
+#   axdata —— AxData `fund_nav` 表 (2026-11-10 起默认, 唯一主源);
+#   local  —— 本地 `data/fund_nav/part.parquet` (09:13 采集脚本维护, 仅作 AxData
+#             不可用时的降级; LGDB `基金净值` 直连已下线)。
+# 只影响读取, 不改变任何表结构; 两种路径的出参都是 {code: {date, nav, acc_nav, src}}。
+FUND_NAV_SOURCES = ("axdata", "local")
 _FUND_NAV_SOURCE_DEFAULT = "axdata"
 
 
 def get_fund_nav_source() -> str:
-    """S10 净值读取路径。非法值回退默认 axdata (不回退 local/lgdb, 便于发现配置写错)。"""
+    """S10 净值读取路径。非法值回退默认 axdata, 便于发现配置写错。"""
     raw = str(load().get("fund_nav_source", _FUND_NAV_SOURCE_DEFAULT) or "").strip().lower()
     if raw not in FUND_NAV_SOURCES:
         if raw:
@@ -469,9 +469,9 @@ def get_fund_nav_source() -> str:
 
 
 # 个股资金流读取路径。
-#   axdata —— AxData `moneyflow` 表 (2026-11-10 起默认);
-#   lgdb   —— 旧 LGDB 桥 `/moneyflow` (保留用于回滚)。
-MONEYFLOW_SOURCES = ("axdata", "lgdb")
+#   axdata —— AxData `moneyflow` 表 (2026-11-10 起默认, 2026-11-13 起唯一合法值:
+#             LGDB 桥 `/moneyflow` 回退已下线)。
+MONEYFLOW_SOURCES = ("axdata",)
 _MONEYFLOW_SOURCE_DEFAULT = "axdata"
 
 

@@ -21,7 +21,6 @@ from app.services.daily_partition_audit import (
     symbol_loss_tolerance,
 )
 from app.services.instrument_status import apply_instrument_status
-from app.services.lgdb_endpoint import LGDB_URL as _LGDB_URL
 from app.services.table_reader import (
     has_data,
     partition_day_names,
@@ -50,8 +49,8 @@ _EXCHANGES = ["SH", "SZ", "BJ"]
 # 上游 exchanges.get_instruments(type=etf) 只返回纯 ETF, 不含 LOF/REIT 等基金码段。
 # 这些码段的标的是 2026-10-23 手工并入 instruments_etf 的 (383 只), 上游不会返回;
 # 若 save_etf_instruments 直接整表覆写, 它们会被冲掉 → resolve_asset_type 改判
-# "stock" → LOF 日K/分钟K 去查 kline_daily/kline_minute (那里没有) → 回退 LGDB
-# 拿到陈旧数据。故每次同步都要把这批码段补回去 (见 _preserve_fund_instruments)。
+# "stock" → LOF 日K/分钟K 去查 kline_daily/kline_minute (那里没有) → 拿到空数据。
+# 故每次同步都要把这批码段补回去 (见 _preserve_fund_instruments)。
 _FUND_SYMBOL_PREFIXES = (
     "160", "161", "162", "163", "164", "165", "166", "167", "168", "169",
     "180", "501", "502", "506", "508",
@@ -60,9 +59,6 @@ _FUND_SYMBOL_PREFIXES = (
 # 从 kline_etf_daily 推断基金码段标的时只扫最近若干分区: 实测最近 60 个分区
 # 已覆盖全部 383 只 (0.05s), 全量 5265 分区要 3.2s 且结果相同。
 _FUND_SCAN_PARTITIONS = 60
-
-# LGDB 净值/日K 服务的 key 前缀与地址: 地址统一由 services/lgdb_endpoint 提供
-# (2026-11-01 读服务迁到 NAS, 原直连地址已停服 -> 502)。
 
 
 def _quotes_to_index_instruments(resp) -> pl.DataFrame:
@@ -247,84 +243,6 @@ def _fund_symbols_from_repo(repo: KlineRepository) -> list[str]:
     return sorted(found)
 
 
-def _fetch_fund_names(symbols: list[str]) -> dict[str, str]:
-    """从 LGDB 日K 取基金码段的名称 → {symbol: name}。
-
-    instruments_etf 的 name 是必需列 (前端名称解析依赖), 而 LGDB 日K 行的
-    `name` 字段只有直连 .15:7899 才返回 (走桥 3021 不返回)。取不到的保持
-    symbol 兜底, 不编造名称。
-    """
-    if not symbols:
-        return {}
-    import httpx
-
-    names: dict[str, str] = {}
-    try:
-        with httpx.Client(timeout=10.0) as client:
-            for symbol in symbols:
-                code = symbol.split(".")[0]
-                name = None
-                # 1) 最近几个交易日的精确 key (最快)
-                for day in _recent_trading_days(3):
-                    try:
-                        resp = client.get(
-                            _LGDB_URL,
-                            params={"cmd": "get", "t": f"日k:{code}:{day}", "json": 1},
-                        )
-                        row = resp.json() if resp.status_code == 200 else None
-                        if isinstance(row, dict) and row.get("name"):
-                            name = row["name"]
-                            break
-                    except Exception:  # noqa: BLE001
-                        continue
-                # 2) 停牌/退市标的当日无 key: 取该标的最新一条
-                if not name:
-                    try:
-                        resp = client.get(
-                            _LGDB_URL,
-                            params={"cmd": "vals", "t": f"日k:{code}:*", "json": 1, "num": "-1"},
-                        )
-                        rows = resp.json() if resp.status_code == 200 else None
-                        if isinstance(rows, list) and rows and rows[-1].get("name"):
-                            name = rows[-1]["name"]
-                    except Exception:  # noqa: BLE001
-                        pass
-                if name:
-                    names[symbol] = name
-    except Exception as e:  # noqa: BLE001
-        logger.warning("LGDB 基金名称拉取失败 (名称回退为代码): %s", e)
-    return names
-
-
-def _recent_trading_days(count: int) -> list[str]:
-    """最近 count 个交易日 (YYYYMMDD), 优先取权威日历, 日历不可用时退化为跳周末。
-
-    这只用于 LGDB key 探测, 命不中就换下一个, 多试一天成本 0.01s 级 —— 所以
-    退化路径是可以接受的。但**节假日撞上是真实损失**: 2026 年跳周末会把 19 个
-    节假日当交易日 (春节 5 天/国庆 5 天等), 长假期里连续多天探测全部落空。
-    有日历表时直接用日历, 没有才走旧的近似。
-    """
-    from datetime import date, timedelta
-
-    from app.services import trading_calendar
-
-    today = date.today()
-    data_dir = Path(__file__).resolve().parents[3] / "data"  # backend/app/services/x.py -> repo/data
-    days = trading_calendar.trading_days(
-        today - timedelta(days=count * 3 + 10), today, data_dir
-    )
-    if len(days) >= count:
-        return [d.strftime("%Y%m%d") for d in days[-count:]]
-
-    out: list[str] = []
-    day = today
-    while len(out) < count:
-        if day.weekday() < 5:
-            out.append(day.strftime("%Y%m%d"))
-        day -= timedelta(days=1)
-    return out
-
-
 def _preserve_fund_instruments(
     repo: KlineRepository, upstream: pl.DataFrame
 ) -> pl.DataFrame:
@@ -337,15 +255,14 @@ def _preserve_fund_instruments(
         return upstream
 
     upstream_symbols = set(upstream["symbol"].cast(pl.Utf8).to_list())
-    # AxData 维表是第三路来源: 只查一次, 符号和名称都从这里拿, 避免为同一批
-    # 代码再打一次 LGDB (见 `_fund_symbols_from_axdata` 的自锁说明)。
+    # AxData 维表是第三路来源: 只查一次, 符号和名称都从这里拿。
     axdata_funds = _fund_symbols_from_axdata()
     candidates = set(_fund_symbols_from_repo(repo)) | set(axdata_funds)
     missing = sorted(s for s in candidates if s not in upstream_symbols)
     if not missing:
         return upstream
 
-    # 名称优先沿用现有维表 (已有中文名), 缺失的再从 LGDB 补
+    # 名称优先沿用现有维表 (已有中文名)
     existing_names: dict[str, str] = {}
     try:
         existing = repo.get_etf_instruments()
@@ -356,11 +273,9 @@ def _preserve_fund_instruments(
     except Exception:  # noqa: BLE001
         pass
 
-    # 名称优先级: 现有维表 (中文名最准) > AxData 维表 > LGDB > symbol 兜底
+    # 名称优先级: 现有维表 (中文名最准) > AxData 维表 > symbol 兜底
     axdata_names = {s: axdata_funds[s] for s in missing if s in axdata_funds}
-    need_names = [s for s in missing if s not in existing_names and s not in axdata_names]
-    fetched = _fetch_fund_names(need_names) if need_names else {}
-    names = {**fetched, **axdata_names, **existing_names}
+    names = {**axdata_names, **existing_names}
 
     restored = pl.DataFrame({
         "symbol": missing,
@@ -371,8 +286,9 @@ def _preserve_fund_instruments(
     merged = pl.concat([upstream, restored], how="diagonal_relaxed")
     merged = merged.unique(subset=["symbol"], keep="last").sort("symbol")
     logger.info(
-        "ETF 维表补回基金码段 %d 只 (上游 %d 只, 合并后 %d 只; 名称: AxData %d / LGDB %d)",
-        len(missing), upstream.height, merged.height, len(axdata_names), len(fetched),
+        "ETF 维表补回基金码段 %d 只 (上游 %d 只, 合并后 %d 只; 名称: AxData %d / symbol 兜底 %d)",
+        len(missing), upstream.height, merged.height, len(axdata_names),
+        sum(1 for s in missing if s not in names),
     )
     return merged
 
