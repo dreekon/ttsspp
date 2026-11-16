@@ -79,7 +79,6 @@ WHITELIST_PREFIXES = (
 WRITE_PATHS = {
     ("services/depth_service.py", "DepthService._persist"),
     ("services/kline_sync.py", "_write_minute_partition"),
-    ("services/kline_sync.py", "_migrate_symbol_to_date_partition"),
 }
 
 # 可迁移读点的现状（2026-11-12 迁移完成后：0）。只许下调，不许升。

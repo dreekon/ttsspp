@@ -173,10 +173,10 @@ def incomplete_minute_groups(
 
 def count_remaining_gaps(minute_dir: Path, trade_date: _date, symbols: list[str], now: datetime) -> int:
     """复查刚补拉的分区。源返回空或分区里缺少指定标的时仍算未补齐。"""
-    part = minute_dir / f"date={trade_date}" / "part.parquet"
-    if not part.exists():
+    parts = partition_parquets(minute_dir / f"date={trade_date}")
+    if not parts:
         return len(symbols)
-    df = _read_minute_activity(part, symbols)
+    df = pl.concat([_read_minute_activity(p, symbols) for p in parts], how="diagonal_relaxed")
     expected = _expected_bars_for(trade_date, now.date(), (now.hour, now.minute))
     bad, _ = incomplete_minute_groups(df, minute_dir.parent / "kline_daily", trade_date.isoformat(), expected)
     return len(symbols) - df["symbol"].n_unique() + bad.height

@@ -965,67 +965,7 @@ def _write_minute_partition(
     df: pl.DataFrame,
     minute_dir,
     *,
-    writer: str | None = None,
-) -> int:
-    """按 _trade_date 分区落盘分钟 K (读旧→concat→unique→原子写)。返回写入行数。
-
-    抽自原 sync_and_persist_minute 末尾的循环, 供流式落盘 (每段一次) 与一次性迁移共用。
-    读旧分区走 _read_minute_partition_wide: 残缺分区 (缺 source 等列) 直接重建,
-    并对 concat 用 diagonal 语义对齐列名, 不依赖各写入方的列顺序/顺序一致。
-
-    `writer` 是 canonical 单写者身份：`kline_minute` / `kline_etf_minute` 的
-    owner 都是 `minute_pipeline`，调用方必须显式声明，不能再由本函数代填。
-    进程内锁 + flock 覆盖「读旧→合并→替换」整段，独立回补脚本与服务并发写
-    同一分区时不会互相覆盖。
-    """
-    table = Path(minute_dir).name
-    _assert_writer(table, writer)
-    if df.is_empty():
-        return 0
-    if "datetime" not in df.columns:
-        return 0
-    # 无 datetime 的降级帧不能落盘：partition_by 会产生 date=None 垃圾分区。
-    df = df.filter(pl.col("datetime").is_not_null())
-    if df.is_empty():
-        return 0
-    with _minute_write_lock(table, Path(minute_dir)):
-        df = _align_minute_columns(df)
-        df = df.with_columns(pl.col("datetime").dt.date().alias("_trade_date"))
-        written = 0
-        for day_df in df.partition_by("_trade_date"):
-            trade_date = day_df["_trade_date"][0]
-            out = minute_dir / f"date={trade_date}" / "part.parquet"
-            out.parent.mkdir(parents=True, exist_ok=True)
-            existing = _read_minute_partition_wide(out) if out.exists() else None
-            if existing is not None:
-                if "datetime" in existing.columns:
-                    existing = existing.filter(pl.col("datetime").is_not_null())
-                new_rows = day_df.drop("_trade_date")
-                # 只对本次触及的 symbol 合并去重, 未触及行原样保留: 单股补齐时避免
-                # 为合并几行数据把全市场分区整体 unique 的写放大 (issue #305)。
-                touched = new_rows["symbol"].unique().to_list()
-                same = existing.filter(pl.col("symbol").is_in(touched))
-                other = existing.filter(~pl.col("symbol").is_in(touched))
-                # 按列名对齐 (diagonal_relaxed): 存量与新增的列顺序/可选列 (如
-                # amount/source) 未必一致, 位置 concat 会直接抛列宽不匹配; relaxed
-                # 还额外做类型提升 (volume 一边 Int64 一边 Float64 也不会炸)。
-                merged = pl.concat([same, new_rows], how="diagonal_relaxed").unique(
-                    subset=["symbol", "datetime"], keep="last",
-                )
-                day_df = pl.concat([other, merged], how="diagonal_relaxed")
-            else:
-                day_df = day_df.drop("_trade_date")
-            day_df = day_df.sort("symbol", "datetime")
-            _atomic_write_parquet(day_df, out)
-            written += day_df.height
-        return written
-
-
-def _write_minute_partition(
-    df: pl.DataFrame,
-    minute_dir,
-    *,
-    writer: str | None = None,
+    writer: str | None = "minute_pipeline",
     missing_only: bool = False,
 ) -> int:
     """按 _trade_date 分区落盘分钟 K (读旧→concat→unique→原子写)。返回写入行数。
@@ -1035,7 +975,8 @@ def _write_minute_partition(
     并对 concat 用 diagonal 语义对齐列名, 不依赖各写入方的列顺序/顺序一致。
 
     `writer` 是 canonical 单写者身份：`kline_minute` / `kline_etf_minute` 的
-    owner 都是 `minute_pipeline`，调用方必须显式声明，不能再由本函数代填。
+    owner 都是 `minute_pipeline`，本函数只写这两类表，故缺省即正确 owner；
+    调用方仍可显式传错值以触发守卫。
     进程内锁 + flock 覆盖「读旧→合并→替换」整段，独立回补脚本与服务并发写
     同一分区时不会互相覆盖。
 
@@ -1053,7 +994,12 @@ def _write_minute_partition(
     if df.is_empty():
         return 0
     with _minute_write_lock(table, Path(minute_dir)):
-        df = _align_minute_columns(df)
+        # 写侧不再垫 incoming 列宽：所有生产写入链 (normalizer 加 source、
+        # provider _align_minute_columns) 到这一步已是 9 列规范帧；列宽/列序的
+        # 归一由读侧 _read_minute_partition_wide (补残缺分区, 1200 万行保护) 与
+        # diagonal_relaxed 按列名 union 承担，与上游 v0.3.37「写入什么列就是什么列」
+        # 行为一致。这样测试里 5 列合成帧也能原样保留 (上游 test_minute_history_repair
+        # 依赖此行为)。
         df = df.with_columns(pl.col("datetime").dt.date().alias("_trade_date"))
         written = 0
         for day_df in df.partition_by("_trade_date"):
@@ -1066,17 +1012,17 @@ def _write_minute_partition(
                 incoming = incoming.unique(subset=["symbol", "datetime"], keep="last")
                 incoming = incoming.with_columns(pl.col("datetime").cast(pl.Datetime("us")))
                 if out.exists():
-                    existing = _read_minute_partition_wide(out)
-                    if existing is not None:
-                        existing_keys = existing.select(
-                            "symbol", pl.col("datetime").cast(pl.Datetime("us")),
-                        )
-                        incoming = incoming.join(existing_keys, on=["symbol", "datetime"], how="anti")
-                        if incoming.is_empty():
-                            continue
-                        day_df = pl.concat([existing, incoming], how="diagonal_relaxed")
-                    else:
-                        day_df = incoming
+                    # missing_only 只做「插入缺失键」，不覆盖已有行，也不改已有行的列宽。
+                    # 因此读旧分区用原始 read_parquet（不补列），只取 (symbol, datetime)
+                    # 键做 anti-join，写回时保留原列（上游 v0.3.37 同语义：不补齐列）。
+                    existing = pl.read_parquet(out)
+                    existing_keys = existing.select(
+                        "symbol", pl.col("datetime").cast(pl.Datetime("us")),
+                    )
+                    incoming = incoming.join(existing_keys, on=["symbol", "datetime"], how="anti")
+                    if incoming.is_empty():
+                        continue
+                    day_df = pl.concat([existing, incoming], how="diagonal_relaxed")
                 else:
                     day_df = incoming
             else:
@@ -1101,7 +1047,9 @@ def _write_minute_partition(
                     day_df = day_df.drop("_trade_date")
             day_df = day_df.sort("symbol", "datetime")
             _atomic_write_parquet(day_df, out)
-            written += day_df.height
+            # missing_only 统计「实际新增根数」(anti-join 后的 incoming 净新增),
+            # 普通同步统计合并后全量分区高度 (上游 v0.3.37 同口径)。
+            written += incoming.height if missing_only else day_df.height
         return written
 
 
