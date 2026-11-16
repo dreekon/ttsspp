@@ -31,11 +31,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import requests
-    import lgdb_reader as lgdb
     from config import setup_logging
 except ImportError as exc:  # 裸 python3 缺少依赖时，在 __main__ 给出解释器提示
     requests = None  # type: ignore
-    lgdb = None  # type: ignore
     setup_logging = None  # type: ignore
     _IMPORT_ERROR = exc
 else:
@@ -44,6 +42,7 @@ else:
 log = logging.getLogger(__name__)
 LOG_DIR = os.path.expanduser("~/doc/audit")
 DEFAULT_TSP_HOME = os.environ.get("TSP_HOME", "/Users/admin/projects/tsp")
+DEFAULT_AXDATA_ROOT = os.environ.get("AXDATA_ROOT", "/Users/admin/projects/axdata")
 
 # 仍被 hermes_scripts/*.sh、holdings_manager.py、daily_board_review_v4.py 调用的现役脚本。
 LEGACY_SCRIPTS = (
@@ -282,6 +281,207 @@ def schema_contract():
     }
 
 
+def axdata_core(root):
+    """AxData core 表事实（v3，2026-11-14）。
+
+    只读：不触发采集、不写盘。覆盖两类表形态：
+    - `date=` 分区表（daily / minute / adj_factor）：报最新 6 个分区与行数；
+      注意 minute 是 `trade_date=YYYYMMDD`，要按「有 part 文件」过滤空壳目录。
+    - 单文件表（龙虎榜/涨停/情绪/风向标等）：报总行数 + 日期列 distinct 值与最近日期。
+
+    `stock_basic_exchange` 在 AxData 里是「列了表但没 ingest」，单独返回
+    missing=True，由检查项决定算失败还是只汇报。
+    """
+    if not root:
+        return {"ok": False, "tables": {}, "error": "axdata root not provided"}
+    core = os.path.join(root, "data", "core")
+    if not os.path.isdir(core):
+        return {"ok": False, "tables": {}, "error": "no data/core under %s" % root}
+
+    def _files(d):
+        if not os.path.isdir(d):
+            return []
+        return sorted(
+            os.path.join(d, n) for n in os.listdir(d)
+            if n.endswith(".parquet")
+        )
+
+    def _partitioned(rel, limit=6):
+        base = os.path.join(core, rel)
+        if not os.path.isdir(base):
+            return {"error": "missing %s" % rel}
+        parts = []
+        for name in sorted(os.listdir(base)):
+            if not (name.startswith("date=") or name.startswith("trade_date=")):
+                continue
+            files = _files(os.path.join(base, name))
+            if not files:
+                continue
+            parts.append({
+                "key": name.split("=", 1)[1],
+                "rows": part_rows(files),
+            })
+        return {"kind": "partitioned", "partition_count": len(parts),
+                "recent": parts[-limit:]}
+
+    def _single(rel, date_col, files=None):
+        paths = list(files) if files else [os.path.join(core, rel)]
+        paths = [p for p in paths if os.path.isfile(p)]
+        if not paths:
+            return {"error": "missing %s" % rel}
+        out = {"kind": "single", "rows": part_rows(paths)}
+        if date_col:
+            try:
+                df = pl.read_parquet(paths, columns=[date_col])
+                vals = (
+                    df.select(pl.col(date_col).cast(pl.Utf8))
+                    .to_series().drop_nulls().unique().sort()
+                )
+                out["date_column"] = date_col
+                out["distinct_dates"] = len(vals)
+                out["latest"] = vals.to_list()[-1] if len(vals) else None
+                out["dates"] = vals.to_list()[-10:]
+            except Exception as exc:
+                out["date_error"] = "%s: %s" % (type(exc).__name__, exc)
+        return out
+
+    def _table(rel, date_col):
+        """`data/core/<rel>` 可能是单文件、也可能是 `part.parquet` 或散装文件目录。"""
+        out = _single(rel, date_col)
+        if not out.get("error"):
+            return out
+        base = os.path.join(core, rel)
+        if not os.path.isdir(base):
+            return out
+        files = _files(base)
+        if not files and os.path.isdir(os.path.join(base, "parquet")):
+            files = _files(os.path.join(base, "parquet"))
+        if not files:
+            return out
+        return _single(rel, date_col, files)
+
+    def _daily():
+        """daily 按年份目录存放：`table=daily/parquet/<year>/part.parquet`。"""
+        base = os.path.join(core, "table=daily", "parquet")
+        years = sorted(
+            n for n in os.listdir(base) if os.path.isdir(os.path.join(base, n))
+        ) if os.path.isdir(base) else []
+        if not years:
+            return {"error": "missing table=daily/parquet"}
+        files = _files(os.path.join(base, years[-1]))
+        if not files:
+            return {"error": "missing part under year %s" % years[-1]}
+        out = _single("table=daily/%s" % years[-1], "trade_date", files)
+        out["kind"] = "year-partitioned"
+        out["year"] = years[-1]
+        out["years"] = len(years)
+        try:
+            df = pl.read_parquet(files, columns=["ts_code", "trade_date", "amount"])
+            last = str(df["trade_date"].cast(pl.Utf8).max())
+            today = df.filter(pl.col("trade_date").cast(pl.Utf8) == last)
+            # 停牌/退市码会带一行「只有估值、价格为 null」的记录（fuyao 源），
+            # amount 为 null 不是量级问题，先剔掉再取 top5，null 行数单独回报。
+            priced = today.filter(pl.col("amount").is_not_null())
+            out["amount_top5"] = (
+                priced.sort("amount", descending=True)
+                .head(5)
+                .select(["ts_code", "amount"])
+                .to_dicts()
+            )
+            out["amount_null"] = int(today.height - priced.height)
+            out["latest"] = last
+        except Exception as exc:
+            out["amount_error"] = "%s: %s" % (type(exc).__name__, exc)
+        return out
+
+    tables = {
+        "daily": _daily(),
+        "minute": _partitioned("table=minute/parquet"),
+        "adj_factor": _table("table=adj_factor/parquet", "trade_date"),
+        "dragon_tiger_stock": _table("dragon_tiger_stock.parquet", "trade_date"),
+        "dragon_tiger_seat": _table("dragon_tiger_seat.parquet", "trade_date"),
+        "limit_board": _table("limit_board.parquet", "trade_date"),
+        "market_mood": _table("market_mood.parquet", "date"),
+        "short_term_benchmark": _table("short_term_benchmark.parquet", "trade_date"),
+        "fund_nav": _table("fund_nav.parquet", "date"),
+        "moneyflow": _table("moneyflow.parquet", "trade_date"),
+    }
+
+    sbe = os.path.join(core, "table=stock_basic_exchange")
+    tables["stock_basic_exchange"] = {"missing": not os.path.isdir(sbe)}
+
+    def _parity():
+        """最新交易日的「分钟收盘 vs 日K收盘」对拍。
+
+        为什么拿最新一天：前复权价只有在该日之后还有除权事件时才偏离原始价，
+        最近一天 P_after 恒为 1，所以两者必须相等。803 那类混口径脏数据
+        （分钟被错乘/错除因子）在这一列上会直接露头。
+        """
+        mbase = os.path.join(core, "table=minute", "parquet")
+        if not os.path.isdir(mbase):
+            return {"error": "missing table=minute/parquet"}
+        days = sorted(
+            n for n in os.listdir(mbase)
+            if n.startswith("trade_date=") and _files(os.path.join(mbase, n))
+        )
+        if not days:
+            return {"error": "minute 没有非空分区"}
+        day = days[-1].split("=", 1)[1]
+        mfiles = _files(os.path.join(mbase, days[-1]))
+        try:
+            minute = pl.read_parquet(mfiles, columns=["ts_code", "minute_time", "close"])
+            minute = (
+                minute.sort("minute_time")
+                .group_by("ts_code")
+                .agg(pl.col("close").last().alias("m_close"))
+            )
+        except Exception as exc:
+            return {"error": "read minute: %s: %s" % (type(exc).__name__, exc)}
+
+        base = os.path.join(core, "table=daily", "parquet")
+        years = sorted(
+            n for n in os.listdir(base) if os.path.isdir(os.path.join(base, n))
+        ) if os.path.isdir(base) else []
+        if not years:
+            return {"error": "missing table=daily/parquet"}
+        try:
+            daily = pl.read_parquet(
+                _files(os.path.join(base, years[-1])),
+                columns=["ts_code", "trade_date", "close"],
+            )
+            daily = daily.filter(pl.col("trade_date").cast(pl.Utf8) == day)
+        except Exception as exc:
+            return {"error": "read daily: %s: %s" % (type(exc).__name__, exc)}
+        if daily.is_empty():
+            return {"date": day, "compared": 0, "bad": 0, "samples": [],
+                    "error": "daily 没有 %s 的行" % day}
+
+        joined = minute.join(
+            daily.select(["ts_code", "close"]).rename({"close": "d_close"}),
+            on="ts_code", how="inner",
+        ).filter((pl.col("d_close") > 0) & (pl.col("m_close") > 0))
+        joined = joined.with_columns(
+            (pl.col("m_close") / pl.col("d_close")).alias("ratio")
+        )
+        bad = joined.filter((pl.col("ratio") - 1).abs() > 0.02)
+        samples = (
+            bad.sort("ratio").head(5).select(["ts_code", "ratio"]).to_dicts()
+        )
+        return {
+            "date": day,
+            "compared": int(joined.height),
+            "bad": int(bad.height),
+            "max_dev": float((joined["ratio"] - 1).abs().max() or 0.0),
+            "samples": samples,
+        }
+
+    try:
+        parity = _parity()
+    except Exception:
+        parity = {"error": traceback.format_exc(limit=3)}
+    return {"ok": True, "root": root, "tables": tables, "minute_parity": parity}
+
+
 def main():
     facts = {"ok": True, "partitions": {}, "errors": {}}
     for key, rel in (
@@ -318,6 +518,11 @@ def main():
         facts["schema_contract"] = schema_contract()
     except Exception:
         facts["schema_contract"] = {"ok": False, "error": traceback.format_exc(limit=3)}
+    try:
+        facts["axdata_core"] = axdata_core(sys.argv[2] if len(sys.argv) > 2 else "")
+    except Exception:
+        facts["axdata_core"] = {"ok": False, "tables": {},
+                                "error": traceback.format_exc(limit=3)}
     print(json.dumps(facts, ensure_ascii=False))
 
 
@@ -336,6 +541,8 @@ class Ctx:
                  parquet_facts: Optional[Dict[str, Any]] = None) -> None:
         self.overrides = dict(overrides or {})
         self.parquet_facts = parquet_facts
+        self.axdata_facts: Optional[Dict[str, Any]] = overrides.get("axdata_facts") \
+            if overrides else None
         self.warnings: List[str] = []
         self.details: List[str] = []
 
@@ -388,16 +595,27 @@ class Ctx:
         return str(self.get("url_8888", "http://10.10.10.3:8888")).rstrip("/")
 
     @property
-    def url_bridge(self) -> str:
-        return str(self.get("url_bridge", "http://10.10.10.10:3021/health"))
+    def url_axdata(self) -> str:
+        return str(self.get("url_axdata", "http://127.0.0.1:8666")).rstrip("/")
+
+    @property
+    def axdata_root(self) -> str:
+        return str(self.get("axdata_root", DEFAULT_AXDATA_ROOT))
+
+    @property
+    def rotated_log_paths(self) -> List[str]:
+        """轮转后的历史日志（老日志），F2 只用来判断「是否持续在报」。"""
+        paths = self.get("rotated_log_paths")
+        if paths is not None:
+            return [str(p) for p in paths]
+        return [
+            os.path.join(self.data_dir, "tsp-stderr.log.%s" % i)
+            for i in range(1, 5)
+        ]
 
     @property
     def url_eltdx(self) -> str:
         return str(self.get("url_eltdx", "http://127.0.0.1:8775/health"))
-
-    @property
-    def url_lgdb(self) -> str:
-        return str(self.get("url_lgdb", "http://10.10.10.10:7899")).rstrip("/")
 
     @property
     def today(self) -> date:
@@ -455,7 +673,8 @@ def load_parquet_facts(ctx: Ctx) -> Dict[str, Any]:
     ))
     cmd = ctx.get("parquet_probe_cmd")
     if cmd is None:
-        cmd = [py, "-c", PROBE_SCRIPT, ctx.tsp_home]
+        # v3：第 2 个参数是 AxData 仓库根，探针据此读 core 表事实
+        cmd = [py, "-c", PROBE_SCRIPT, ctx.tsp_home, ctx.axdata_root]
     elif isinstance(cmd, str):
         cmd = shlex.split(cmd)
     else:
@@ -466,8 +685,14 @@ def load_parquet_facts(ctx: Ctx) -> Dict[str, Any]:
             cmd,
             capture_output=True,
             text=True,
-            timeout=float(ctx.get("probe_timeout", 120)),
+            timeout=float(ctx.get("probe_timeout", 180)),
         )
+    except subprocess.TimeoutExpired:
+        # str(TimeoutExpired) 会把整段 -c 脚本拼进消息，报告里会糊成一团；
+        # 这里只报「超时多久、超时后该查什么」。
+        facts = {"ok": False, "error": "parquet 探针超时（>%.0fs）" % float(
+            ctx.get("probe_timeout", 180)
+        )}
     except Exception as exc:
         facts = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
     else:
@@ -509,10 +734,39 @@ def _latest_partition(ctx: Ctx, key: str) -> str:
     return str(parts[-1].get("date"))
 
 
-def _configure_lgdb(ctx: Ctx) -> None:
-    client = lgdb.get_client()
-    client.url = ctx.url_lgdb
-    client.http_timeout = (10.0, float(ctx.get("lgdb_timeout", 120)))
+def _configure_axdata(ctx: Ctx) -> None:
+    """v3（2026-11-14）：TSP 运行时已零 LGDB，历史库检查统一改看 AxData core 表。
+
+    AxData 是本地常驻数据平台（与 TSP 同机），core 表落 parquet。主进程没有
+    pyarrow，所以这里只拼路径、不做解析；真正的行数读取放在 parquet 探针里
+    （axdata_core()），保证一次子进程拿全。
+    """
+
+
+def _axdata_core(ctx: Ctx) -> Dict[str, Any]:
+    facts = _facts(ctx).get("axdata_core")
+    if facts is None:
+        facts = ctx.get("axdata_facts")
+    if not facts:
+        raise AssertionError("axdata_core 事实缺失（parquet 探针未返回该段）")
+    if not facts.get("ok"):
+        raise AssertionError("AxData core 表探测失败: %s" % (
+            str(facts.get("error") or "missing")[:300]
+        ))
+    return facts
+
+
+def _axdata_tables(ctx: Ctx) -> Dict[str, Any]:
+    return dict(_axdata_core(ctx).get("tables") or {})
+
+
+def _axdata_check(ctx: Ctx, key: str) -> Dict[str, Any]:
+    table = _axdata_tables(ctx).get(key)
+    if not table:
+        raise AssertionError("AxData core 表 %s 不在探测结果里" % key)
+    if table.get("error"):
+        raise AssertionError("AxData %s 读取失败: %s" % (key, str(table["error"])[:200]))
+    return table
 
 
 # ---------------------------------------------------------------------------
@@ -546,27 +800,35 @@ def check_a1(ctx: Ctx) -> None:
     ))
 
 
-@check("A2 LGDB 桥")
+@check("A2 AxData API")
 def check_a2(ctx: Ctx) -> None:
+    """v3（2026-11-14）：TSP 的 7 个 provider 全部指向 AxData，AxData API 是新的单点。
+
+    旧检查探的是 LGDB 桥（`10.10.10.10:3021/health` 的 `lgdb_connected`）——
+    TSP 运行时已零 LGDB，那条永远看不到真实链路。
+    """
+    url = ctx.url_axdata + "/health"
     try:
-        resp = requests.get(ctx.url_bridge, timeout=_http_timeout(ctx))
+        resp = requests.get(url, timeout=_http_timeout(ctx))
     except Exception as exc:
-        raise AssertionError("%s 不可达: %s" % (ctx.url_bridge, exc))
+        raise AssertionError("%s 不可达: %s" % (url, exc))
     if resp.status_code != 200:
-        raise AssertionError("%s HTTP %s" % (ctx.url_bridge, resp.status_code))
+        raise AssertionError("%s HTTP %s" % (url, resp.status_code))
     try:
         body = resp.json()
     except ValueError:
-        raise AssertionError("%s 返回非 JSON: %s" % (
-            ctx.url_bridge, (resp.text or "")[:120],
-        ))
+        raise AssertionError("%s 返回非 JSON: %s" % (url, (resp.text or "")[:120]))
     if not isinstance(body, dict):
         raise AssertionError("响应不是 JSON 对象: %s" % (str(body)[:120],))
-    if "lgdb_connected" not in body:
-        raise AssertionError("响应缺 lgdb_connected 键: %s" % (str(body)[:120],))
-    if body.get("lgdb_connected") is not True:
-        raise AssertionError("lgdb_connected=%r" % (body.get("lgdb_connected"),))
-    ctx.note("lgdb_connected=true")
+    if body.get("status") != "ok":
+        raise AssertionError("status=%r" % (body.get("status"),))
+    core = body.get("core") or {}
+    bad = [name for name in ("schema", "query") if not core.get(name)]
+    if bad:
+        raise AssertionError("AxData core 模块不可用: %s" % ", ".join(bad))
+    ctx.note("status=ok service=%r version=%r" % (
+        body.get("service"), body.get("version"),
+    ))
 
 
 @check("A3 eltdx 网关")
@@ -918,6 +1180,50 @@ def check_c6(ctx: Ctx) -> None:
     ctx.note("15 个 code，最新 >= %s" % prev)
 
 
+@check("C7 管道就绪状态")
+def check_c7(ctx: Ctx) -> None:
+    """C1~C6 只报「分区停在哪天」，看不出是源端晚到、管道没跑、还是自己熔断。
+
+    v3（2026-11-14）：直接读 `data/pipeline_state/<交易日>.json`——它是管道自己
+    留下的运行记录（attempts / missing / retry_escalated_at）。11-13 那天就是
+    这里写着 `已熔断`，而 C1 只说「最新分区 11-12 ≠ 11-13」。
+    """
+    prev, _prev2, _opens = _prev_dates(ctx)
+    base = str(ctx.get(
+        "pipeline_state_dir",
+        os.path.join(ctx.data_dir, "pipeline_state"),
+    ))
+    path = os.path.join(base, "%s.json" % prev)
+    if not os.path.isfile(path):
+        raise AssertionError("%s 没有管道运行记录（%s）" % (prev, path))
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise AssertionError("读 %s 失败: %s" % (path, exc))
+    if not isinstance(state, dict):
+        raise AssertionError("%s 不是 JSON 对象" % path)
+
+    missing = [str(x) for x in (state.get("missing") or [])]
+    attempts = state.get("attempts") or []
+    last = attempts[-1] if attempts and isinstance(attempts[-1], dict) else {}
+    if state.get("core_ready") is True and state.get("ext_ready") is True:
+        ctx.note("%s 就绪（%d 轮，最后一轮 %s）" % (
+            prev, len(attempts), last.get("at"),
+        ))
+        return
+    escalated = str(state.get("retry_escalated_at") or "")
+    if escalated:
+        raise AssertionError("%s 管道已熔断（%s 触发），缺口: %s" % (
+            prev, escalated, "; ".join(missing) or "未记录",
+        ))
+    raise AssertionError("%s 管道未就绪（%d 轮，最后一轮 %s%s），缺口: %s" % (
+        prev, len(attempts), last.get("at"),
+        "，trigger=%s" % last.get("trigger") if last.get("trigger") else "",
+        "; ".join(missing) or "未记录",
+    ))
+
+
 # ---------------------------------------------------------------------------
 # D 数据质量
 # ---------------------------------------------------------------------------
@@ -971,79 +1277,68 @@ def check_d2(ctx: Ctx) -> None:
     ctx.note("%s raw/enriched 各 %d 个 symbol，完全一致" % (latest, len(raw)))
 
 
-@check("D3 LGDB 板块 amount")
+@check("D3 AxData 日K amount")
 def check_d3(ctx: Ctx) -> None:
-    rows = ctx.get("sector_rows")
-    if rows is None:
-        dates = lgdb.fetch_recent_dates(
-            lgdb.TABLE_SECTOR, "%Y-%m-%d", limit=1, lookback_days=45,
-        )
-        if not dates:
-            raise AssertionError("每日板块 无数据")
-        data = lgdb.vals(lgdb.TABLE_SECTOR, dates[0])
-        rows = [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
-    if not rows:
-        raise AssertionError("每日板块 最新日期无记录")
-    top = sorted(rows, key=lambda r: _safe_float(r.get("amount")), reverse=True)[:5]
+    """v3：旧版读 LGDB `每日板块` 的 amount；LGDB 已退出 TSP 运行时。
+
+    改为在 AxData `daily` 最新分区上验 amount 口径（单位=元，非千元）：
+    取 amount 最大的 5 行，必须全部为正且量级合理（> 1e6 元）。
+    """
+    daily = _axdata_check(ctx, "daily")
+    if daily.get("rows", -1) <= 0:
+        raise AssertionError("AxData daily 最新年份分区 rows=%s" % daily.get("rows"))
+    top = daily.get("amount_top5")
+    if not top:
+        raise AssertionError("AxData daily 最新分区没有 amount top5 事实")
     bad = [
-        "%s=%s" % (r.get("sector_name") or r.get("sector_code") or "?", r.get("amount"))
-        for r in top
-        if _safe_float(r.get("amount")) <= 0
+        "%s=%s" % (item.get("ts_code") or "?", item.get("amount"))
+        for item in top
+        if _safe_float(item.get("amount")) <= 1e6
     ]
     if bad:
-        raise AssertionError("amount top5 存在非正数: %s" % ", ".join(bad))
-    ctx.note("top5 amount 均 > 0")
+        raise AssertionError("amount top5 存在非正/量级异常: %s" % ", ".join(bad))
+    nulls = int(daily.get("amount_null") or 0)
+    ctx.note("最新 %s，amount top5 均 > 1e6 元（单位=元）%s" % (
+        daily.get("latest"),
+        "，另有 %d 行无价格（停牌/估值行）已剔除" % nulls if nulls else "",
+    ))
 
 
 # ---------------------------------------------------------------------------
-# E LGDB 历史库
+# E AxData core 表（v3：原 LGDB 历史库检查）
 # ---------------------------------------------------------------------------
-@check("E1 LGDB 可达")
+AXDATA_REQUIRED_TABLES = (
+    "daily", "minute", "adj_factor", "fund_nav",
+    "dragon_tiger_stock", "limit_board", "market_mood", "short_term_benchmark",
+)
+
+
+@check("E1 AxData core 表可读")
 def check_e1(ctx: Ctx) -> None:
-    table = str(ctx.get("e1_table", "每日板块"))
-    try:
-        resp = requests.get(
-            ctx.url_lgdb + "/",
-            params={"cmd": "keys", "t": table, "json": "1"},
-            timeout=_http_timeout(ctx),
-        )
-    except Exception as exc:
-        raise AssertionError("%s 不可达: %s" % (ctx.url_lgdb, exc))
-    if resp.status_code != 200:
-        raise AssertionError("HTTP %s" % resp.status_code)
-    try:
-        data = resp.json()
-    except ValueError:
-        raise AssertionError("返回非 JSON")
-    if not isinstance(data, list) or not data:
-        raise AssertionError("keys 返回不是非空数组: %r" % (str(data)[:120],))
-    ctx.note("%s keys=%d" % (table, len(data)))
-
-
-@check("E2 关键表非空")
-def check_e2(ctx: Ctx) -> None:
-    tables = list(ctx.get("lgdb_required_tables", [
-        lgdb.TABLE_SECTOR,
-        lgdb.TABLE_CONCEPT,
-        lgdb.TABLE_SENTIMENT,
-        lgdb.TABLE_LHB,
-        lgdb.TABLE_MARGIN,
-        lgdb.TABLE_NAV,
-        lgdb.TABLE_KLINE,
-    ]))
+    """旧版验 LGDB 可达；v3 验 AxData core 表「有数据、读得动」。"""
     empty = []
     counts = []
-    for table in tables:
+    for name in ctx.get("axdata_required_tables", AXDATA_REQUIRED_TABLES):
         try:
-            value = int(lgdb.len_table(table))
-        except Exception as exc:
-            empty.append("%s: %s: %s" % (table, type(exc).__name__, exc))
+            table = _axdata_check(ctx, name)
+        except AssertionError as exc:
+            empty.append(str(exc))
             continue
-        counts.append("%s=%d" % (table, value))
-        if value <= 0:
-            empty.append("%s: len=%d" % (table, value))
+        # minute 是逐日分区表，探针只报 partition_count 不数行（一天 126 万行
+        # ×451 分区太贵）；所以「非空」判据对它是「有非空分区」。
+        if table.get("kind") == "partitioned":
+            parts = int(table.get("partition_count") or 0)
+            rows = parts
+            counts.append("%s=%d 个非空分区" % (name, parts))
+            if parts <= 0:
+                empty.append("%s: 无非空分区" % name)
+            continue
+        rows = int(table.get("rows", -1))
+        counts.append("%s=%d" % (name, rows))
+        if rows <= 0:
+            empty.append("%s: rows=%d" % (name, rows))
     if empty:
-        raise AssertionError("LGDB 表为空/不可读: %s" % "; ".join(empty))
+        raise AssertionError("AxData core 表为空/不可读: %s" % "; ".join(empty))
 
     trades_path = str(ctx.get(
         "user_trades_path",
@@ -1062,51 +1357,78 @@ def check_e2(ctx: Ctx) -> None:
     ctx.note(", ".join(counts))
 
 
-@check("E3 历史库日期新鲜")
-def check_e3(ctx: Ctx) -> None:
-    prev, prev2, _opens = _prev_dates(ctx)
+@check("E2 AxData 核心表新鲜")
+def check_e2(ctx: Ctx) -> None:
+    """日K / 分钟 / 复权因子 的最新日期必须追上上一交易日。
+
+    index 不在这里：指数按用户 2026-11-14 的决定「保留官方功能」，
+    继续走 TickFlow 回退，是唯一登记在案的永久例外。
+    """
+    prev, _prev2, _opens = _prev_dates(ctx)
     items = []
-    sector = lgdb.fetch_recent_dates(lgdb.TABLE_SECTOR, "%Y-%m-%d", limit=1, lookback_days=45)
-    concept = lgdb.fetch_recent_dates(lgdb.TABLE_CONCEPT, "%Y-%m-%d", limit=1, lookback_days=45)
-    sentiment = lgdb.fetch_recent_dates(lgdb.TABLE_SENTIMENT, "%Y%m%d", limit=1, lookback_days=45)
-    lhb = lgdb.fetch_lhb_recent_dates(limit=1, lookback_days=45)
-    margin = lgdb.fetch_recent_dates(lgdb.TABLE_MARGIN, "%Y-%m-%d", limit=1, lookback_days=45)
-    nav = lgdb.fetch_latest_nav_date(lookback_days=14)
 
-    # 日k 是 2000 万键级大表，读超时给足 60s。
-    client = lgdb.get_client()
-    old_timeout = client.http_timeout
-    if isinstance(old_timeout, tuple):
-        client.http_timeout = (old_timeout[0], max(60.0, float(old_timeout[1])))
-    else:
-        client.http_timeout = (10.0, max(60.0, float(old_timeout)))
-    try:
-        kline = lgdb.fetch_latest_kline_date(lookback_days=14)
-    finally:
-        client.http_timeout = old_timeout
+    daily = _axdata_check(ctx, "daily")
+    items.append(("daily", daily.get("latest"), prev))
 
-    items.extend([
-        ("每日板块", sector[0] if sector else None, prev),
-        ("每日概念", concept[0] if concept else None, prev),
-        ("每日情绪", sentiment[0] if sentiment else None, prev),
-        ("每日龙虎榜", lhb[0] if lhb else None, prev2),
-        ("每日两融", margin[0] if margin else None, prev2),
-        ("基金净值", nav, prev2),
-        ("日k", kline, prev2),
-    ])
+    minute = _axdata_check(ctx, "minute")
+    recent = minute.get("recent") or []
+    items.append(("minute", recent[-1].get("key") if recent else None, prev))
+
+    adj = _axdata_check(ctx, "adj_factor")
+    if int(adj.get("rows", -1)) <= 0:
+        raise AssertionError("adj_factor rows=%s" % adj.get("rows"))
+
+    nav = _axdata_check(ctx, "fund_nav")
+    items.append(("fund_nav", nav.get("latest"), _prev2))
+
     bad = []
     good = []
     for label, latest, need in items:
-        if not latest:
-            bad.append("%s: 无数据" % label)
-            continue
         value = _as_iso(latest)
-        if value < need:
+        if not value:
+            bad.append("%s: 无数据" % label)
+        elif value < need:
             bad.append("%s: %s < %s" % (label, value, need))
         else:
             good.append("%s=%s" % (label, value))
     if bad:
         raise AssertionError("; ".join(bad))
+    ctx.note(", ".join(good) + ", adj_factor=%d 行" % int(adj.get("rows", -1)))
+
+
+@check("E3 AxData 专题表沉淀")
+def check_e3(ctx: Ctx) -> None:
+    """盯住 N7「专题表逐日沉淀」是否真在发生（旧检查完全没有这一项）。
+
+    这些表的上游接口忽略 trade_date（传哪天都返回最新一天），
+    所以历史只能靠每天采集攒；一旦某天没跑，就永久缺一天。
+    """
+    prev, prev2, _opens = _prev_dates(ctx)
+    min_days = int(ctx.get("topic_min_days", 3))
+    bad = []
+    lags = []
+    good = []
+    for name, label in (
+        ("dragon_tiger_stock", "龙虎榜"),
+        ("limit_board", "涨停板"),
+        ("market_mood", "市场情绪"),
+        ("short_term_benchmark", "短线风向标"),
+    ):
+        table = _axdata_check(ctx, name)
+        latest = _as_iso(table.get("latest"))
+        days = int(table.get("distinct_dates") or 0)
+        if not latest:
+            bad.append("%s: 无数据" % label)
+        elif latest < prev2:
+            bad.append("%s: %s < %s" % (label, latest, prev2))
+        else:
+            good.append("%s=%s(%d 天)" % (label, latest, days))
+            if days < min_days:
+                lags.append("%s 仅 %d 天历史（目标 >= %d）" % (label, days, min_days))
+    if bad:
+        raise AssertionError("; ".join(bad))
+    if lags:
+        ctx.warn("；".join(lags))
     ctx.note(", ".join(good))
 
 
@@ -1188,9 +1510,33 @@ def check_f2(ctx: Ctx) -> None:
                         samples.append(line.strip()[:160])
     except OSError as exc:
         raise AssertionError("读日志 %s 失败: %s" % (path, exc))
+    # v3：tsp-stderr.log 是累积文件，旧版只看当前文件会让「历史里一次故障」
+    # 永久留在 24h 窗口里。这里对轮转后的老日志做「是否持续在报」的补充判断：
+    # 只有老日志也有报错、且当前仍超阈值时，才把「持续」写进结论里（不改变失败/通过）。
+    persisted = 0
+    for old in ctx.rotated_log_paths:
+        if not os.path.isfile(old):
+            continue
+        try:
+            with open(old, "r", encoding="utf-8", errors="replace") as fh:
+                cut = ctx.now - timedelta(hours=24)
+                for line in fh:
+                    m = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3})", line)
+                    if not m:
+                        continue
+                    try:
+                        if datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S,%f") < cut:
+                            continue
+                    except ValueError:
+                        continue
+                    if "[ERROR]" in line or "[CRITICAL]" in line:
+                        persisted += 1
+        except OSError:
+            continue
     if count > threshold:
-        raise AssertionError("最近 24h %d 条 ERROR/CRITICAL > 阈值 %d: %s" % (
-            count, threshold, " | ".join(samples),
+        extra = "；轮转老日志同期还有 %d 条" % persisted if persisted else ""
+        raise AssertionError("最近 24h %d 条 ERROR/CRITICAL > 阈值 %d%s: %s" % (
+            count, threshold, extra, " | ".join(samples),
         ))
     if count:
         ctx.warn("最近 24h %d 条 ERROR/CRITICAL（阈值 %d）: %s" % (
@@ -1370,6 +1716,39 @@ def check_g1(ctx: Ctx) -> None:
     )))
 
 
+# ---------------------------------------------------------------------------
+# I AxData 数据质量（v3 新增）
+# ---------------------------------------------------------------------------
+@check("I1 AxData 分钟口径对拍")
+def check_i1(ctx: Ctx) -> None:
+    """最新交易日：分钟最后一根收盘 必须等于 日K收盘（最新一天 P_after=1）。
+
+    这是 803 symbol·日混口径脏数据的哨兵：错误乘/除因子会让比值偏离 1。
+    阈值默认 2%，只判「有多少只、最大偏离多少」，不阻塞在个别残差上。
+    """
+    parity = _axdata_core(ctx).get("minute_parity") or {}
+    if parity.get("error"):
+        raise AssertionError("分钟对拍失败: %s" % str(parity["error"])[:300])
+    compared = int(parity.get("compared") or 0)
+    bad = int(parity.get("bad") or 0)
+    if compared <= 0:
+        raise AssertionError("分钟对拍 0 只可比较（date=%s）" % parity.get("date"))
+    ratio = float(bad) / compared
+    limit = float(ctx.get("minute_parity_bad_ratio", 0.01))
+    msg = "%s 对拍 %d 只，偏离>2%% 共 %d 只（%.2f%%），最大偏离 %.1f%%" % (
+        parity.get("date"), compared, bad, ratio * 100,
+        float(parity.get("max_dev") or 0.0) * 100,
+    )
+    samples = parity.get("samples") or []
+    if samples:
+        msg += "；样例 " + ", ".join(
+            "%s=%.3f" % (s.get("ts_code"), float(s.get("ratio") or 0)) for s in samples
+        )
+    if ratio > limit:
+        raise AssertionError(msg)
+    ctx.note(msg)
+
+
 @check("G2 ETF 维表规模")
 def check_g2(ctx: Ctx) -> None:
     try:
@@ -1502,7 +1881,7 @@ def run_all(ctx: Ctx) -> int:
     log.info("  🩺 交易系统健康检查 v2 - %s", datetime.now().strftime("%Y-%m-%d %H:%M"))
     log.info("=" * 70)
 
-    _configure_lgdb(ctx)
+    _configure_axdata(ctx)
     load_parquet_facts(ctx)
 
     results = []
@@ -1584,7 +1963,7 @@ def run_self_test() -> int:
     log.info("=" * 70)
 
     base = Ctx()
-    _configure_lgdb(base)
+    _configure_axdata(base)
     base_facts = load_parquet_facts(base)
     if not base_facts.get("ok"):
         log.info("  SELFTEST ❌ 基础 parquet 探测 → %s", base_facts.get("error"))
@@ -1679,6 +2058,21 @@ def run_self_test() -> int:
     with open(fake_log, "w", encoding="utf-8") as fh:
         fh.write("%s [ERROR] injected self-test error\n" % stamp)
 
+    # C7：模拟「管道跑过、但没就绪、已经熔断」——11-13 的真实形态。
+    fake_pstate = os.path.join(tmp, "pipeline_state")
+    os.makedirs(fake_pstate, exist_ok=True)
+    with open(os.path.join(fake_pstate, "%s.json" % shifted_prev), "w",
+              encoding="utf-8") as fh:
+        json.dump({
+            "date": shifted_prev,
+            "attempts": [{"at": "%s 15:42:32" % shifted_prev, "trigger": "cron",
+                          "core_ready": False, "ext_ready": False}],
+            "core_ready": False,
+            "ext_ready": False,
+            "missing": ["日K (enriched 分区仅 0/5892 行, 覆盖率 0.0%)"],
+            "retry_escalated_at": "%s 03:00:00" % shifted_prev,
+        }, fh)
+
     fake_prefs = os.path.join(tmp, "preferences.json")
     try:
         with open(base.prefs_path, "r", encoding="utf-8") as fh:
@@ -1689,6 +2083,36 @@ def run_self_test() -> int:
     with open(fake_prefs, "w", encoding="utf-8") as fh:
         json.dump(prefs, fh, ensure_ascii=False)
 
+    # v3：AxData core 事实的坏输入（E1 空表 / E2 不新鲜 / E3 专题不沉淀 / D3 amount 异常）
+    ax_base = base_facts.get("axdata_core") or {}
+
+    def fake_ax(**patch):
+        fake = copy.deepcopy(base_facts)
+        ax = copy.deepcopy(ax_base)
+        ax["ok"] = True
+        ax.setdefault("tables", {})
+        ax["tables"].update(patch.get("tables") or {})
+        if "minute_parity" in patch:
+            ax["minute_parity"] = patch["minute_parity"]
+        fake["axdata_core"] = ax
+        return fake
+
+    ax_empty = fake_ax(tables={"daily": {"rows": 0, "latest": None}})
+    ax_stale = fake_ax(tables={
+        "daily": {"rows": 100, "latest": "2020-01-01"},
+        "minute": {"rows": 100, "recent": [{"key": "20200101", "rows": 100}]},
+    })
+    ax_topic_stale = fake_ax(tables={
+        "dragon_tiger_stock": {"rows": 1, "distinct_dates": 1, "latest": "2020-01-01"},
+        "limit_board": {"rows": 1, "distinct_dates": 1, "latest": "2020-01-01"},
+        "market_mood": {"rows": 1, "distinct_dates": 1, "latest": "2020-01-01"},
+        "short_term_benchmark": {"rows": 1, "distinct_dates": 1, "latest": "2020-01-01"},
+    })
+    ax_amount = fake_ax(tables={
+        "daily": {"rows": 100, "latest": prev,
+                  "amount_top5": [{"ts_code": "bad", "amount": 0.0}]},
+    })
+
     html_stub = _StubHttp("<!doctype html><html><body>SPA</body></html>", "text/html")
     json_stub = _StubHttp('{"status": "ok"}', "application/json")
     html_url = html_stub.start()
@@ -1696,7 +2120,7 @@ def run_self_test() -> int:
 
     cases = [
         ("A1 TSP 面板", {"url_8888": "http://127.0.0.1:9"}, "fail", base_facts),
-        ("A2 LGDB 桥", {"url_bridge": "http://127.0.0.1:9"}, "fail", base_facts),
+        ("A2 AxData API", {"url_axdata": "http://127.0.0.1:9"}, "fail", base_facts),
         ("A3 eltdx 网关", {"url_eltdx": "http://127.0.0.1:9"}, "fail", base_facts),
         ("A4 TSP 服务进程", {"launchd_label": "com.tickflow.hc2_missing"}, "fail", base_facts),
         ("B1 APScheduler 注册任务数", {"expect_jobs": expected_jobs + 1}, "fail", base_facts),
@@ -1714,12 +2138,15 @@ def run_self_test() -> int:
         ("D1 ETF 日K 污染守卫", {"pollution_limit": 1000}, "fail", base_facts),
         ("D2 ETF 日K raw/enriched 一致",
          {"kline_etf_enriched_dir": os.path.join(tmp, "no-enriched")}, "fail", base_facts),
-        ("D3 LGDB 板块 amount",
-         {"sector_rows": [{"sector_name": "bad", "amount": 0}]}, "fail", base_facts),
-        ("E1 LGDB 可达", {"url_lgdb": "http://127.0.0.1:9"}, "fail", base_facts),
-        ("E2 关键表非空", {"lgdb_required_tables": ["__hc2_no_such_table__"]}, "fail", base_facts),
-        ("E3 历史库日期新鲜", {"expect_prev_td": "2099-01-01",
-                              "expect_prev_td2": "2099-01-01"}, "fail", base_facts),
+        ("D3 AxData 日K amount", {}, "fail", ax_amount),
+        ("E1 AxData core 表可读", {}, "fail", ax_empty),
+        ("E2 AxData 核心表新鲜",
+         {"expect_prev_td": "2099-01-01", "expect_prev_td2": "2099-01-01"}, "fail", ax_stale),
+        ("E3 AxData 专题表沉淀", {}, "fail", ax_topic_stale),
+        ("I1 AxData 分钟口径对拍", {}, "fail", fake_ax(minute_parity={
+            "date": "2020-01-01", "compared": 100, "bad": 50, "max_dev": 0.5,
+            "samples": [{"ts_code": "bad", "ratio": 0.5}],
+        })),
         ("F1 现役脚本语法", {"script_targets": ["__hc2_no_such_script__.py"]}, "fail", base_facts),
         ("F2 TSP 日志错误", {"log_path": fake_log, "error_threshold": 0}, "fail", base_facts),
         ("F3 日志与磁盘", {"disk_min_gb": 10 ** 9}, "fail", base_facts),
@@ -1733,10 +2160,13 @@ def run_self_test() -> int:
         ("H4 跨表 symbol 覆盖", {}, "fail", h_fail_h4),
         ("A1 TSP 面板", {"url_8888": html_url}, "fail", base_facts),
         ("A1 TSP 面板", {"url_8888": json_url}, "fail", base_facts),
-        ("A2 LGDB 桥", {"url_bridge": json_url}, "fail", base_facts),
+        # 这里返回 {"status":"ok"} 但缺 core → 必须判失败（真 AxData 一定带 core）
+        ("A2 AxData API", {"url_axdata": json_url}, "fail", base_facts),
         ("C2 ETF 日K", {"today": non_trading_iso}, "fail", fake_c2),
         ("C6 基金净值", {"expect_prev_td": prev, "expect_prev_td2": prev2},
          "fail", fake6_domestic),
+        ("C7 管道就绪状态", {"expect_prev_td": shifted_prev,
+                             "pipeline_state_dir": fake_pstate}, "fail", base_facts),
     ]
 
     by_name = dict(CHECKS)
