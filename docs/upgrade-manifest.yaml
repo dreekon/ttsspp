@@ -11,10 +11,10 @@
 #   - 纯新增测试/文档不需要登记，避免清单变成流水账。
 version: 1
 baseline:
-  commit: 78def8bcabda6cef29e6bf8b580930eede85d5b3
-  describe: v0.3.34
-  version: v0.3.34
-  recorded_at: "2026-11-09"
+  commit: f9cb383c5918c6a88a412f3ce43d59fe81b94ccc
+  describe: v0.3.37
+  version: v0.3.37
+  recorded_at: "2026-11-16"
 core_patches:
 - path: backend/app/api/abnormal.py
   level: L3
@@ -738,7 +738,7 @@ core_patches:
   upgrade_action: 写路径守卫不能被上游的「整分区替换」新入口绕过；新增写入口必须复查。
 - path: frontend/src/components/Layout.tsx
   level: L3
-  purpose: 侧栏新增 S10监控 / 交易记录入口。
+  purpose: 侧栏新增 S10监控 / 交易记录入口（v0.3.37 升级后导航重构为 navigation.ts 的 CORE_NAVIGATION，本文件只剩权限位差异 644→755，导航改动已迁至 frontend/src/lib/navigation.ts 条目）。
   patch_points:
   - nav
   - Gauge
@@ -850,6 +850,15 @@ core_patches:
   - etfWithoutStamp
   tests:
   - frontend/src/lib/minuteTailExtend.test.ts
+  upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
+- path: frontend/src/lib/navigation.ts
+  level: L3
+  purpose: CORE_NAVIGATION 补回二开路由 /s10(S10监控, Gauge) 与 /trades(交易记录, Receipt)；上游 v0.3.37 新增该文件但只含 8 项官方路由。
+  patch_points:
+  - /s10
+  - /trades
+  - CORE_NAVIGATION
+  tests: []
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
 - path: frontend/src/lib/navOrder.ts
   level: L3
