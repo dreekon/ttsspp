@@ -149,3 +149,6 @@ MagicMock/
 
 # 本地 SSH 凭据（禁止入库）
 .ssh/
+
+# MagicMock 自动属性路径残留（测试用裸 MagicMock 当 repo 时 generate 出的假数据目录）
+MagicMock/
