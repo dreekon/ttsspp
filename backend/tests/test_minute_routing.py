@@ -288,7 +288,7 @@ def test_on_chunk_done_wrapped_to_3_args(monkeypatch):
 
 # ---------- 测试 9: get_minute_batch 按 asset_type 拆分调用 sync_minute_batch ----------
 
-def test_get_minute_batch_splits_stock_and_etf(monkeypatch):
+def test_get_minute_batch_splits_stock_and_etf(monkeypatch, tmp_path):
     """get_minute_batch 把 incomplete 拆成 stock/ETF 两组, 分别以
     asset_type='stock'/'etf' 调用 sync_minute_batch, 结果 concat 返回。
 
@@ -311,6 +311,8 @@ def test_get_minute_batch_splits_stock_and_etf(monkeypatch):
     mock_repo = MagicMock()
     mock_repo.get_etf_symbol_set.return_value = {"510300.SH"}
     mock_repo.get_minute_batch.return_value = pl.DataFrame()
+    # 端点补拉读 repo.store.data_dir; 不给会落到 MagicMock 自动路径并在盘上写分区
+    mock_repo.store.data_dir = Path(tmp_path)
 
     # mock capset: 有权限, limits 返回 None (lim.batch 访问被 `if lim else` 守护)
     mock_capset = MagicMock()
@@ -972,7 +974,7 @@ def _healthy_svc(monkeypatch, healthy: bool):
     return svc
 
 
-def test_get_minute_batch_prefer_local_healthy_skips_stock_refetch(monkeypatch):
+def test_get_minute_batch_prefer_local_healthy_skips_stock_refetch(monkeypatch, tmp_path):
     """全量分钟服务健康 + prefer_local: 股票 incomplete 不再批量补拉,
     本地现有数据(哪怕 <90%)直接返回; ETF 不在服务 universe, 维持补拉。"""
     from app.api import kline as kline_api
@@ -987,6 +989,8 @@ def test_get_minute_batch_prefer_local_healthy_skips_stock_refetch(monkeypatch):
         lambda syms, d, asset_type="stock":
         _mock_minute_rows("600519.SH", 100) if asset_type == "stock" else pl.DataFrame()
     )
+    # 端点补拉读 repo.store.data_dir; 不给会落到 MagicMock 自动路径并在盘上写分区
+    mock_repo.store.data_dir = Path(tmp_path)
 
     mock_capset = MagicMock()
     mock_capset.has.return_value = True
@@ -1009,7 +1013,7 @@ def test_get_minute_batch_prefer_local_healthy_skips_stock_refetch(monkeypatch):
     assert result["full_minute_local"] is True
 
 
-def test_get_minute_batch_prefer_local_unhealthy_falls_back(monkeypatch):
+def test_get_minute_batch_prefer_local_unhealthy_falls_back(monkeypatch, tmp_path):
     """服务不健康 (挂了/停了) + prefer_local: 回落现状补拉兜底, 行为与不带标志一致。"""
     from app.api import kline as kline_api
 
@@ -1019,6 +1023,10 @@ def test_get_minute_batch_prefer_local_unhealthy_falls_back(monkeypatch):
     mock_repo = MagicMock()
     mock_repo.get_etf_symbol_set.return_value = set()
     mock_repo.get_minute_batch.return_value = _mock_minute_rows("600519.SH", 100)
+    # 端点补拉读 repo.store.data_dir; 不给会落到 MagicMock 自动路径并在盘上写分区
+    mock_repo.store.data_dir = Path(tmp_path)
+    # 端点补拉读 repo.store.data_dir; 不给会落到 MagicMock 自动路径并在盘上写分区
+    mock_repo.store.data_dir = Path(tmp_path)
 
     mock_capset = MagicMock()
     mock_capset.has.return_value = True
@@ -1037,7 +1045,7 @@ def test_get_minute_batch_prefer_local_unhealthy_falls_back(monkeypatch):
     assert result["full_minute_local"] is False
 
 
-def test_get_minute_batch_no_flag_unaffected_even_if_healthy(monkeypatch):
+def test_get_minute_batch_no_flag_unaffected_even_if_healthy(monkeypatch, tmp_path):
     """不带 prefer_local (策略页等) 即使服务健康也维持现状补拉 — 本轮只辐射自选场景。"""
     from app.api import kline as kline_api
 
@@ -1047,6 +1055,8 @@ def test_get_minute_batch_no_flag_unaffected_even_if_healthy(monkeypatch):
     mock_repo = MagicMock()
     mock_repo.get_etf_symbol_set.return_value = set()
     mock_repo.get_minute_batch.return_value = _mock_minute_rows("600519.SH", 100)
+    # 端点补拉读 repo.store.data_dir; 不给会落到 MagicMock 自动路径并在盘上写分区
+    mock_repo.store.data_dir = Path(tmp_path)
 
     mock_capset = MagicMock()
     mock_capset.has.return_value = True
@@ -1077,7 +1087,7 @@ def _mock_tail_rows(symbol: str, n: int, first: datetime) -> pl.DataFrame:
     })
 
 
-def test_get_minute_batch_leading_hole_triggers_full_day_refetch(monkeypatch):
+def test_get_minute_batch_leading_hole_triggers_full_day_refetch(monkeypatch, tmp_path):
     """前部洞: 首根显著晚于开盘的连续尾部K → 全天重拉, 而非"最后一根+1min"增量。
 
     场景: 盘中重启/停机跨开盘后, 本地只剩 11:20 起的连续尾巴 (11 根)。
@@ -1090,9 +1100,13 @@ def test_get_minute_batch_leading_hole_triggers_full_day_refetch(monkeypatch):
 
     mock_repo = MagicMock()
     mock_repo.get_etf_symbol_set.return_value = set()
+    # 端点补拉读 repo.store.data_dir; 不给会落到 MagicMock 自动路径并在盘上写分区
+    mock_repo.store.data_dir = Path(tmp_path)
     mock_repo.get_minute_batch.return_value = _mock_tail_rows(
         "600519.SH", 11, datetime(2026, 1, 15, 11, 20)
     )
+    # 端点补拉读 repo.store.data_dir; 不给会落到 MagicMock 自动路径并在盘上写分区
+    mock_repo.store.data_dir = Path(tmp_path)
 
     mock_capset = MagicMock()
     mock_capset.has.return_value = True
@@ -1115,7 +1129,7 @@ def test_get_minute_batch_leading_hole_triggers_full_day_refetch(monkeypatch):
     assert len(rows) >= 121
 
 
-def test_get_minute_batch_healthy_does_not_suppress_leading_hole_refetch(monkeypatch):
+def test_get_minute_batch_healthy_does_not_suppress_leading_hole_refetch(monkeypatch, tmp_path):
     """服务健康 + prefer_local: 前部洞的股票仍全天补拉 (服务增量锚定本地最新,
     补不了洞); 纯尾部落后的股票维持不补拉 (服务下一轮会补尾巴)。"""
     from app.api import kline as kline_api
@@ -1128,7 +1142,11 @@ def test_get_minute_batch_healthy_does_not_suppress_leading_hole_refetch(monkeyp
 
     mock_repo = MagicMock()
     mock_repo.get_etf_symbol_set.return_value = set()
+    # 端点补拉读 repo.store.data_dir; 不给会落到 MagicMock 自动路径并在盘上写分区
+    mock_repo.store.data_dir = Path(tmp_path)
     mock_repo.get_minute_batch.return_value = pl.concat([hole_local, stale_local])
+    # 端点补拉读 repo.store.data_dir; 不给会落到 MagicMock 自动路径并在盘上写分区
+    mock_repo.store.data_dir = Path(tmp_path)
 
     mock_capset = MagicMock()
     mock_capset.has.return_value = True
@@ -1153,7 +1171,7 @@ def test_get_minute_batch_healthy_does_not_suppress_leading_hole_refetch(monkeyp
     assert result["full_minute_local"] is True
 
 
-def test_get_minute_batch_normal_open_not_treated_as_leading_hole(monkeypatch):
+def test_get_minute_batch_normal_open_not_treated_as_leading_hole(monkeypatch, tmp_path):
     """无集合竞价K的源首根 09:31/09:35 → 不算前部洞, 维持增量语义 (不全天重拉)。"""
     from app.api import kline as kline_api
 
@@ -1164,6 +1182,8 @@ def test_get_minute_batch_normal_open_not_treated_as_leading_hole(monkeypatch):
     mock_repo.get_etf_symbol_set.return_value = set()
     # 首根 09:31, 仅 5 根 (历史日 expected=240, 根数不足但非洞)
     mock_repo.get_minute_batch.return_value = _mock_minute_rows("600519.SH", 5)
+    # 端点补拉读 repo.store.data_dir; 不给会落到 MagicMock 自动路径并在盘上写分区
+    mock_repo.store.data_dir = Path(tmp_path)
 
     mock_capset = MagicMock()
     mock_capset.has.return_value = True
@@ -1227,7 +1247,7 @@ def test_minute_batch_compress_preference_default_and_toggle(monkeypatch):
     assert prefs.get_minute_batch_compress() is False
 
 
-def _compress_mock_env(monkeypatch, *, compress_on, accept="gzip, deflate"):
+def _compress_mock_env(monkeypatch, *, compress_on, accept="gzip, deflate", tmp_path=None):
     """构造 get_minute_batch 压缩路径的最小 mock 环境, 返回 (mock_request, sync_spy)。"""
     from app.api import kline as kline_api
     from app.services import preferences as prefs
@@ -1240,6 +1260,11 @@ def _compress_mock_env(monkeypatch, *, compress_on, accept="gzip, deflate"):
     mock_repo = MagicMock()
     mock_repo.get_etf_symbol_set.return_value = set()
     mock_repo.get_minute_batch.return_value = _mock_minute_rows("600519.SH", 100)
+    # 端点补拉会读 repo.store.data_dir 判分钟基准标记; 不给定则落到 MagicMock
+    # 自动生成的 "MagicMock/mock.app.state.repo.store.data_dir" 于 cwd, 并在补拉
+    # 落盘时往盘上写分钟分区 (每次跑测试多一个目录, 永不清理)。
+    if tmp_path is not None:
+        mock_repo.store.data_dir = Path(tmp_path)
 
     mock_capset = MagicMock()
     mock_capset.has.return_value = True
@@ -1252,7 +1277,7 @@ def _compress_mock_env(monkeypatch, *, compress_on, accept="gzip, deflate"):
     return mock_request, sync_spy
 
 
-def test_get_minute_batch_gzip_response_when_enabled(monkeypatch):
+def test_get_minute_batch_gzip_response_when_enabled(monkeypatch, tmp_path):
     """开关开 + 客户端接受 gzip + 响应超阈值 → 返回 gzip Response, 解压后 JSON 完整。"""
     import gzip as gzip_mod
 
@@ -1260,7 +1285,7 @@ def test_get_minute_batch_gzip_response_when_enabled(monkeypatch):
 
     from app.api import kline as kline_api
 
-    mock_request, _ = _compress_mock_env(monkeypatch, compress_on=True)
+    mock_request, _ = _compress_mock_env(monkeypatch, compress_on=True, tmp_path=tmp_path)
     result = kline_api.get_minute_batch(
         mock_request, {"symbols": ["600519.SH"], "date": "2026-01-15"}
     )
@@ -1272,13 +1297,13 @@ def test_get_minute_batch_gzip_response_when_enabled(monkeypatch):
     assert len(payload["data"]["600519.SH"]) > 0
 
 
-def test_get_minute_batch_plain_when_disabled(monkeypatch):
+def test_get_minute_batch_plain_when_disabled(monkeypatch, tmp_path):
     """开关关 → 不压缩, 返回 JSON bytes 的未压缩 Response (无 Content-Encoding)。"""
     from fastapi import Response
 
     from app.api import kline as kline_api
 
-    mock_request, _ = _compress_mock_env(monkeypatch, compress_on=False)
+    mock_request, _ = _compress_mock_env(monkeypatch, compress_on=False, tmp_path=tmp_path)
     result = kline_api.get_minute_batch(
         mock_request, {"symbols": ["600519.SH"], "date": "2026-01-15"}
     )
@@ -1287,11 +1312,11 @@ def test_get_minute_batch_plain_when_disabled(monkeypatch):
     assert "600519.SH" in json.loads(result.body)["data"]
 
 
-def test_get_minute_batch_plain_without_accept_encoding(monkeypatch):
+def test_get_minute_batch_plain_without_accept_encoding(monkeypatch, tmp_path):
     """开关开但客户端未声明 gzip (如裸 curl) → 尊重协商, 原样返回。"""
     from app.api import kline as kline_api
 
-    mock_request, _ = _compress_mock_env(monkeypatch, compress_on=True, accept=None)
+    mock_request, _ = _compress_mock_env(monkeypatch, compress_on=True, accept=None, tmp_path=tmp_path)
     result = kline_api.get_minute_batch(
         mock_request, {"symbols": ["600519.SH"], "date": "2026-01-15"}
     )
