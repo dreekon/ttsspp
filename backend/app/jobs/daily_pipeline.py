@@ -60,7 +60,8 @@ def _prune_partial_enriched_partitions(daily_dir: Path, enriched_dir: Path) -> l
                     raise ValueError("daily 缺少 symbol/open/high, 无法判断有效标的覆盖")
                 columns = [c for c in ("symbol", "open", "high", "volume", "amount") if c in schema]
                 daily = pl.read_parquet(path, columns=columns)
-                expected.update(filter_halt_days(daily)["symbol"].drop_nulls().to_list())
+                # 本函数只处理股票目录 kline_daily, 零成交判据对股票仍启用
+                expected.update(filter_halt_days(daily, asset_type="stock")["symbol"].drop_nulls().to_list())
             actual: set[str] = set()
             for path in part.glob("*.parquet"):
                 actual.update(pl.read_parquet(path, columns=["symbol"])["symbol"].drop_nulls().to_list())

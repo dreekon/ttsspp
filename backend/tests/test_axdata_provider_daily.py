@@ -31,16 +31,18 @@ def _rows(name: str) -> list[dict]:
 
 
 class FakeDailyClient:
-    """假 AxDataClient: 按 `daily`/`minute` 表返回抓包 fixture, 记录调用窗口。"""
+    """假 AxDataClient: 按 `daily`/`index_daily`/`minute` 表返回抓包 fixture, 记录调用窗口。"""
 
     def __init__(
         self,
         *,
         rows: list[dict] | None = None,
+        index_rows: list[dict] | None = None,
         minute_rows: list[dict] | None = None,
         error: Exception | None = None,
     ) -> None:
         self.rows = rows or []
+        self.index_rows = index_rows or []
         self.minute_rows = minute_rows or []
         self.error = error
         self.calls: list[tuple[str, str, str]] = []
@@ -50,7 +52,12 @@ class FakeDailyClient:
         self.calls.append((table, start_date, end_date))
         if self.error is not None:
             raise self.error
-        data = self.rows if table == "daily" else self.minute_rows
+        if table == "daily":
+            data = self.rows
+        elif table == "index_daily":
+            data = self.index_rows
+        else:
+            data = self.minute_rows
         # 与真实服务同语义: start_date/end_date 为闭区间的 YYYYMMDD 字符串
         window = [
             row for row in data
@@ -211,14 +218,43 @@ def test_vol_unit_change_penetrates_provider_instead_of_empty_frame() -> None:
         list(provider.iter_daily(["000001.SZ"], START, END))
 
 
-def test_index_asset_type_yields_nothing() -> None:
-    """AxData daily 无指数行 → 空手而归, 让上层回退原源 (不能返回成功空表清零)。"""
-    client = FakeDailyClient(rows=_rows("query_daily.json"))
+def test_index_asset_type_uses_index_daily_table() -> None:
+    """指数走独立 index_daily 表 (2026-11-17 起), 不再空手而归回退原源。"""
+    index_rows = [
+        {"ts_code": "000001.SH", "trade_date": "20261105", "open": 3658.72, "high": 3670.0,
+         "low": 3630.0, "close": 3634.35, "vol": 472_293_660, "amount": 5.4e11,
+         "vol_unit": "lot", "name": "上证指数", "index_type": "official_index", "source": "fuyao"},
+    ]
+    client = FakeDailyClient(rows=_rows("query_daily.json"), index_rows=index_rows)
     provider = AxDataProvider(client=client)
-    frames = list(provider.iter_daily(["000001.SH"], START, END, asset_type="index"))
-    assert frames == []
-    assert client.calls == []
-    assert provider.get_daily(["000001.SH"], START, END, asset_type="index").is_empty()
+    frame = provider.get_daily(["000001.SH"], START, END, asset_type="index")
+
+    assert frame.height == 1
+    assert frame.columns == list(mapping.DAILY_OUT_COLS)
+    assert frame["close"][0] == pytest.approx(3634.35)
+    assert frame["volume"][0] == pytest.approx(472_293_660)
+    # 只查 index_daily, 不碰 daily
+    assert {table for table, _, _ in client.calls} == {"index_daily"}
+
+
+def test_index_daily_keeps_zero_volume_bar() -> None:
+    """债券/货币指数无成交日仍有有效点位, 不能被停牌判据丢弃。
+
+    2026-11-13 399299.SZ 深信中低: volume=0 但 open=high=low=close=253.089。
+    指数点位是编制方发布的合成值, 不是成交明细。
+    """
+    index_rows = [
+        {"ts_code": "399299.SZ", "trade_date": "20261105", "open": 253.089, "high": 253.089,
+         "low": 253.089, "close": 253.089, "vol": 0, "amount": 0, "vol_unit": "lot",
+         "name": "深信中低", "index_type": "official_index", "source": "fuyao"},
+    ]
+    frame = AxDataProvider(
+        client=FakeDailyClient(index_rows=index_rows)
+    ).get_daily(["399299.SZ"], START, END, asset_type="index")
+
+    assert frame.height == 1
+    assert frame["close"][0] == pytest.approx(253.089)
+    assert frame["volume"][0] == pytest.approx(0.0)
 
 
 def test_etf_asset_type_is_supported() -> None:

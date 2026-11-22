@@ -1040,7 +1040,7 @@ def compute_all(
     return df
 
 
-def filter_halt_days(df: pl.DataFrame) -> pl.DataFrame:
+def filter_halt_days(df: pl.DataFrame, *, asset_type: str = "stock") -> pl.DataFrame:
     """过滤停牌日。
 
     停牌日的 open/high 必然为 0 (无集合竞价)。注意 close 可能被数据源
@@ -1048,11 +1048,24 @@ def filter_halt_days(df: pl.DataFrame) -> pl.DataFrame:
     停牌记录 (如 *ST 撤销风险警示的停牌日), 污染 MA/ATR 等指标。旧版实时
     落盘还会先把 open/high=0 填成 close, 对这类历史数据用零成交量和零成交额
     作为兼容判据。
+
+    `asset_type="index"` 时**不启用零成交判据**: 债券/货币等低流动性指数的
+    合成点位按规则每日发布, 无成交日仍有有效 OHLC (2026-11-13 399299.SZ
+    深信中低就是 volume=0/amount=0 但 open=high=low=close=253.089)。把它们
+    当停牌丢弃会让当日分区少品种, 自检判 symbol_regression 且重拉也补不回来
+    (重拉仍是零成交, 又被过滤, 死循环)。指数真正的停牌/异常仍由
+    `data_integrity` 的零价与 OHLC 一致性判据拦截, 不依赖本条。
+
+    零成交判据**只对股票启用**(`asset_type == "stock"`)。ETF/LOF 同样有
+    "零成交但有有效价格" 的交易日 (2026-11-18 160127.SZ 等 10 只 LOF 由 tdx 源
+    给出 vol=0/amount=0 但 OHLC=上一交易日收盘价, 旧库完整保留这些行); 在 ETF
+    上丢弃会让当日分区比前一日少 27 只品种, 同步修补报 "数据源未返回修补日K"
+    且重拉仍是零成交 → 死循环。ETF 真实停牌由 `data_integrity` 判据拦截。
     """
     if df.is_empty() or "open" not in df.columns or "high" not in df.columns:
         return df
     halted = (pl.col("open") == 0) & (pl.col("high") == 0)
-    if "volume" in df.columns and "amount" in df.columns:
+    if asset_type == "stock" and "volume" in df.columns and "amount" in df.columns:
         halted = halted | ((pl.col("volume") == 0) & (pl.col("amount") == 0))
     return df.filter(~halted)
 
@@ -1066,18 +1079,20 @@ def compute_enriched(
     factors: pl.DataFrame | None = None,
     instruments: pl.DataFrame | None = None,
     historical_shares: pl.DataFrame | None = None,
+    asset_type: str = "stock",
 ) -> pl.DataFrame:
     """对原始日 K 应用前复权 + 全量计算指标 + 信号, 产出完整 enriched (含全部指标列)。
 
     输入应包含至少: symbol, date, open, high, low, close, volume (可选 amount)。
     如果提供了 factors, 先应用前复权再算指标。
     如果提供了 instruments, 计算涨跌停信号和换手率。
+    `asset_type="index"` 时保留无成交但有有效点位的行, 见 filter_halt_days。
     """
     if raw.is_empty():
         return raw
 
-    # 过滤停牌日 (会污染指标计算)
-    raw = filter_halt_days(raw)
+    # 过滤停牌日 (会污染指标计算); 指数保留零成交日的有效点位
+    raw = filter_halt_days(raw, asset_type=asset_type)
 
     if raw.is_empty():
         return raw

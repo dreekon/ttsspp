@@ -1140,6 +1140,52 @@ def _adj_factor_schema() -> dict[str, type[pl.DataType]]:
     }
 
 
+def index_daily_from_rows(
+    rows: list[dict[str, Any]],
+    *,
+    source: str = "axdata",
+) -> pl.DataFrame:
+    """`index_daily` 原始行 → canonical 8 列 (symbol/date/OHLC/volume/amount)。
+
+    与 `daily_from_rows` 的唯一实质差异: **不做停牌/零成交过滤**, 也不因
+    `asset_type="index"` 短路返回空。指数点位是编制方发布的合成值, 债券/货币
+    类指数无成交日仍有有效点位 (2026-11-13 399299.SZ volume=0 / close=253.089),
+    过滤掉会让当日分区少品种且重拉补不回来。
+
+    只出 8 列的原因同 `daily_from_rows`: `_persist_daily_chunks` 在目标分区
+    不存在时直接写 provider 原始列, 多出的 name/index_type/source 会灌进
+    `kline_index_daily`。
+    """
+    out: list[dict[str, Any]] = []
+    dropped = 0
+    for row in rows:
+        symbol = to_symbol(row.get("ts_code"))
+        day = to_date(row.get("trade_date"))
+        if symbol is None or day is None:
+            dropped += 1
+            continue
+        out.append({
+            "symbol": symbol,
+            "date": day,
+            "open": _to_float(row.get("open")),
+            "high": _to_float(row.get("high")),
+            "low": _to_float(row.get("low")),
+            "close": _to_float(row.get("close")),
+            "volume": norm_vol(row.get("vol"), row.get("vol_unit"), symbol=symbol),
+            "amount": norm_amount(row.get("amount")),
+        })
+    if dropped:
+        logger.warning("AxData index_daily: %d 行缺 ts_code/trade_date 已丢弃 (共 %d 行)",
+                       dropped, len(rows))
+    if not out:
+        return pl.DataFrame(schema=_daily_schema())
+    return (
+        pl.DataFrame(out, schema=_daily_schema())
+        .select(list(DAILY_OUT_COLS))
+        .sort(["symbol", "date"])
+    )
+
+
 def empty_daily() -> pl.DataFrame:
     """空日K帧 (canonical 8 列, 正确 dtype)。
 
@@ -1176,6 +1222,7 @@ __all__ = [
     "depth_from_rows",
     "empty_adj_factor",
     "empty_daily",
+    "index_daily_from_rows",
     "empty_minute",
     "income_from_rows",
     "metrics_from_rows",

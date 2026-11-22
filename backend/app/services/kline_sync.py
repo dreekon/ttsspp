@@ -124,7 +124,7 @@ CANONICAL_DAILY_COLS = [
 ]
 
 
-def _normalize_daily(df_in, default_symbol: str | None = None) -> pl.DataFrame:
+def _normalize_daily(df_in, default_symbol: str | None = None, *, asset_type: str = "stock") -> pl.DataFrame:
     """把 SDK 返回的 pandas/任意 DataFrame 规范成 canonical 列。"""
     if df_in is None or len(df_in) == 0:
         return pl.DataFrame()
@@ -159,7 +159,8 @@ def _normalize_daily(df_in, default_symbol: str | None = None) -> pl.DataFrame:
             df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
 
     # 过滤停牌日 (open/high 为 0; close 可能被填充为前收盘价, 不能用全零判断)
-    df = filter_halt_days(df)
+    # 指数保留零成交日的有效点位 (债券/货币指数按规则每日发布点位)
+    df = filter_halt_days(df, asset_type=asset_type)
 
     # 只保留 canonical 列
     keep = [c for c in CANONICAL_DAILY_COLS if c in df.columns]
@@ -240,7 +241,8 @@ def sync_daily_batch(symbols: list[str],
                      start_time: datetime | None = None,
                      end_time: datetime | None = None,
                      on_chunk_done: Callable[[int, int], None] | None = None,
-                     failed_out: list[str] | None = None) -> pl.DataFrame:
+                     failed_out: list[str] | None = None,
+                     asset_type: str = "stock") -> pl.DataFrame:
     """批量拉取多股日 K。
 
     优先使用 start_time / end_time 区间 + count=10000,确保覆盖完整时间段。
@@ -248,6 +250,7 @@ def sync_daily_batch(symbols: list[str],
 
     failed_out: 可选出参。拉取失败的分块标的会追加进该 list, 供上层判定「部分失败」
                 而非静默当成功(某分块断网 → 这些标的本轮未更新, 保持旧数据)。
+    asset_type: "index" 时保留零成交日的有效点位 (见 filter_halt_days)。
     """
     tf = get_client()
     out: list[pl.DataFrame] = []
@@ -290,7 +293,7 @@ def sync_daily_batch(symbols: list[str],
         seg = _compact_klines_to_df(raw)
         if not seg.is_empty():
             seg = seg.with_columns(_timestamp_to_beijing_datetime(pl.col("timestamp")).alias("datetime")).drop("timestamp")
-            out.append(_normalize_daily(seg))
+            out.append(_normalize_daily(seg, asset_type=asset_type))
 
         if on_chunk_done:
             on_chunk_done(i + 1, len(chunks))
@@ -358,6 +361,7 @@ def iter_daily_frames(
     frame = sync_daily_batch(
         symbols, start_time=start_time, end_time=end_time,
         batch_size=limit.batch, rpm=limit.rpm, on_chunk_done=on_chunk_done, failed_out=failures,
+        asset_type=asset_type,
     )
     if failures:
         raise RuntimeError(f"日K获取失败: {', '.join(failures[:10])}")

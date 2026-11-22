@@ -483,7 +483,7 @@ def sync_and_persist_index_daily(
 
     def _persist_index_frame(raw: pl.DataFrame) -> int:
         repo.append_index_daily(raw, writer="index_pipeline")
-        enriched = compute_enriched(raw, factors=None, instruments=None)
+        enriched = compute_enriched(raw, factors=None, instruments=None, asset_type="index")
         repo.append_index_enriched(enriched, writer="index_pipeline")
         del enriched
         return raw.height
@@ -516,6 +516,7 @@ def sync_and_persist_index_daily(
             batch_size=None,
             start_time=start_time,
             end_time=end_time,
+            asset_type="index",
         )
         if raw.is_empty():
             continue

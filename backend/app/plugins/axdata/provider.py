@@ -143,6 +143,11 @@ _VALUATION_BATCH = 100
 _VALUATION_INTERFACE = "stock_valuations_fuyao"
 
 _DAILY_FIELDS = ["ts_code", "trade_date", "open", "high", "low", "close", "vol", "amount", "vol_unit"]
+# 指数日K: 与 daily 同构, 但补 name/index_type 供上层识别品种与类别。
+_INDEX_DAILY_FIELDS = [
+    "ts_code", "trade_date", "open", "high", "low", "close",
+    "vol", "amount", "vol_unit", "name", "index_type", "source",
+]
 _MINUTE_FIELDS = [
     "ts_code", "trade_date", "minute_time", "open", "high", "low", "close", "vol", "amount", "vol_unit",
 ]
@@ -312,10 +317,10 @@ class AxDataProvider:
         if not symbols:
             return
         if asset_type == "index":
-            # AxData core.daily **没有指数行** (实测 000001.SH/399001.SZ 均返 0 行)。
-            # 空手而归是明确的能力边界, 调用方 (_sync_custom_daily) 据此回退原源,
-            # 不能在这里返回「成功的空表」把指数日K静默清零。
-            logger.info("axdata daily 不覆盖指数 (AxData core.daily 无 index 行), 交回上层回退原源")
+            # 指数走独立的 core.index_daily 表 (AxData core.daily 无指数行)。
+            # 2026-11-17 起 axdata 已入库 index_daily (19901219 起 ~57 万行/572 只),
+            # 指数日K不再回退 TickFlow/fuyao。
+            yield from self._iter_index_daily(symbols, start_time, end_time, on_chunk_done)
             return
 
         end_dt = end_time or cn_now()
@@ -344,7 +349,7 @@ class AxDataProvider:
             df = mapping.daily_from_rows(rows, asset_type=asset_type, source=self.name)
             if df.is_empty():
                 continue
-            df = filter_halt_days(df)
+            df = filter_halt_days(df, asset_type=asset_type)
             cols = [c for c in DAILY_COLS if c in df.columns]
             df = df.select(cols)
             logger.info(
@@ -367,6 +372,59 @@ class AxDataProvider:
         ):
             rows.extend(page)
         return rows
+
+    def _iter_index_daily(
+        self,
+        symbols: list[str],
+        start_time: datetime | None,
+        end_time: datetime | None,
+        on_chunk_done: Callable[[int, int], None] | None,
+    ) -> Iterator[pl.DataFrame]:
+        """指数日K ← AxData `index_daily` 表 (按自然日窗口流式产出)。
+
+        与 `daily` 表分开: 指数点位是交易所/中证编制发布的合成值, 不是成交明细,
+        因此**不能套用 `filter_halt_days` 的零成交判据** —— 债券/货币类指数无成交日
+        仍有有效点位 (2026-11-13 399299.SZ 深信中低 volume=0 但 close=253.089)。
+        `index_daily` 已由 AxData 侧按源原样入库, 这里只做列映射, 不做停牌过滤。
+        """
+        end_dt = end_time or cn_now()
+        start_dt = start_time or (end_dt - timedelta(days=365))
+        start_d, end_d = start_dt.date(), end_dt.date()
+        if start_d > end_d:
+            return
+
+        wanted = _unique_symbols(symbols)
+        if not wanted:
+            logger.warning("axdata index_daily: %d 个入参标的无法归一成 symbol, 本轮空手而归",
+                           len(symbols))
+            return
+
+        windows = _date_windows(start_d, end_d, _daily_window_days(len(wanted)))
+        total = len(windows)
+        for i, (win_start, win_end) in enumerate(windows, 1):
+            rows: list[dict[str, Any]] = []
+            for page in self._get_client().query_paged(
+                "index_daily",
+                fields=_INDEX_DAILY_FIELDS,
+                filters={"ts_code": wanted},
+                start_date=mapping.date_to_vendor(win_start),
+                end_date=mapping.date_to_vendor(win_end),
+                page_limit=DAILY_PAGE_LIMIT,
+            ):
+                rows.extend(page)
+            if on_chunk_done is not None:
+                on_chunk_done(i, total)
+            if not rows:
+                logger.debug("provider=axdata table=index_daily window=%s~%s rows=0", win_start, win_end)
+                continue
+            df = mapping.index_daily_from_rows(rows, source=self.name)
+            if df.is_empty():
+                continue
+            logger.info(
+                "provider=axdata table=index_daily window=%s~%s symbols=%d rows=%d",
+                win_start, win_end, df["symbol"].n_unique(), df.height,
+            )
+            yield df
 
     # ================================================================
     # realtime
