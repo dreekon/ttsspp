@@ -2839,6 +2839,11 @@ export interface S10PremiumResp {
   warn_count: number
   pool_avg_premium: number | null
   nav_date: string | null
+  /**
+   * 净值日期滞后于全池最新日的标的 (QDII/LOF 源端 T+1 常比其余标的老一两天)。
+   * 为空/缺省表示全池净值日期一致。
+   */
+  nav_lag?: Array<{ symbol: string; name: string | null; nav_date: string }>
   server_time: string
   /** 候选池 (slope ≥ 门槛) 按斜率降序, 第 1 名即脚本的「建议买入」标的 */
   momentum_pool?: Array<{ code: string; name: string | null; slope: number | null; rank: number | null }>
