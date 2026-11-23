@@ -40,32 +40,57 @@ REPO = Path(__file__).resolve().parents[3]
 SEG_DIR = REPO / "scripts" / "trading" / "news" / "raw" / "seg"
 
 
-def _token() -> str | None:
+def _tokens() -> list[str]:
+    """auth.json 里**未过期**的会话, 新的在前。
+
+    sessions 是 {token: expire_ts}。旧实现直接取 `next(iter(sessions))` —— 字典顺序
+    不保证新的在前, 会话被登出/清理后就一直拿着失效 token 报 401, 且没人发现
+    (2026-11-19、11-20 两天新闻因此没入库, 表停在 11-18)。现在按过期时间倒序,
+    并在 401 时换上下一个。
+    """
     p = REPO / "data" / "user_data" / "auth.json"
-    if p.is_file():
-        try:
-            sessions = (json.loads(p.read_text(encoding="utf-8")) or {}).get("sessions") or {}
-            if sessions:
-                return next(iter(sessions))
-        except Exception:  # noqa: BLE001
-            pass
-    return None
+    if not p.is_file():
+        return []
+    try:
+        sessions = (json.loads(p.read_text(encoding="utf-8")) or {}).get("sessions") or {}
+    except Exception:  # noqa: BLE001
+        return []
+    now = datetime.now().timestamp()
+    live = [(float(exp), tok) for tok, exp in sessions.items()
+            if isinstance(exp, (int, float)) and float(exp) > now]
+    live.sort(reverse=True)
+    return [tok for _, tok in live]
+
+
+def _token() -> str | None:
+    toks = _tokens()
+    return toks[0] if toks else None
 
 
 def _request(method: str, path: str, payload: dict | None = None) -> dict:
     url = f"{TSP_BASE}{path}"
     data = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Content-Type", "application/json")
-    tok = _token()
-    if tok:
+    toks = _tokens()
+    if not toks:
+        raise SystemExit(
+            f"{method} {path} → 没有可用会话: data/user_data/auth.json 里没有未过期的 "
+            "tf_session, 先在网页登录一次再跑"
+        )
+    last: str | None = None
+    for tok in toks:
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Content-Type", "application/json")
         req.add_header("Cookie", f"tf_session={tok}")
-    try:
-        with urllib.request.urlopen(req, timeout=120) as r:
-            return json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        body = e.read().decode()[:400]
-        raise SystemExit(f"{method} {path} → HTTP {e.code}: {body}") from e
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            body = e.read().decode()[:400]
+            last = f"HTTP {e.code}: {body}"
+            if e.code != 401:
+                raise SystemExit(f"{method} {path} → {last}") from e
+            continue  # 会话失效, 换下一个
+    raise SystemExit(f"{method} {path} → {len(toks)} 个已存会话全部被拒 ({last}); 请重新登录")
 
 
 def load_segments(days: int | None) -> list[tuple[Path, dict]]:

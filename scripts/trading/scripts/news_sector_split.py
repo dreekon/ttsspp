@@ -1,11 +1,36 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""把 analysis_input.json 中的新闻按当日行业拆分。
+"""把 analysis_input.json 中的新闻按行业拆分 —— AxData 版。
 
-行业输出键来自 LGDB 每日板块（同花顺 90 行业）。LGDB 板块表的
-申万二级/概念名作为补充标题词，仅当能通过板块代码或名称映射回
-90 行业时使用。成分股名通过股票代码表映射。
+2026-11-22 改版：数据源从 LGDB 切到 AxData + 本地维表。原版依赖
+`lgdb_reader` 的 `vals(TABLE_SECTOR, date)` 与 `vals_prefix(STOCK_TABLE)`，
+而 LGDB 读服务已不可达（Connection refused），该脚本每天 3 次（08:30/14:10/18:30）
+把 `news_analysis_input.sh` 打成 FAIL=1。
+
+数据源替换：
+- 行业 → 成分股：本地 ext 表 `data/ext_data/ext_hy_ths/part.parquet`
+  （列 `所属同花顺行业` 形如 `非银金融-证券-证券Ⅲ`，取首段即同花顺一级行业，91 个）
+- 股票代码 → 名称：同一张表的 `股票简称` / `code` 列
+
+**为什么不用 AxData `sector_member`**：2026-11-22 实测该表 93,514 行 / 1,337 个
+板块（concept 978 + 申万 sw_1 28 / sw_2 104 / sw_3 227），其中概念绝大多数是宽泛
+标签——「融资融券」3,835 个成员、「深股通」1,866、「沪股通」1,636（全表成员仅
+5,647 个，即融资融券覆盖 68% 市场）。用它们做匹配，一条新闻会同时命中几十个板块，
+输出从 24 个键膨胀到 869 个、文件 172KB → 14.9MB，strong 桶被稀释到失去意义。
+同花顺一级行业（91 个）才是原版「同花顺 90 行业」口径的真源。
+
+匹配规则与原版保持一致（三段）：
+- strong / canonical_title        行业名直接出现在新闻标题
+- strong / constituent_stock      成分股名出现在新闻摘要
+- weak   / supplement_title_keyword CLI 里声明的补充关键词命中标题
+
+原版还从 LGDB「板块」表读申万二级/概念名作补充标题词。注意：`sector_member`
+**确实有**申万二级(104)/三级(227) 与概念(978)，但用的是**申万**体系，而本地
+ext 与新闻打分口径是**同花顺**体系——两套名称交集仅 7/91，混用会串味；且该表
+**无日期列**（纯成员快照，拿不到历史成分）。因此**补充词只保留行业名本身**：
+weak 桶会因此变少，事实性的 strong 命中不受影响。这是口径差异，不是回归。
 """
+from __future__ import annotations
 
 # --- TSP_HOME: 仓库根路径，替代迁机前的 NAS 卷硬编码（2026-10-21）---
 def _tsp_home() -> str:
@@ -27,30 +52,26 @@ import json
 import logging
 import re
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Set, Tuple
+from typing import Any, Dict, Iterable, List, Set
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from config import setup_logging  # noqa: E402
-from lgdb_reader import (  # noqa: E402
-    TABLE_SECTOR,
-    fetch_recent_dates,
-    get_client,
-    vals,
-)
 
 ROOT_DIR = Path(TSP_HOME + "/scripts/trading")
 INPUT_PATH = ROOT_DIR / "news" / "raw" / "analysis_input.json"
 OUTPUT_PATH = ROOT_DIR / "news" / "raw" / "sector_news.json"
 LOG_DIR = ROOT_DIR / "logs"
 
-BOARD_TABLE = "板块"
-STOCK_TABLE = "股票代码"
-SUPPLEMENT_CATEGORIES = {"申万二级", "概念"}
+#: 同花顺行业归属表（ext 表 ext_hy_ths 发布产物）。
+#: 列：股票代码 / 股票简称 / 所属同花顺行业（`一级-二级[-三级]`）/ symbol / code
+EXT_INDUSTRY_PARQUET = Path(TSP_HOME) / "data" / "ext_data" / "ext_hy_ths" / "part.parquet"
+
+#: 纯行情播报词：标题里同时出现数字 + 这些词时，该条不是行业新闻而是行情播报。
+#: 与原版一致——行情播报会命中大量行业名（「银行板块涨超 2%」），不滤会淹没真实题材。
 PURE_MARKET_WORDS = (
     "站上",
     "跌破",
@@ -79,132 +100,75 @@ def iter_dict_rows(data: Any) -> Iterable[Dict[str, Any]]:
             yield from iter_dict_rows(value)
 
 
-def latest_sector_date() -> str:
-    today = datetime.now().astimezone().strftime("%Y-%m-%d")
-    dates = fetch_recent_dates(TABLE_SECTOR, "%Y-%m-%d", limit=1)
-    return dates[0] if dates else today
-
-
-def load_daily_industries() -> Tuple[str, List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
-    sector_date = latest_sector_date()
-    raw_rows = vals(TABLE_SECTOR, sector_date)
-    rows = [row for row in iter_dict_rows(raw_rows) if row.get("sector_name")]
-    by_name = {
-        str(row["sector_name"]).strip(): row
-        for row in rows
-        if str(row.get("sector_name") or "").strip()
-    }
-    if not by_name:
-        logger.error("LGDB 每日板块无行业数据: date=%s", sector_date)
-    return sector_date, rows, by_name
-
-
-def board_code(value: Any) -> str:
-    return str(value or "").strip().removesuffix(".SL")
-
-
-def normalize_board_symbols(value: Any, stock_names: Dict[str, str]) -> List[str]:
-    names: Set[str] = set()
-    if value is None:
-        return []
-    values = value if isinstance(value, list) else [value]
-    for item in values:
-        if isinstance(item, dict):
-            code = str(item.get("code") or item.get("symbol") or "")
-            name = str(item.get("name") or "")
-        else:
-            text = str(item).strip()
-            match = re.match(r"^(\d{6})\s*[-_/ ]?\s*(.*)$", text)
-            code = match.group(1) if match else ""
-            name = match.group(2).strip() if match else text
-        if code:
-            mapped_name = stock_names.get(code)
-            if mapped_name and len(mapped_name) >= 2:
-                names.add(mapped_name)
-        if name and len(name) >= 2 and not name.startswith("http"):
-            names.add(name)
-    return sorted(names)
-
-
-def load_stock_names() -> Dict[str, str]:
-    client = get_client()
-    names: Dict[str, str] = {}
+def load_industry_frame():
+    """读同花顺行业归属表。返回 (frame, code->name, 一级行业名列表)。"""
     try:
-        raw_rows = get_client().vals_prefix(STOCK_TABLE)
-    except Exception as exc:
-        logger.warning("LGDB 股票代码读取失败: %s", exc)
-        return names
-
-    for row in iter_dict_rows(raw_rows):
-        code = str(row.get("code") or "").strip()
-        name = str(row.get("name") or "").strip()
-        if re.fullmatch(r"\d{6}", code) and len(name) >= 2:
-            names[code] = name
-    logger.info("LGDB 股票代码名称映射: %s 条", len(names))
-    return names
-
-
-def build_industry_terms(
-    daily_rows: List[Dict[str, Any]],
-    daily_by_name: Dict[str, Dict[str, Any]],
-    stock_names: Dict[str, str],
-) -> Dict[str, Dict[str, Set[str]]]:
-    """构造 90 行业 -> {title_terms, stock_names}。"""
-    terms: Dict[str, Dict[str, Set[str]]] = {
-        str(row.get("sector_name")).strip(): {
-            "title_terms": {str(row.get("sector_name")).strip()},
-            "stock_names": set(),
-        }
-        for row in daily_rows
-        if str(row.get("sector_name") or "").strip()
-    }
-    by_code = {
-        board_code(row.get("sector_code")): row
-        for row in daily_rows
-        if board_code(row.get("sector_code"))
-    }
-
+        import polars as pl
+    except ImportError:
+        logger.warning("polars 不可用，无法读取 %s", EXT_INDUSTRY_PARQUET)
+        return None, {}, []
     try:
-        board_rows = list(iter_dict_rows(get_client().vals_prefix(BOARD_TABLE)))
-        logger.info("LGDB 板块读取: %s 行", len(board_rows))
-    except Exception as exc:
-        logger.warning("LGDB 板块读取失败: %s", exc)
-        board_rows = []
+        frame = pl.read_parquet(EXT_INDUSTRY_PARQUET)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("同花顺行业表读取失败: %s", exc)
+        return None, {}, []
 
-    for row in board_rows:
-        name = str(row.get("name") or "").strip()
-        if not name or str(row.get("category") or "").strip() not in SUPPLEMENT_CATEGORIES:
-            continue
-        primary_name = ""
-        primary = by_code.get(board_code(row.get("code")))
-        if primary is not None:
-            primary_name = str(primary.get("sector_name") or "").strip()
-        if not primary_name:
-            # 命名重叠时才归并，避免一个概念名凭空新增为输出行业。
-            for industry_name in daily_by_name:
-                if industry_name and (industry_name in name or name in industry_name):
-                    primary_name = industry_name
-                    break
-        if not primary_name or primary_name not in terms:
-            continue
+    stock_names: Dict[str, str] = {}
+    for code, name in zip(frame["code"].to_list(), frame["股票简称"].to_list()):
+        code_s, name_s = str(code or "").strip(), str(name or "").strip()
+        if re.fullmatch(r"\d{6}", code_s) and len(name_s) >= 2:
+            stock_names[code_s] = name_s
+    logger.info("股票名称映射: %s 条", len(stock_names))
+    return frame, stock_names, []
 
-        terms[primary_name]["title_terms"].add(name)
-        for stock_name in normalize_board_symbols(row.get("symbols"), stock_names):
-            terms[primary_name]["stock_names"].add(stock_name)
-    return terms
+
+def load_industries(frame, stock_names: Dict[str, str]) -> Dict[str, Set[str]]:
+    """一级行业名 -> 成分股名集合。
+
+    `所属同花顺行业` 是分层字符串（如 `非银金融-证券-证券Ⅲ`），首段即一级行业。
+    同一只股票只归属一个一级行业，所以按一级行业聚合天然互斥。
+    """
+    if frame is None:
+        return {}
+    industries: Dict[str, Set[str]] = {}
+    try:
+        lv1 = frame["所属同花顺行业"].str.split("-").list.first()
+        names = frame["股票简称"].to_list()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("行业列解析失败: %s", exc)
+        return {}
+    for industry, name in zip(lv1.to_list(), names):
+        industry_s = str(industry or "").strip()
+        name_s = str(name or "").strip()
+        if not industry_s or len(name_s) < 2:
+            continue
+        industries.setdefault(industry_s, set()).add(name_s)
+    logger.info("一级行业映射: %s 个行业, %s 个成分股名",
+                len(industries), sum(len(v) for v in industries.values()))
+    return industries
+
+
+def build_industry_terms(industries: Dict[str, Set[str]]) -> Dict[str, Dict[str, Set[str]]]:
+    """行业名 -> {title_terms, stock_names}。
+
+    补充标题词只有行业名本身（AxData 无申万二级/概念分类体系，见模块 docstring）。
+    """
+    return {
+        name: {"title_terms": {name}, "stock_names": set(members)}
+        for name, members in industries.items()
+        if name
+    }
 
 
 def is_pure_market_title(title: str) -> bool:
-    return bool(re.search(r"\d", title)) and any(
-        word in title for word in PURE_MARKET_WORDS
-    )
+    return bool(re.search(r"\d", title)) and any(word in title for word in PURE_MARKET_WORDS)
 
 
 def split_sectors() -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
     try:
         with INPUT_PATH.open("r", encoding="utf-8") as handle:
             payload = json.load(handle)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.error("analysis_input.json 读取失败: %s", exc)
         raise
 
@@ -218,9 +182,9 @@ def split_sectors() -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
     if not items:
         logger.error("analysis_input.json 无 cn/en 新闻条目")
 
-    sector_date, daily_rows, daily_by_name = load_daily_industries()
-    stock_names = load_stock_names()
-    industry_terms = build_industry_terms(daily_rows, daily_by_name, stock_names)
+    frame, stock_names, _ = load_industry_frame()
+    industries = load_industries(frame, stock_names)
+    industry_terms = build_industry_terms(industries)
 
     result: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     stats = {
@@ -239,7 +203,7 @@ def split_sectors() -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
 
         matched_any = False
         for industry_name, words in industry_terms.items():
-            canonical_hit = title and industry_name in title
+            canonical_hit = bool(title) and industry_name in title
             stock_hit = any(
                 stock_name and stock_name in summary
                 for stock_name in words["stock_names"]
@@ -272,8 +236,7 @@ def split_sectors() -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
             stats["matched"] += 1
 
     logger.info(
-        "Sector split: date=%s industries=%s input=%s pure_market=%s matched_items=%s strong=%s weak=%s",
-        sector_date,
+        "Sector split: industries=%s input=%s pure_market=%s matched_items=%s strong=%s weak=%s",
         len(result),
         stats["input"],
         stats["pure_market_filtered"],
