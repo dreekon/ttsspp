@@ -307,6 +307,72 @@ def s10_today(today: date) -> dict:
     return {"exists": True, "count": cnt, "last": last}
 
 
+NEWS_TABLES = (("news_feed", "新闻入库"), ("news_count", "新闻热度聚合"))
+
+
+def news_pipeline_probe(today: date) -> dict:
+    """新闻链路体检：seg 采集 → ext 表 news_feed/news_count 是否跟上了当日。
+
+    背景 (2026-11-23 复盘改造时发现): 采集 (22:21 news_collect_seg) 一直正常,
+    但入库 (22:24 import_news_to_ext) / 聚合 (22:30 build_news_count) 因鉴权
+    (sessions 401) 静默失败, 表停在 2026-11-18 断 2 个交易日, 报告里此前没有任何
+    新闻项 —— AI 复盘照样生成, 只是新闻节被降级, 无人察觉。
+
+    返回 {"seg_today": int, "tables": {名: {"last": str|None, "gap": bool}},
+          "missing": [说明...], "latest_seg": str|None}
+    """
+    seg_dir = Path(TSP_HOME) / "scripts" / "trading" / "news" / "raw" / "seg"
+    segs = sorted(seg_dir.glob(f"{today.isoformat()}_*.json")) if seg_dir.is_dir() else []
+    latest_seg = segs[-1].name if segs else None
+
+    # 交易日历是权威 (指数日K 分区可能含非交易日残留, 不能当交易日依据)
+    try:
+        from app.services.trading_calendar import is_trading_day as _cal_is_trading_day
+        _fallback = lambda d: part_path("kline_index_daily", d) is not None  # noqa: E731
+
+        def is_td(d: date) -> bool:
+            """日历答不了 (None) 时退回分区判据。"""
+            r = _cal_is_trading_day(d, DATA_DIR)
+            return _fallback(d) if r is None else r
+    except Exception:  # noqa: BLE001 — 报表脚本不依赖后端包, 缺依赖时退回分区判据
+        is_td = lambda d: part_path("kline_index_daily", d) is not None  # noqa: E731
+    trading_days = [d for d in part_days("kline_index_daily") if d <= today and is_td(d)]
+    # 巡检日尚未写入分区时(盘前/盘中), 市场最新交易日以本地最近的指数日K分区为准
+    latest_day = trading_days[-1] if trading_days else today
+    out: dict = {"seg_today": len(segs), "latest_seg": latest_seg, "tables": {}, "missing": []}
+    _last_seen: dict[str, date | None] = {}
+    for table, label in NEWS_TABLES:
+        base = DATA_DIR / "ext_data" / table / "timeseries"
+        days = sorted(d for d in part_days(f"ext_data/{table}/timeseries") if d <= today)
+        last = days[-1] if days else None
+        _last_seen[table] = last
+        # news_count 是 news_feed 的下游聚合, 只跟 news_feed 比
+        upstream = latest_day if table == "news_feed" else _last_seen.get("news_feed")
+        if table != "news_feed" and upstream is None:
+            upstream = latest_day
+        out["tables"][table] = {"last": last.isoformat() if last else None,
+                                "gap": last != upstream}
+        if last == upstream:
+            continue
+        # 落后了：只有「表里缺掉的交易日，恰好有 seg 文件可补」才判可补，避免误报
+        start = last or (trading_days[0] if trading_days else today)
+        lag_days = [d for d in trading_days if d > start and (upstream is None or d <= upstream)]
+        backfillable = [d for d in lag_days
+                        if seg_dir.is_dir() and list(seg_dir.glob(f"{d.isoformat()}_*.json"))]
+        last_txt = last.isoformat() if last else "无分区"
+        expect_txt = latest_day.isoformat() if table == "news_feed" else (
+            upstream.isoformat() if upstream else "无")
+        up_txt = (f"，落后 {len(lag_days)} 个交易日(应有到 {expect_txt})" if lag_days
+                  else f"，差 {expect_txt}(有数据但非交易日/上游未更新)")
+        if table != "news_feed" and upstream is not None:
+            up_txt += f"，上游 news_feed 最新 {upstream.isoformat()}"
+        out["missing"].append(
+            f"{label}({table}) 最新 {last_txt}{up_txt}"
+            + (f"（其中 {len(backfillable)} 天有 seg 文件可直接补）" if backfillable else "")
+        )
+    return out
+
+
 def sync_ready_probe(today: date) -> dict:
     """探 .15:8000 的 sync_ready.json —— 数据更新是否完成。
 
@@ -382,6 +448,7 @@ def build_report(today: date, ready: bool, d: dict, m: dict) -> tuple[str, str]:
     etf = etf_gap(today)
     jobs = sync_jobs(today)
     integ = integrity_issue_list()
+    news = news_pipeline_probe(today)
     s10 = s10_today(today)
     sb = stockdb_probe()
     rd = sync_ready_probe(today)
@@ -461,6 +528,10 @@ def build_report(today: date, ready: bool, d: dict, m: dict) -> tuple[str, str]:
 
     if integ:
         side.append(f"完整性扫描发现 {len(integ)} 个问题分区 (见下)")
+
+    # 新闻链路：采集有产物但表没跟上 = 入库环节静默失败（2026-11-19 起断 2 天是这么漏的）
+    for msg in news["missing"]:
+        side.append(msg)
 
     problems = core + side
 
@@ -651,6 +722,13 @@ def build_report(today: date, ready: bool, d: dict, m: dict) -> tuple[str, str]:
                 lines.append("- 分钟K 缺口先确认 7899 上游当日是否有数据，再决定是否单独补拉分钟线。")
             elif "日K" in p:
                 lines.append("- 日K 未定版时不要跑衍生计算，等盘后批次收尾后重跑 enriched。")
+            elif "新闻" in p:
+                lines.append(
+                    "- 新闻断更先看 `scripts/trading/logs/import_news_to_ext_*.log` 是否 401："
+                    "入库脚本用 `data/user_data/auth.json` 的会话调用 `/api/ext-data/*`，"
+                    "会话失效就会静默失败；seg 文件仍在 `scripts/trading/news/raw/seg/`，"
+                    "重新登录后再跑 `import_news_to_ext.py --days N` 与 `build_news_count.py` 即可补齐。"
+                )
     if integ:
         lines.append("")
         lines.append("完整性扫描明细：")
@@ -663,6 +741,13 @@ def build_report(today: date, ready: bool, d: dict, m: dict) -> tuple[str, str]:
     lines.append("")
     lines.append(
         f"- S10 溢价事件：今日 {s10['count']} 条" + ("（无触发）" if s10["count"] == 0 else "")
+    )
+    news_last = news["tables"].get("news_feed", {}).get("last") or "未同步"
+    cnt_last = news["tables"].get("news_count", {}).get("last") or "未同步"
+    lines.append(
+        f"- 新闻：seg 今日 {news['seg_today']} 份"
+        + (f"（最新 {news['latest_seg']}）" if news["latest_seg"] else "")
+        + f" · news_feed 最新 {news_last} · news_count 最新 {cnt_last}"
     )
     fin_days = part_days("financials/income") if (DATA_DIR / "financials" / "income").is_dir() else []
     lines.append(f"- 财务（income 分区）：{'最新 ' + fin_days[-1].isoformat() if fin_days else '未同步'}")

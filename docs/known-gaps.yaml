@@ -240,20 +240,80 @@ gaps:
   - id: bj-minute-missing-2026-11-10
     table: kline_minute
     kind: coverage
-    since: "2026-11-10"
-    review_by: "2026-12-11"
-    status: open
+    since: "2026-01-21"
+    until: "2026-06-30"
+    status: closed
     symbol_prefixes:
       - "920"
       - "430"
       - "830"
       - "870"
     reason: >-
-      2026-11-10 复核 date=2026-11-09 分区：1,259,126 行 / 5,203 只，其中
-      .BJ 为 0 行；同日 kline_daily 有 355 只北交所股票。axdata 分钟源
-      （路由 minute/full_minute）不返回北交所，属**数据源缺口**，不是采集失败，
-      也不是 source 列缺失 —— 两者必须分开判：先看 source 再看行数。
+      **2026-11-23 复核改写并销号**。原判据（「2026-11-09 分区 .BJ 为 0 行」
+      「axdata 分钟源不返回北交所」）两条都不成立：date=2026-11-09 分区实为
+      1,333,178 行 / 5,509 只，其中 .BJ **306 只 / 74,052 行**，source 全为
+      axdata；axdata 自身 minute 表当日 7,540 个代码、其中 BJ 306 个。
+      真实缺口是**一段已结束的历史窗口**：2026-01-21 ~ 2026-06-30 共 104 个
+      交易日，TSP kline_minute 与 axdata 源端**同时** BJ 分钟为 0。
+      机理（查 axdata parquet 的 source 列得出，非代码变更）：
+      **BJ 分钟在 axdata 里由 source=tdx 供，source=lgdb 完全不供 BJ。**
+      2026-01-20 及以前 minute 全量 source=lgdb（当日 BJ 69,408 行）；
+      2026-01-21 起 tdx 开始进分钟表但只覆盖 1,199~1,920 行、尚未接管 BJ，
+      而 lgdb 本就不供 BJ → BJ 归零；2026-07-01 tdx 开始供 BJ（29,397 行）
+      并逐日补足（07-02 51,840 → 07-06 62,419 → 07-31 73,746），
+      2026-11-18 起达 86,152 行 / 356 只，与日K口径一致。
+      另有 2025 年 18 个零星零 BJ 日（02-07/02-10/02-11、03-26~03-28、05-08、
+      05-16/05-19/05-20、07-03/07-04/07-07、07-24、08-19~08-21、10-13），
+      同属源端缺行，不再单列。
+      排障口径：判 BJ 分钟缺口先看 axdata 当日 source 构成（有 tdx 才有 BJ），
+      再看行数；TSP 侧 BJ 行为 source=axdata 的**缺行**，不是 source 缺失。
     mitigation: >-
-      暂不补：无可用 BJ 分钟源（gtimg 分钟覆盖也不含 BJ）。若后续接入，按
-      partition_parquets 口径回补并核对 source。注意本项目判分钟缺口的既有
-      判据是「看 source 不看行数」，本项因全部行为 null source 而只能按行数判。
+      已关闭：2026-07-01 起源端恢复供 BJ，至 2026-11 已完整，TSP 侧同步无缺。
+      窗口内（2026-01-21~06-30）源端确实没有，**不可回补、禁止伪造**。
+      07-01~11-17 的渐进恢复期如需对齐当前口径，可按 partition_parquets 与
+      axdata 同日 BJ 代码集对照后回补，回补后须核对 source=axdata。
+      复核方法：对每个 date= 分区取 `symbol.endswith('.BJ')` 的代码数与行数，
+      与 axdata `table=minute`（或 parquet trade_date=）同日 BJ 代码集做差集。
+
+  - id: axdata-daily-hollow-rows
+    table: kline_daily
+    kind: coverage
+    since: "2026-11-23"
+    review_by: "2026-12-23"
+    status: accepted
+    reason: >-
+      2026-11-23 实测：AxData `daily` 对部分 ST/停牌股当日**有行但价格列全空**
+      （open/close/high/low/vol 均为 null），与「当天有成交」的代码混在同一张表里。
+      例：2026-11-20 有 8 只（000635.SZ 英力特、002122.SZ ST汇洲、002717.SZ
+      *ST岭南、600185.SH 珠免集团、600567.SH 山鹰国际、688121.SH *ST卓然、
+      688496.SH *ST清越、688798.SH 艾为电子）。TSP 日K 对这类代码不落行，
+      因此按代码集合直接对账会报成「源端有/TSP 无」，属口径误报。
+    mitigation: >-
+      体检脚本已内置剔除：`data_quality_check.py` 的 `axdata_hollow_codes()` 对差集里
+      的代码回查价格列，全空则从缺口里剔除并在报告注明「已剔除源端空壳行 N 只」。
+      **采集侧不跟进**：空壳行没有价格，落进 TSP 只会污染行情。若将来要「有代码无行情」
+      的视角，另立 kind=presence 的对照，不要复用日K行数口径。
+
+  - id: minute-etf-lof-not-collected
+    table: kline_etf_minute
+    kind: monitoring
+    since: "2025-01-02"
+    review_by: "2026-12-11"
+    status: open
+    reason: >-
+      **2026-11-23 复查纠正**：本项最初按「TSP 未采 ETF/LOF 分钟」登记，是错的——
+      `data/kline_etf_minute` 早已存在并逐日更新（456 个分区，2025-01-02 起；
+      2026-11-20 525,382 行 / 2,171 只，source 全为 axdata），与 axdata 同日
+      基金代码段差集为 0。真正的缺口在**监控面**：当日体检脚本
+      `data_quality_check.py` 的 `LOCAL_TABLES` 漏列该表，只用 `kline_minute`
+      与 axdata `minute` 对账，于是把 2,171 个基金代码误报成「源端有/TSP 无」。
+      现已补入 `kline_etf_minute`（本地探查 + ETF/LOF 域独立对账 + 缺分区判 P0）。
+    mitigation: >-
+      每日监控已就位：任何一天 `data/kline_etf_minute/date=<D>/part.parquet`
+      缺失或空文件，日报与 CLI 都判 P0（与 `kline_minute` 同级别）。补录同口径：
+      按 date= 分区从 axdata `table=minute` 取基金代码段（非沪 6xx/68x、
+      非深 00x/30x、非北交所 920），核对 datetime 为北京时间墙钟、source 记
+      axdata，写 `data/kline_etf_minute/date=<D>/part.parquet`。
+      复核方法：同日比对 `kline_etf_minute` 品种集与 axdata `minute` 基金段
+      代码集，差集应为 0。
+
