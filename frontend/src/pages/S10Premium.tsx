@@ -91,6 +91,9 @@ export function S10Premium() {
   }, [])
 
   const items = data?.items ?? []
+  // 净值日期不齐的标的 (QDII/LOF 源端 T+1 常老一两天): 只报全池最新日会掩盖它们
+  const navLag = data?.nav_lag ?? []
+  const lagDates = Array.from(new Set(navLag.map(l => l.nav_date))).sort().join('/')
   // 策略参数与候选池: 后端单一来源; 参数缺失时回退脚本常量 (仅文案)
   const p: S10Params = data?.strategy_params ?? PARAMS_FALLBACK
   const pool = data?.momentum_pool ?? []
@@ -151,6 +154,14 @@ export function S10Premium() {
           <h1 className="text-base font-semibold text-foreground">S10 ETF 溢价监控</h1>
           <p className="text-[11px] text-muted">
             现价=fuyao 实时 · 净值=AxData T-1 ({data?.nav_date ?? '—'}) · 30s 自动刷新
+            {navLag.length > 0 && (
+              <span
+                className="ml-1 text-amber-600 dark:text-amber-400"
+                title={navLag.map(l => `${l.symbol} ${l.name ?? ''} 净值 ${l.nav_date}`).join('\n')}
+              >
+                · {navLag.length} 只滞后至 {lagDates}
+              </span>
+            )}
             {updatedAt ? ' · 更新 ' + updatedAt : ''}
           </p>
         </div>
