@@ -4,7 +4,9 @@
 
 端点:
   POST /analyze                AI 流式大盘复盘(NDJSON)
-  GET  /reports                历史复盘列表
+  GET  /reports                历史复盘列表(kind=day|week 过滤)
+  GET  /reviews                历史复盘列表(别名, 新前端用这个)
+  GET  /reviews/{report_id}    单条复盘详情
   POST /reports                保存一条复盘报告
   DELETE /reports/{report_id}  删除一条复盘报告
   GET  /dragon-tiger           龙虎榜三榜 (fuyao 专有, 历史按日缓存)
@@ -100,9 +102,19 @@ async def analyze_market(request: Request, req: AnalyzeRequest):
         except ValueError:
             raise HTTPException(400, f"as_of 格式应为 YYYY-MM-DD,收到: {req.as_of}")
 
+    # S10 快照由 API 层算好递进服务层(服务层不得反向 import app.api)
+    try:
+        from app.api.s10_premium import build_premium_snapshot
+
+        s10_snapshot = build_premium_snapshot(quote_service)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("S10 快照装配失败: %s", e)
+        s10_snapshot = None
+
     async def stream_gen():
         async for chunk in with_heartbeat(
-            recap_market_stream(repo, quote_service, depth_service, as_of, req.focus),
+            recap_market_stream(repo, quote_service, depth_service, as_of, req.focus,
+                                s10=s10_snapshot),
         ):
             yield chunk + "\n"
 
@@ -129,15 +141,55 @@ class SaveReportRequest(BaseModel):
 
 
 @router.get("/reports")
-def list_reports(request: Request):
-    """获取全部历史复盘(按时间降序,后端已裁剪到上限)。"""
-    return {"reports": market_recap_reports.list_reports()}
+def list_reports(request: Request, kind: str | None = Query(default=None)):
+    """获取历史复盘(按时间降序, 后端已裁剪到上限)。
+
+    kind: day=日复盘 / week=周复盘; 缺省返回全部(旧记录无 kind 字段, 按日复盘计)。
+    """
+    if kind not in (None, "day", "week"):
+        raise HTTPException(400, f"kind 只接受 day/week, 收到: {kind}")
+    return {"reports": market_recap_reports.list_reports(kind)}
+
+
+@router.get("/reviews")
+def list_reviews(request: Request, kind: str | None = Query(default=None)):
+    """历史复盘列表(日 + 周统一出口)。仅返回列表摘要字段, 正文另取详情。"""
+    if kind not in (None, "day", "week"):
+        raise HTTPException(400, f"kind 只接受 day/week, 收到: {kind}")
+    rows = market_recap_reports.list_reports(kind)
+    return {"reviews": [_review_brief(r) for r in rows]}
+
+
+@router.get("/reviews/{report_id}")
+def get_review(request: Request, report_id: str):
+    """单条复盘详情(含正文与数据日期)。"""
+    rep = market_recap_reports.get_report(report_id)
+    if not rep:
+        raise HTTPException(404, f"复盘不存在: {report_id}")
+    return rep
+
+
+def _review_brief(r: dict) -> dict:
+    """列表摘要: 不带正文(正文可达数 KB, 列表里用不到)。"""
+    return {
+        "id": r.get("id"),
+        "kind": r.get("kind") or "day",
+        "as_of": r.get("as_of"),
+        "baseline_as_of": r.get("baseline_as_of") or r.get("as_of"),
+        "range": r.get("range"),
+        "summary": r.get("summary", ""),
+        "emotion_score": r.get("emotion_score"),
+        "emotion_label": r.get("emotion_label"),
+        "data_dates": r.get("data_dates"),
+        "created_at": r.get("created_at"),
+    }
 
 
 @router.post("/reports")
 def save_report(request: Request, req: SaveReportRequest):
     """保存一条复盘报告。req.push=True 或 review_push_mode=auto 时才推送到外部渠道。"""
     report = market_recap_reports.save_report({
+        "kind": "day",
         "as_of": req.as_of,
         "focus": req.focus,
         "content": req.content,

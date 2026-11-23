@@ -69,7 +69,15 @@ _SYSTEM_PROMPT = """你是一位拥有 15 年 A 股一线研究经验的市场�
 成交额结构(增量/存量)、市场宽度(上涨占比、站上均线占比)、量能指标(量比)解读;风险偏好是修复还是转弱。
 
 ### 6. 📰 消息催化
-结合提供的近期新闻,客观提炼可能影响后续盘面的催化或扰动,明确区分"已兑现"与"待发酵"。**若无新闻数据,则直接从量价异动客观推断可能的催化逻辑并给出结论,不要标注"[推断]"之类的过程标签,更不要编造具体消息。**
+
+#### 6.1 大盘与行业消息
+结合提供的"大盘要闻"与"自选板块要闻",客观提炼可能影响后续盘面的催化或扰动,明确区分"已兑现"与"待发酵"。**若该层无新闻,直接写"该层无可用新闻",不要用推断填补。**
+
+#### 6.2 自选与持仓个股
+逐只客观描述提供的自选与持仓个股的收盘价、涨跌幅、所属行业、相对成本的偏离,以及所属板块当日的强弱。**持仓的价格规则是否触及要据实写;数据缺失时写"该数据缺失",不要编造价格。**
+
+#### 6.3 S10 ETF/LoF 溢价动量
+按提供的净值日期与策略门槛,客观描述当日入池名单、斜率排名与近期信号。**若当日无标的达标,直说"当日无标的达到斜率门槛"。**
 
 ### 7. 📌 后续观察要点
 - 客观列出明日值得关注的盘面信号(如量能能否维持、某均线得失、某板块持续性)
@@ -83,6 +91,7 @@ _SYSTEM_PROMPT = """你是一位拥有 15 年 A 股一线研究经验的市场�
 ## 分析准则(务必遵守)
 
 0. **只输出结论,不输出思考过程**:禁止复述你的分析步骤或方法论。不要写"我先按...做结构化复盘""接下来看...""基于上述数据我认为"这类元话语——直接给结论。读者要的是复盘结果,不是你怎么推导出来的。
+0.1 **数据日期必须落地**:数据区会给出每一项的数据日期。分节里凡引用某项数据,必须写出该数据日期(如"情绪温度 29(冰点,数据日期 2026-11-20)");数据日期与复盘基准日不一致时,必须在句末显式标注"该数据非基准日"。**这是硬要求——不写日期等于让人误以为数据是当日的。**
 1. **数据说话**:每个判断引用具体数值,严禁空泛套话("情绪回暖"必须改成"涨停 68 家较前日 +22,封板率 75%")
 2. **客观中立**:看多就客观陈述多头特征,看空就客观陈述空头特征,不下基调、不骑墙;数据不支持时直言无法判断
 3. **结构优先**:先看指数同步性与量能结构,再看板块与情绪,最后才是消息
@@ -184,20 +193,94 @@ def _build_emotion_block(overview: dict) -> str:
     radar = overview.get("radar") or []
     score = emo.get("score", 50)
     label = emo.get("label", "—")
-    lines = [f"- 情绪温度: {score} ({label})"]
+    lines = [f"- 情绪温度: {score} ({label})" + (
+        f" · 数据日期: {emo.get('data_date')}" if emo.get("data_date") else "")]
+    if not emo.get("data_date"):
+        lines[0] += " · 数据日期: 缺失"
     if radar:
         dims = "、".join(f"{r.get('label')}{r.get('value',0)}" for r in radar)
         lines.append(f"- 六维雷达: {dims}")
     return "\n".join(lines)
 
 
+_DATE_LABELS = (
+    ("emotion", "情绪温度"),
+    ("lhb", "龙虎榜"),
+    ("news", "新闻"),
+    ("sectors", "板块排名"),
+    ("holdings", "持仓与自选行情"),
+    ("s10", "S10 净值"),
+    ("trades", "交易流水"),
+)
+
+
+def _build_data_dates(overview: dict, materials: dict | None, lhb_context: str) -> str:
+    """七项数据的数据日期清单。**每项都要给**——缺日期就在报告里写"缺失",
+    不允许让读者把昨天的数据当今天的。"""
+    mats = materials or {}
+    emo = overview.get("emotion") or {}
+    rank = overview.get("concept_rank") or {}
+    news = mats.get("news") or {}
+    dates = {
+        "emotion": emo.get("data_date"),
+        "sectors": rank.get("data_date"),
+        "news": news.get("latest"),
+        "holdings": mats.get("holdings_date"),
+        "s10": mats.get("s10_nav_date"),
+        "trades": mats.get("trades_date"),
+        # 龙虎榜日期已写在自身摘要首行, 这里只标"见龙虎榜段"
+        "lhb": "见龙虎榜段" if lhb_context else None,
+    }
+    baseline = str(overview.get("as_of") or "")
+    lines = [f"复盘基准日: {baseline or '未知'}"]
+    for key, label in _DATE_LABELS:
+        val = dates.get(key)
+        lines.append(f"- {label}: {val or '缺失'}")
+    stale = [label for key, label in _DATE_LABELS
+             if key in ("news", "holdings", "s10") and dates.get(key)
+             and baseline and str(dates[key])[:10] != baseline[:10]]
+    if stale:
+        lines.append(f"⚠️ 以下数据非基准日: {'、'.join(stale)} —— 报告中必须显式标注")
+    return "\n".join(lines)
+
+
+def _safe_materials(repo, as_of, s10: dict | None = None) -> dict:
+    """装配素材层; 任何异常都降级为空素材, 绝不让复盘因此失败。
+
+    s10 由调用方(API 层 / 调度层)递进来: 服务层不得反向 import `app.api` 去求值
+    (见 backend/tests/test_layering_no_service_to_api.py)。None 时 S10 段退化为
+    "仅述事实", 不猜数字。
+    """
+    try:
+        from app.services import review_materials
+
+        return review_materials.build_recap_materials(
+            repo.store.data_dir, repo, _as_date(as_of), s10=s10)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("复盘素材装配失败: %s", e)
+        return {}
+
+
+def _as_date(v) -> date:
+    if isinstance(v, date):
+        return v
+    try:
+        return date.fromisoformat(str(v)[:10])
+    except (TypeError, ValueError):
+        return date.today()
+
+
 def _build_user_prompt(overview: dict, news: list[dict], focus: str, lhb_context: str = "",
-                       bench_context: str = "") -> str:
+                       bench_context: str = "", materials: dict | None = None) -> str:
     """构建用户消息:复盘日期 + 市场数据精简切片 + 龙虎榜(可选) + 盘前风向标(可选) + 新闻 + 关注点。"""
     as_of = overview.get("as_of") or "今日"
 
+    mats = materials or {}
     parts: list[str] = [
         f"复盘日期: {as_of}",
+        "",
+        "## 数据日期",
+        _build_data_dates(overview, mats, lhb_context),
         "",
         "## 主要指数",
         _build_indices_block(overview),
@@ -231,7 +314,13 @@ def _build_user_prompt(overview: dict, news: list[dict], focus: str, lhb_context
             bench_context,
         ])
 
-    if news:
+    # 新闻: materials.news 是四层素材(大盘/自选板块/自选个股/持仓个股);
+    # 兼容旧的扁平 news 列表(仍被 api 层直接传入时用)
+    news_mats = mats.get("news")
+    if news_mats:
+        from app.services.review_materials import format_news_layers
+        parts.extend(["", "## 近期市场新闻(分层)", format_news_layers(news_mats)])
+    elif news:
         news_lines = []
         for i, n in enumerate(news[:8], 1):
             title = (n.get("title") or "").strip()
@@ -242,12 +331,17 @@ def _build_user_prompt(overview: dict, news: list[dict], focus: str, lhb_context
             news_lines.append(f"{i}. {title} ({meta})\n   {snippet}" if meta else f"{i}. {title}\n   {snippet}")
         parts.extend(["", "## 近期市场新闻", "\n".join(news_lines)])
     else:
-        parts.extend([
-            "",
-            "## 近期市场新闻",
-            "(暂无新闻数据:本功能新闻检索能力将在后续版本接入。"
-            "消息催化一节请直接从量价异动给出可能的催化逻辑结论,不要编造具体消息,也不要复述本说明。)",
-        ])
+        parts.extend(["", "## 近期市场新闻", "(暂无新闻数据,该节据实写\"无可用新闻\"。)"])
+
+    if mats.get("holdings"):
+        parts.extend(["", "## 持仓与自选", mats["holdings"]])
+    if mats.get("s10"):
+        parts.extend(["", "## S10 溢价动量", mats["s10"]])
+    if mats.get("strategy"):
+        lines = ["", "## 个股策略"]
+        for st in mats["strategy"]:
+            lines.append(f"- {st.get('name')}({st.get('id')}): {st.get('signal')} · {st.get('detail')}")
+        parts.extend(lines)
 
     from app.services.ai_provider import build_focus_instruction
     focus_instruction = build_focus_instruction(focus, report_name="大盘复盘报告")
@@ -293,6 +387,8 @@ async def recap_market_stream(
     as_of: date | None = None,
     focus: str = "",
     news: list[dict] | None = None,
+    materials: dict | None = None,
+    s10: dict | None = None,
 ) -> AsyncIterator[str]:
     """流式大盘复盘:yield 出每个 NDJSON 事件。
 
@@ -301,7 +397,9 @@ async def recap_market_stream(
         quote_service / depth_service: 可选,数据装配依赖。
         as_of: 复盘日期,None 取最新有数据日。
         focus: 用户追加的复盘关注点。
-        news: 预检索的新闻列表(P1 不传,留 None 走降级说明;P3 由 news_search 注入)。
+        news: 预检索的新闻列表(旧的扁平口径,保留兼容)。
+        materials: `review_materials.build_recap_materials()` 的产物(新闻四层/持仓/S10/策略)。
+            为 None 时由本函数按 as_of 自行装配 —— 调用方不必重复准备。
     """
     # 1. 装配市场总览
     overview = build_market_overview(repo, quote_service, depth_service, as_of)
@@ -316,13 +414,25 @@ async def recap_market_stream(
 
     emo = overview.get("emotion") or {}
 
+    # 素材层: 新闻四层 / 持仓与自选 / S10 / 策略槽。任一子项失败都只降级该子项。
+    if materials is None:
+        materials = _safe_materials(repo, as_of, s10)
+
     # 2. meta 事件(前端据此先渲染信号灯/看板)
     yield json.dumps({
         "type": "meta",
         "as_of": as_of_str,
         "emotion_score": emo.get("score", 50),
         "emotion_label": emo.get("label", "—"),
+        "emotion_data_date": emo.get("data_date"),
         "summary": _recap_summary(overview),
+        "materials": {
+            "news_latest": (materials.get("news") or {}).get("latest"),
+            "news_stale": (materials.get("news") or {}).get("stale"),
+            "holdings_date": materials.get("holdings_date"),
+            "s10_nav_date": materials.get("s10_nav_date"),
+            "has_strategy": bool(materials.get("strategy")),
+        },
     }, ensure_ascii=False)
 
     # 3+4. 构建 prompt + 流式调用 LLM(整体 try-except,任何异常 yield error,避免前端卡死)
@@ -332,13 +442,15 @@ async def recap_market_stream(
         # 龙虎榜摘要 (fuyao 专有): 拉取失败/未配置 → 空串, 复盘主流程不受影响
         from app.services import dragon_tiger as dragon_tiger_svc
 
-        lhb_ctx = dragon_tiger_svc.build_recap_context(repo.store.data_dir)
+        lhb_ctx = dragon_tiger_svc.build_recap_context(
+            repo.store.data_dir, as_of or overview.get("as_of"))
 
         # 盘前风向标摘要 (fuyao 专有): 失败/未配置 → 空串
         from app.services import auction_benchmark as auction_benchmark_svc
 
         bench_ctx = auction_benchmark_svc.build_recap_context(repo.store.data_dir)
-        user_prompt = _build_user_prompt(overview, news or [], focus, lhb_ctx, bench_ctx)
+        user_prompt = _build_user_prompt(overview, news or [], focus, lhb_ctx, bench_ctx,
+                                         materials=materials)
         got_content = False
         async for delta in stream_ai_text(
             [
@@ -372,6 +484,8 @@ async def recap_market_once(
     as_of: date | None = None,
     focus: str = "",
     news: list[dict] | None = None,
+    materials: dict | None = None,
+    s10: dict | None = None,
 ) -> tuple[str | None, dict]:
     """非流式版本(供定时任务调用):累积全部 delta,返回 (content, meta)。
 
@@ -380,7 +494,8 @@ async def recap_market_once(
     """
     content_parts: list[str] = []
     meta: dict = {"as_of": as_of.isoformat() if as_of else None}
-    async for evt in recap_market_stream(repo, quote_service, depth_service, as_of, focus, news):
+    async for evt in recap_market_stream(repo, quote_service, depth_service, as_of, focus,
+                                         news, materials=materials, s10=s10):
         try:
             obj = json.loads(evt)
         except Exception:  # noqa: BLE001

@@ -94,12 +94,6 @@ def _news_analyze(slot: str):
     return _fn
 
 
-def _week_review():
-    """周末交易复盘 (原 WorkBuddy 自动化, 周六 10:00)。"""
-    from app.services.week_review import run_week_review
-    run_week_review()
-
-
 def _memory_audit():
     """Agent 记忆/技能体检 (每周一 07:30)。
 
@@ -393,8 +387,8 @@ def register_trading_jobs(scheduler) -> None:
         # 且必须排在 import_news_to_ext (22:24) 之后 —— 它读的是 news_feed 表。
         # 22:30 取当日最后一轮 seg 已落盘的时刻, 把 news_feed 聚合成 news_count。
         ("tb_news_count", "mon-fri", 22, 30, _venv_py("build_news_count.py")),
-        # 周末复盘 LLM (原 WorkBuddy「A股周末交易复盘」SAT 10:00)
-        ("tb_week_review", "sat", 10, 0, _week_review),
+        # 注: 原 tb_week_review(sat 10:00) 于 2026-11-23 移除 —— 周复盘并入复盘页
+        # (kind=week), 由 daily_pipeline 的复盘入口统一承担。
         # Agent 记忆/技能体检 (每周一 07:30，只读)
         ("tb_memory_audit", "mon", 7, 30, _memory_audit),
         # 用户级记忆跨端体检 L1 (每天 07:30，只读；与 tb_memory_audit 不同日错开)

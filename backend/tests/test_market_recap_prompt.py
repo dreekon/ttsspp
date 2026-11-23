@@ -79,8 +79,10 @@ async def test_stream_passes_custom_prompt_to_llm(monkeypatch, tmp_path):
         "limit": {"limit_up": 50},
     }
     monkeypatch.setattr(market_recap, "build_market_overview", lambda *a, **k: overview)
+    # 2026-11-23: build_recap_context 增加 as_of 参数 —— 复盘必须按基准日取榜,
+    # 不能恒取"本地最新一天"(那样历史复盘会挂上今天的榜)。
     monkeypatch.setattr(
-        "app.services.dragon_tiger.build_recap_context", lambda data_dir: "",
+        "app.services.dragon_tiger.build_recap_context", lambda data_dir, as_of=None: "",
     )
     monkeypatch.setattr(
         "app.services.auction_benchmark.build_recap_context", lambda data_dir: "",

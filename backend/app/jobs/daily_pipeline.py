@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from datetime import date, time as dt_time
 from pathlib import Path
 
 import polars as pl
@@ -1322,14 +1323,49 @@ def _pipeline_with_state(
 REVIEW_JOB_ID = "scheduled_review"
 
 
+# 就绪门: 数据管道跑完之前不复盘, 否则复盘拿到的是昨天的数据。
+# 2026-11-10 实测: 盘后管道 15:35 启动, 完整跑完最长 75 分钟, 而复盘原定 15:40
+# 触发 —— 等于是"用前一天的数据写今天的复盘", 且报告里看不出这个事实。
+REVIEW_POLL_INTERVAL = 300.0     # 每 5 分钟查一次 core_ready
+REVIEW_READY_DEADLINE = dt_time(22, 0)   # 到这个点还没就绪就放弃(推 error, 不归档)
+
+
+async def _wait_core_ready(data_dir: Path, day: date) -> bool:
+    """轮询 `pipeline_state.core_ready` 直到就绪或到截止时刻。返回是否就绪。"""
+    import asyncio
+    from datetime import datetime
+
+    from app.market_time import CN_TZ
+    from app.services import pipeline_state
+
+    if pipeline_state.core_ready(data_dir, day):
+        return True
+    deadline = datetime.combine(day, REVIEW_READY_DEADLINE, tzinfo=CN_TZ)
+    while True:
+        now = datetime.now(CN_TZ)
+        if now >= deadline:
+            logger.warning("scheduled review gave up waiting for core data at %s", now)
+            return False
+        sleep_for = min(REVIEW_POLL_INTERVAL, (deadline - now).total_seconds())
+        if sleep_for <= 0:
+            return False
+        await asyncio.sleep(sleep_for)
+        if pipeline_state.core_ready(data_dir, day):
+            logger.info("scheduled review: core data ready at %s, starting", datetime.now(CN_TZ))
+            return True
+
+
 async def _run_scheduled_review(repo) -> None:
-    """定时复盘 job: 流式生成复盘 → 实时推 SSE(开着页面可见) → 落盘归档 → 推飞书。
+    """定时复盘 job: 等数据就绪 → 流式生成复盘 → 实时推 SSE → 落盘归档 → 推飞书。
 
     与手动「生成复盘」体验一致: 流式事件经 quote_service.push_review_event →
     /api/intraday/stream 的 review_progress 事件 → 前端 reviewStore, 用户开着复盘页
     即可看到报告边生成边显示, 切走再回来也能看到生成中/已生成。
     LLM 偶发断流(peer closed connection)时自动重试最多 2 次。
     任何异常都吞掉只记日志, 绝不影响调度器主循环。
+
+    2026-11-23 起: 先等当日核心数据就绪(core_ready)再复盘, 非交易日直接跳过。
+    定时时刻只决定"最早什么时候可以开始", 真正的开始时间是数据就绪时刻。
     """
     import json
 
@@ -1342,11 +1378,42 @@ async def _run_scheduled_review(repo) -> None:
             logger.info("scheduled review skipped: AI key not configured")
             return
 
+        # 基准日只在入口取一次: 之后所有取数/归档都以它为锚, 跨零点也不会漂
+        as_of = cn_today()
+        try:
+            from app.services import trading_calendar
+
+            if not trading_calendar.is_trading_day(as_of):
+                logger.info("scheduled review skipped: %s not a trading day", as_of)
+                return
+        except Exception as e:  # noqa: BLE001
+            logger.warning("scheduled review: 交易日判定失败, 继续执行: %s", e)
+
+        data_dir = repo.store.data_dir
+        if not await _wait_core_ready(data_dir, as_of):
+            msg = f"{as_of} 数据未在 {REVIEW_READY_DEADLINE:%H:%M} 前就绪, 今日复盘取消"
+            logger.warning("scheduled review aborted: %s", msg)
+            quote_service = getattr(_get_app_state(), "quote_service", None) or None
+            if quote_service:
+                quote_service.push_review_event(json.dumps(
+                    {"type": "error", "message": msg}, ensure_ascii=False))
+            return
+
         app_state = _get_app_state()
         quote_service = getattr(app_state, "quote_service", None) if app_state else None
         depth_service = getattr(app_state, "depth_service", None) if app_state else None
 
-        content, meta = await _stream_review_with_retry(repo, quote_service, depth_service)
+        # 调度侧同样要把 S10 快照递进服务层(服务层不得 import app.api)
+        s10_snapshot = None
+        try:
+            from app.api.s10_premium import build_premium_snapshot
+
+            s10_snapshot = build_premium_snapshot(quote_service)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("scheduled review: S10 快照装配失败: %s", e)
+
+        content, meta = await _stream_review_with_retry(
+            repo, quote_service, depth_service, as_of=as_of, s10=s10_snapshot)
         if not content:
             logger.warning("scheduled review produced no content (meta=%s)", meta)
             # 通知前端进入 error 态(若有页面在听)
@@ -1357,13 +1424,24 @@ async def _run_scheduled_review(repo) -> None:
             return
 
         # 落盘: 与手动生成完全相同的归档格式
+        mats = meta.get("materials") or {}
         market_recap_reports.save_report({
-            "as_of": meta.get("as_of"),
+            "kind": "day",
+            "as_of": meta.get("as_of") or as_of.isoformat(),
+            "baseline_as_of": as_of.isoformat(),
             "focus": "",
             "content": content,
             "summary": meta.get("summary", ""),
             "emotion_score": meta.get("emotion_score"),
             "emotion_label": meta.get("emotion_label", ""),
+            "data_dates": {
+                "emotion": meta.get("emotion_data_date"),
+                "sectors": (meta.get("emotion_data_date") or ""),
+                "news": (mats.get("news_latest") if isinstance(mats, dict) else None),
+                "holdings": (mats.get("holdings_date") if isinstance(mats, dict) else None),
+                "s10": (mats.get("s10_nav_date") if isinstance(mats, dict) else None),
+            },
+            "sections": {"strategy": []},
         })
         logger.info("scheduled review saved: as_of=%s", meta.get("as_of"))
 
@@ -1392,7 +1470,9 @@ async def _run_scheduled_review(repo) -> None:
             pass
 
 
-async def _stream_review_with_retry(repo, quote_service, depth_service) -> tuple[str, dict]:
+async def _stream_review_with_retry(repo, quote_service, depth_service,
+                                    as_of: date | None = None,
+                                    s10: dict | None = None) -> tuple[str, dict]:
     """流式生成复盘, 每个事件推 SSE + 累积内容。LLM 断流时最多重试 2 次。
 
     返回 (content, meta)。重试时推一个 retry 事件让前端清空已累积内容重新开始。
@@ -1411,7 +1491,8 @@ async def _stream_review_with_retry(repo, quote_service, depth_service) -> tuple
         content_parts = []  # 每次重试重新累积
         failed = False
         try:
-            async for evt_json in recap_market_stream(repo, quote_service, depth_service):
+            async for evt_json in recap_market_stream(repo, quote_service, depth_service,
+                                                      as_of=as_of, s10=s10):
                 evt = json.loads(evt_json)
                 t = evt.get("type")
 
@@ -1543,7 +1624,9 @@ def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
                             hour=hour, minute=minute,
                             timezone="Asia/Shanghai"),
         id=REVIEW_JOB_ID,
-        misfire_grace_time=7200,  # 复盘非关键, 允许 2 小时内补跑
+        # 复盘必须先等数据就绪, 不存在"迟到还能补"的场景; 2 小时的宽限只会让
+        # 服务重启后凭空多跑一次昨天的复盘, 故收紧到 10 分钟。
+        misfire_grace_time=600,
         replace_existing=True,
     )
 

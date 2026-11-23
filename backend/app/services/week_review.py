@@ -3,7 +3,8 @@
 原实现: WorkBuddy 自动化 FREQ=WEEKLY;BYDAY=SA;BYHOUR=10。
         依赖桌面 App 在线 + 用户登录态, 实测 jitter 20~30s; 投递只能走 wechatmp
         (云端 wechatmpProxy, 落在小程序而非微信聊天), 2026-10-20 弃用。
-现实现: TSP scheduler 周六 10:00 直接调 ai_provider, 落 md + 推 wb_tasks 看板。
+现实现: TSP scheduler 周六 10:00 直接调 ai_provider, 落 md + 归档进复盘历史(kind=week)。
+(2026-11-23 起不再推 wb_tasks 看板 —— 周复盘与日复盘统一在复盘页看。)
 
 素材: <repo>/scripts/trading/news/{YYYY-MM-DD}.md 及同日后缀变体
       (_evening / _board_review / _midday / _briefing / _morning)
@@ -18,7 +19,7 @@ import logging
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from app.services.news_analysis import NEWS_OUT_DIR, _push_wb, _stream_report
+from app.services.news_analysis import NEWS_OUT_DIR, _stream_report
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +155,27 @@ async def analyze_week_review(target: date | None = None) -> dict:
     except Exception as e:  # noqa: BLE001
         logger.warning("写周末复盘失败: %s", e)
 
-    _push_wb(f"A股周末交易复盘 {monday.isoformat()}~{friday.isoformat()}", report[:600])
+    # 2026-11-23: 不再推 wb_tasks 看板 —— 周复盘与日复盘统一进复盘页的历史列表
+    # (kind="week")。看板上的"任务报告"混杂了各类运维报告, 复盘混在里面既找不到
+    # 也读不舒服; 复盘页才是它们的唯一归集处。
+    try:
+        from app.services import market_recap_reports
+
+        market_recap_reports.save_report({
+            "kind": "week",
+            "as_of": friday.isoformat(),
+            "baseline_as_of": friday.isoformat(),
+            "range": [monday.isoformat(), friday.isoformat()],
+            "focus": "",
+            "content": report,
+            "summary": (f"周复盘 {monday.isoformat()}~{friday.isoformat()}"
+                        f"（素材 {len(have)}/5 天" + (f", 缺 {'、'.join(missing)}" if missing else "") + "）"),
+            "emotion_score": None,
+            "emotion_label": None,
+        })
+    except Exception as e:  # noqa: BLE001
+        logger.warning("周末复盘归档失败: %s", e)
+
     logger.info("周末复盘完成: chars=%d days=%d -> %s", len(report), len(have), out)
     return {"ok": True, "chars": len(report), "path": str(out),
             "days": len(have), "missing": missing}

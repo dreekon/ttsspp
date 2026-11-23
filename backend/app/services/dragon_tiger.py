@@ -262,17 +262,31 @@ def get_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
         return {"state": "no_data", "message": str(e)}
 
 
-def build_recap_context(data_dir: Path) -> str:
-    """AI 复盘的龙虎榜摘要段 (纯文本, 失败返回空串不影响复盘)。"""
+def build_recap_context(data_dir: Path, as_of: date_cls | None = None) -> str:
+    """AI 复盘的龙虎榜摘要段 (纯文本, 失败返回空串不影响复盘)。
+
+    `as_of` 是复盘的基准日: 传了就必须用这一天, **绝不用"本地最新"顶替**——
+    否则复盘写的是 11-20 的日期, 龙虎榜却是 11-19 的数据, 读的人无从发现。
+    当日未发布时 get_dragon_tiger 会回退上一期, 这里必须把"请求日 vs 实际日"
+    显式写进摘要首行。
+    """
     try:
-        payload = get_dragon_tiger(data_dir, None)
-        if payload.get("state") not in ("ok", "fallback_prev"):
+        payload = get_dragon_tiger(data_dir, as_of)
+        state = payload.get("state")
+        if state == "source_unavailable":
             return ""
+        requested = payload.get("requested_date") or (str(as_of) if as_of else "")
+        if state not in ("ok", "fallback_prev"):
+            # 当日确实没数据: 显式告知, 让报告写"无数据"而不是静默跳过
+            return f"(龙虎榜：{requested} 无数据)" if requested else ""
         items = payload.get("all", {}).get("stock_items") or []
         org_items = payload.get("org", {}).get("stock_items") or []
         hm_items = payload.get("hot_money", {}).get("hot_money_items") or []
         trade_date = payload.get("trade_date") or ""
-        lines = [f"(数据日期: {trade_date})"]
+        if state == "fallback_prev" and requested and requested != trade_date:
+            lines = [f"(龙虎榜：请求日 {requested} 未发布，以下为 {trade_date} 数据)"]
+        else:
+            lines = [f"(数据日期: {trade_date})"]
 
         top_buy = sorted(
             [i for i in items if (i.get("net_value") or 0) > 0],

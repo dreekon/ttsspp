@@ -32,7 +32,7 @@ import { usePreferences } from '@/lib/useSharedQueries'
 import { useReviewState } from '@/lib/useReviewStore'
 import {
   startReviewGeneration, resetReview, isReviewGenerating, cancelReviewGeneration,
-  type ReviewPhase,
+  type ReviewPhase, type ReviewMeta,
 } from '@/lib/reviewStore'
 
 // ================================================================
@@ -86,10 +86,10 @@ export function ReviewPage() {
     placeholderData: (prev) => prev,
   })
 
-  // 历史报告
-  const historyQuery = useQuery<{ reports: AiReviewReport[] }>({
+  // 历史复盘(日 + 周统一出口; /reviews 返回列表摘要, 正文按需取详情)
+  const historyQuery = useQuery<{ reviews: AiReviewReport[] }>({
     queryKey: QK.reviewReports,
-    queryFn: () => api.reviewReportsList(),
+    queryFn: () => api.reviewsList(),
   })
 
   const deleteMut = useMutation({
@@ -254,8 +254,19 @@ export function ReviewPage() {
 
   // 查看历史报告(不中断后台生成:仅临时把 viewing 覆盖到主区域,
   // 生成中的流仍在 store 里继续跑,点"生成中"项即可切回)
-  const viewReport = useCallback((r: AiReviewReport) => {
+  // 列表接口只返回摘要(不带正文), 点开时按需拉详情; 拉取失败就沿用列表里的摘要信息
+  const viewReport = useCallback(async (r: AiReviewReport) => {
+    if (r.content) {
+      setViewing(r)
+      return
+    }
     setViewing(r)
+    try {
+      const full = await api.reviewsGet(r.id)
+      setViewing((cur) => (cur?.id === full.id ? { ...r, ...full } : cur))
+    } catch {
+      /* request() 已 toast */
+    }
   }, [])
 
   const isGenerating = phase === 'loading' || phase === 'streaming'
@@ -376,13 +387,14 @@ export function ReviewPage() {
                   error={error}
                   isGenerating={isGenerating}
                   viewing={viewing}
+                  meta={meta}
                   onCopy={copyContent}
                   onDownload={downloadContent}
                   onRegenerate={generate}
                   reportEndRef={reportEndRef}
                 />
                 <HistoryPanel
-                  reports={historyQuery.data?.reports ?? []}
+                  reports={historyQuery.data?.reviews ?? []}
                   loading={historyQuery.isLoading}
                   viewingId={viewing?.id ?? null}
                   generating={isGenerating}
@@ -805,13 +817,14 @@ function MarketSummaryBar({ data }: { data: OverviewMarket }) {
 // 报告面板(流式 + 错误 + 历史/完成态)
 // ================================================================
 function ReportPanel({
-  phase, content, error, isGenerating, viewing, onCopy, onDownload, onRegenerate, reportEndRef,
+  phase, content, error, isGenerating, viewing, meta, onCopy, onDownload, onRegenerate, reportEndRef,
 }: {
   phase: ReviewPhase
   content: string
   error: string
   isGenerating: boolean
   viewing: AiReviewReport | null
+  meta: ReviewMeta | null
   onCopy: () => void
   onDownload: () => void
   onRegenerate: () => void
@@ -907,6 +920,18 @@ function ReportPanel({
           </div>
         )}
       </div>
+      {/* 数据日期条: 复盘报告的每一项数据来自哪一天, 一眼可见。
+          用户核心诉求 —— "情绪温度必须显示时间, 且必须是当日数据落盘后的复盘"。 */}
+      <DataDatesBar
+        dataDates={viewing?.data_dates ?? (meta ? {
+          emotion: meta.emotion_data_date ?? null,
+          news: meta.materials?.news_latest ?? null,
+          holdings: meta.materials?.holdings_date ?? null,
+          s10: meta.materials?.s10_nav_date ?? null,
+        } : null)}
+        emotionDataDate={meta?.emotion_data_date ?? null}
+        baseline={viewing?.as_of ?? meta?.as_of ?? null}
+      />
       <div className="max-h-[calc(100vh-22rem)] overflow-y-auto px-5 py-4">
         {isLoading ? (
           <div className="flex flex-col items-center justify-center gap-3 py-16">
@@ -951,7 +976,7 @@ function HistoryPanel({
   loading: boolean
   viewingId: string | null
   generating: boolean
-  onView: (r: AiReviewReport) => void
+  onView: (r: AiReviewReport) => void | Promise<void>
   onBackToGenerating: () => void
   onDelete: (id: string) => void
 }) {
@@ -1011,7 +1036,10 @@ function HistoryPanel({
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[11px] font-medium text-foreground">{r.emotion_label ?? '—'}</span>
+                      {r.kind === 'week' && (
+                        <span className="shrink-0 rounded bg-accent/15 px-1 py-px text-[9px] font-medium text-accent">周</span>
+                      )}
+                      <span className="truncate text-[11px] font-medium text-foreground">{r.emotion_label ?? (r.kind === 'week' ? '周复盘' : '—')}</span>
                       <span className="font-mono text-[10px] text-secondary">{r.as_of}</span>
                     </div>
                     <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
@@ -1019,7 +1047,7 @@ function HistoryPanel({
                         ? (() => {
                             const pcts = parseIndexPcts(shortenIndexNames(r.summary).split('|')[0])
                             if (pcts.length === 0) {
-                              return <span className="truncate text-[10px] text-secondary">{r.content.slice(0, 40)}</span>
+                              return <span className="truncate text-[10px] text-secondary">{(r.content || r.summary || '').slice(0, 40)}</span>
                             }
                             return pcts.map((p) => (
                               <span key={p.name} className="inline-flex items-center gap-0.5 text-[10px]">
@@ -1028,7 +1056,7 @@ function HistoryPanel({
                               </span>
                             ))
                           })()
-                        : <span className="truncate text-[10px] text-secondary">{r.content.slice(0, 40)}</span>}
+                        : <span className="truncate text-[10px] text-secondary">{(r.content || r.summary || '').slice(0, 40)}</span>}
                     </div>
                     {r.created_at && (
                       <div className="mt-0.5 font-mono text-[9px] text-muted">{fmtArchivedAt(r.created_at)}</div>
@@ -1502,6 +1530,57 @@ export function DragonTigerCard({ date, onOpenStock }: {
           </motion.div>
         )}
       </AnimatePresence>
+    </div>
+  )
+}
+
+
+// ================================================================
+// 数据日期条 —— 每类数据的数据日期 + 非基准日高亮
+// ================================================================
+const _DATE_LABELS: [string, string][] = [
+  ['emotion', '情绪'],
+  ['lhb', '龙虎榜'],
+  ['news', '新闻'],
+  ['sectors', '板块'],
+  ['holdings', '持仓'],
+  ['s10', 'S10'],
+  ['trades', '流水'],
+]
+
+function DataDatesBar({
+  dataDates, emotionDataDate, baseline,
+}: {
+  dataDates: Record<string, string | null | undefined> | null
+  emotionDataDate?: string | null
+  baseline?: string | null
+}) {
+  const emo = dataDates?.emotion ?? emotionDataDate ?? null
+  if (!dataDates && !emo) return null
+  const base = (baseline ?? '').slice(0, 10)
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/60 bg-elevated/30 px-4 py-1.5">
+      <span className="text-[10px] font-medium text-muted">数据日期</span>
+      {_DATE_LABELS.map(([key, label]) => {
+        const raw = key === 'emotion' ? emo : dataDates?.[key]
+        const val = raw ? String(raw).slice(0, 10) : null
+        const off = !!(val && base && val !== base)
+        return (
+          <span key={key} className="inline-flex items-center gap-0.5 text-[10px]">
+            <span className="text-muted">{label}</span>
+            <span
+              className={cn(
+                'font-mono tabular-nums',
+                val ? (off ? 'text-[#B54708]' : 'text-secondary') : 'text-muted/50',
+              )}
+              title={off ? `该数据不是复盘基准日 ${base}` : undefined}
+            >
+              {val ?? '—'}
+            </span>
+            {off && <span className="text-[9px] text-[#B54708]">偏差</span>}
+          </span>
+        )
+      })}
     </div>
   )
 }

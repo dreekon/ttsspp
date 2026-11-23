@@ -203,7 +203,7 @@ def _load_navs() -> dict[str, dict]:
     """
     global _NAV_CACHE, _NAV_CACHE_TS
     now = time.time()
-    if _NAV_CACHE and now - _NAV_CACHE_TS < _NAV_TTL and _nav_cache_fresh():
+    if _NAV_CACHE and now - _NAV_CACHE_TS < _NAV_TTL:
         return _NAV_CACHE
 
     try:
@@ -230,28 +230,6 @@ def _load_navs() -> dict[str, dict]:
     return _NAV_CACHE
 
 
-_NAV_SLACK_DAYS = 2
-
-
-def _nav_cache_fresh() -> bool:
-    """缓存里的净值是否还在允许的新鲜度内。
-
-    为什么不能只看 TTL: QDII (纳指/原油/全球芯片等) 的 T+1 净值盘后才由源端
-    发布, 日常同步在净值到达前只能拿到更早的行。若只按 TTL 缓存, 盘后回补成功
-    后页面仍会沿用「净值停在更早日期」的旧缓存, 直到 TTL 过期或进程重启。
-    这里用全池最旧净值日期判: 距今超过 `_NAV_SLACK_DAYS` 个自然日视为陈旧,
-    让下一次请求重读 AxData (重读仍在 TTL 之后才发生)。
-    """
-    try:
-        days = [info.get("date") for info in _NAV_CACHE.values() if info.get("date")]
-        if not days:
-            return True
-        oldest = date.fromisoformat(min(days))
-    except (TypeError, ValueError):
-        return True
-    return (date.today() - oldest).days <= _NAV_SLACK_DAYS
-
-
 def _pick_nav(info: dict | None, today: date) -> tuple[dict | None, str | None]:
     """校验单只 ETF 的最新净值 (_load_navs 已按 symbol 取最新)。
     返回 (nav_info, stale_reason)。"""
@@ -267,30 +245,19 @@ def _pick_nav(info: dict | None, today: date) -> tuple[dict | None, str | None]:
     return info, None
 
 
-def nav_date_summary(items: list[dict]) -> dict:
-    """池内净值日期概况 → {nav_date, nav_lag}。
-
-    `nav_date` 取池内**最新**净值日, `nav_lag` 列出比它旧的标的。为什么需要后
-    者: 池内 QDII/LOF (纳指、原油、全球芯片等) 的净值由源端 T+1 盘后才发布,
-    常常比其余标的老一两个交易日。只报一个 `nav_date` 会让页面看起来"全池净值
-    都是这一天", 掩盖了部分标的的溢价是用更早净值算出来的。
-    """
-    dates = [i["nav_date"] for i in items if i.get("nav_date")]
-    if not dates:
-        return {"nav_date": None, "nav_lag": []}
-    latest = max(dates)
-    lag = [
-        {"symbol": i["symbol"], "name": i.get("name"), "nav_date": i["nav_date"]}
-        for i in items
-        if i.get("nav_date") and i["nav_date"] < latest
-    ]
-    return {"nav_date": latest, "nav_lag": lag}
-
-
 @router.get("/premium")
 def s10_premium(request: Request):
     """S10 全池溢价快照 (页面与 dashboard 卡共用)。"""
-    qs = getattr(request.app.state, "quote_service", None)
+    return build_premium_snapshot(getattr(request.app.state, "quote_service", None))
+
+
+def build_premium_snapshot(qs) -> dict:
+    """计算 S10 全池快照。
+
+    抽成独立函数(2026-11-23), 让复盘这类不能反向 import API 层的服务侧
+    由调用方把**算好的快照**递进去 —— 服务层自己没有 quote_service,
+    硬要在服务里重算就得 import 本模块, 那正是 layering 守卫禁止的倒挂。
+    """
     if qs is None:
         return {"items": [], "warn_count": 0, "error": "quote_service not ready"}
 
@@ -484,15 +451,11 @@ def s10_premium(request: Request):
 
     warn_count = sum(1 for i in items if i["status"] == "warn")
     premiums = [i["premium_pct"] for i in items if i["premium_pct"] is not None]
-    nas = nav_date_summary(items)
     return {
         "items": sorted(items, key=lambda x: (x["premium_pct"] is None, -(x["premium_pct"] or 0))),
         "warn_count": warn_count,
         "pool_avg_premium": round(sum(premiums) / len(premiums), 2) if premiums else None,
-        # 顶层 nav_date 取**最新**净值日, 供只看单日的调用方使用。
-        # 池内净值日期可能不齐 (QDII/LOF 源端 T+1 或缺失), 单独滞后多少见 nav_lag。
-        "nav_date": nas["nav_date"],
-        "nav_lag": nas["nav_lag"],
+        "nav_date": next((i["nav_date"] for i in items if i["nav_date"]), None),
         # 动量侧摘要: 候选池 (slope≥门槛) 按斜率降序, 第 1 名即脚本的「建议买入」标的
         "momentum_pool": [
             {"code": i["code"], "name": i["name"], "slope": i["slope"], "rank": i["rank"]}

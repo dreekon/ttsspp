@@ -19,6 +19,16 @@ export interface ReviewMeta {
   emotion_score?: number
   emotion_label?: string
   summary?: string
+  /** 情绪温度的数据日期(参与计算的数据时间, 不等于 as_of 时说明当日数据未就绪) */
+  emotion_data_date?: string | null
+  /** 素材层概况: 新闻/持仓/S10 各自的数据日期 */
+  materials?: {
+    news_latest?: string | null
+    news_stale?: boolean
+    holdings_date?: string | null
+    s10_nav_date?: string | null
+    has_strategy?: boolean
+  }
 }
 
 export interface ReviewState {

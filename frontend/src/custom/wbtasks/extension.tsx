@@ -250,12 +250,15 @@ export function WbTasks() {
   }, [tasks])
 
   // 按状态 + 上报方过滤后的任务
+  // 复盘类任务一律不进看板: 日复盘/周复盘统一在「AI 复盘」页的历史列表里看。
+  // 历史数据里那批"板块复盘/交易复盘"报告留在 JSONL 里不删, 只是不在此处展示。
   const visible = useMemo(
     () =>
       tasks.filter(
         (t) =>
           (statusFilter === 'all' || t.status === statusFilter) &&
-          (authorFilter === 'all' || (t.author || 'unknown').toLowerCase() === authorFilter),
+          (authorFilter === 'all' || (t.author || 'unknown').toLowerCase() === authorFilter) &&
+          !/复盘/.test(t.task || ''),
       ),
     [tasks, statusFilter, authorFilter],
   )

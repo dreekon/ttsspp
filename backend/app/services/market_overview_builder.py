@@ -149,6 +149,8 @@ def _index_quotes(repo, quote_service, as_of: date | None = None) -> list[dict]:
             "last_price": _finite(r.get("last_price") if r.get("last_price") is not None else r.get("close")),
             "change_pct": _finite(r.get("change_pct")),
             "change_amount": _finite(r.get("change_amount")),
+            # 这一行的行情属于哪一天: 实时缓存(quote_service)通常不含 date, 由调用方按 as_of 认领
+            "quote_date": str(r.get("quote_date") or r.get("date") or "") or None,
         })
     return out
 
@@ -425,7 +427,7 @@ def build_market_overview(
             "trend": {"above_ma5": 0, "above_ma20": 0, "above_ma60": 0, "above_ma5_pct": 0, "above_ma20_pct": 0, "above_ma60_pct": 0, "new_high": 0, "new_low": 0},
             "activity": {"avg_turnover": 0, "high_turnover": 0, "high_vol_ratio": 0, "vol_ratio": 1},
             "radar": [],
-            "emotion": {"score": 50, "label": "暂无"},
+            "emotion": {"score": 50, "label": "暂无", "data_date": None},
             "top_gainers": [],
             "top_losers": [],
             "turnover_leaders": [],
@@ -555,6 +557,10 @@ def build_market_overview(
 
     concept_rank = _dimension_rank(rows, repo, "concept")
     industry_rank = _dimension_rank(rows, repo, "industry", level=2)
+    # 板块聚合的样本来源就是 as_of 当日的 enriched 行, 日期即 as_of
+    for _rank in (concept_rank, industry_rank):
+        if isinstance(_rank, dict):
+            _rank["data_date"] = str(as_of)
 
     strong_diff_pct = (strong_up - strong_down) / total * 100 if total else 0
     high_vol_pct = high_vol_ratio / total * 100 if total else 0
@@ -628,7 +634,7 @@ def build_market_overview(
             "vol_ratio": avg_vol_ratio,
         },
         "radar": radar,
-        "emotion": {"score": emotion_score, "label": emotion_label},
+        "emotion": {"score": emotion_score, "label": emotion_label, "data_date": str(as_of)},
         "top_gainers": _top_rows(rows, "change_pct", True),
         "top_losers": _top_rows(rows, "change_pct", False),
         "turnover_leaders": _top_rows(rows, "amount", True),

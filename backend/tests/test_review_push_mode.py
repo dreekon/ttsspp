@@ -85,6 +85,12 @@ def test_save_report_auto_pushes_without_flag(monkeypatch):
     assert pushed == [{"as_of": "2026-07-18", "emotion_label": ""}]
 
 
+def _repo():
+    """复盘现在要从 repo 取 data_dir(就绪门需要它), 传 None 会 AttributeError。"""
+    from types import SimpleNamespace
+    return SimpleNamespace(store=SimpleNamespace(data_dir=None))
+
+
 def _patch_scheduled_review(monkeypatch, pushed: list, archived: list):
     """装配定时复盘的依赖: 有 AI key、流式产出固定内容、捕获归档与推送调用。"""
     from app.jobs import daily_pipeline
@@ -94,6 +100,14 @@ def _patch_scheduled_review(monkeypatch, pushed: list, archived: list):
 
     monkeypatch.setattr("app.secrets_store.get_ai_key", lambda: "sk-test")
     monkeypatch.setattr(daily_pipeline, "_stream_review_with_retry", _fake_stream)
+    # 2026-11-23: 复盘新增两道前置闸 —— 交易日判定 + 数据就绪门。
+    # 本测试只关心推送门控, 这两道闸直接放行(就绪门另有 test_market_recap_readiness 覆盖)。
+    monkeypatch.setattr("app.services.trading_calendar.is_trading_day", lambda d: True)
+
+    async def _ready(*a, **k):
+        return True
+
+    monkeypatch.setattr(daily_pipeline, "_wait_core_ready", _ready)
     monkeypatch.setattr(
         "app.services.market_recap_reports.save_report",
         lambda d: archived.append(d) or {"id": "r1"},
@@ -113,7 +127,7 @@ def test_scheduled_review_manual_archives_without_push(monkeypatch):
     _patch_scheduled_review(monkeypatch, pushed, archived)
     preferences.set_review_push_mode("manual")
 
-    asyncio.run(daily_pipeline._run_scheduled_review(None))
+    asyncio.run(daily_pipeline._run_scheduled_review(_repo()))
 
     # manual 模式: 归档发生, 但不外发
     assert len(archived) == 1
@@ -128,7 +142,7 @@ def test_scheduled_review_auto_pushes(monkeypatch):
     _patch_scheduled_review(monkeypatch, pushed, archived)
     preferences.set_review_push_mode("auto")
 
-    asyncio.run(daily_pipeline._run_scheduled_review(None))
+    asyncio.run(daily_pipeline._run_scheduled_review(_repo()))
 
     # auto 模式: 归档并外发
     assert len(archived) == 1
