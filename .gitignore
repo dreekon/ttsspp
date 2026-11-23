@@ -152,3 +152,8 @@ MagicMock/
 
 # MagicMock 自动属性路径残留（测试用裸 MagicMock 当 repo 时 generate 出的假数据目录）
 MagicMock/
+
+# devflow 产物与 CAO 工作树（运行态，不入库；.cao/ 可能被 git 看到，见 ~/.cao-devflow.md §5）
+.cao/
+/logs/
+/.omd/
