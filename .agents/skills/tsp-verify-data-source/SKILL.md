@@ -1,6 +1,6 @@
 ---
 name: tsp-verify-data-source
-description: 数据源有没某类数据、接口返回空/报错、或某标的该归股票还是 ETF 时用（含「LGDB 返回空」「ETF 拿不到实时价」「字段量级差 100 倍」「接口 404/400」「LOF 名称不显示」「这个代码算什么资产」）。含 fuyao/TickFlow/gtimg/LGDB 五条实测探针、资产分类只看维表、字段口径验证（volume 股手、pre_close、股本）、硬缺口按 source 判真。
+description: 数据源有没某类数据、接口返回空/报错、或某标的该归股票还是 ETF 时用（含「接口返回空」「ETF 拿不到实时价」「字段量级差 100 倍」「接口 404/400」「LOF 名称不显示」「这个代码算什么资产」）。含 AxData/gtimg/fuyao 实测探针、资产分类只看维表、字段口径验证（volume 股手、pre_close、股本）、硬缺口按 source 判真。**LGDB 已于 2026-11-22 下线**，仅两融仍依赖它。
 whenToUse: （仅前端 UI 展示，不进入模型 catalog；真正的触发词已并入 description）
 ---
 
@@ -11,9 +11,14 @@ whenToUse: （仅前端 UI 展示，不进入模型 catalog；真正的触发词
 - 接入新数据前，先确认哪个源真的有
 - 页面字段为空/全 0/null，区分「源没有」与「代码错」
 - 有人（含文档、README、上游 skill）说「用 X 源拿 Y」，要核实
-- 某标的该归股票还是 ETF；LGDB 7899 不通是同步期还是真挂了
+- 某标的该归股票还是 ETF；两融（唯一仍依赖 LGDB 的数据）取不到
 
 **不要**用它判断业务逻辑对错 —— 本 skill 只回答「源里有没有这条数据」。
+
+> ⚠️ **2026-11-22：LGDB 已下线**。本 skill 下文凡提到 LGDB 的探针与口径，**只对两融
+> （`daily_margin`）仍然适用**；其余数据面（日K/复权/分钟K/净值/板块/情绪/龙虎榜/涨停）
+> 一律查 AxData（`127.0.0.1:8666`）与本地 ext 表。LGDB 读服务当前不可达，
+> 探 7899 返 Connection refused 是**预期**，不代表同步期。
 
 ## 第一原则：先跑探针，别读文档
 
@@ -23,21 +28,22 @@ TSP 踩过两次「文档/上游 skill 说可以，实测不行」：ETF 实时�
 顺序很重要：**先查本地已有什么 → 再探外部源**。很多「没数据」其实是本地维表不全
 （如 LOF 不在 `instruments_etf` 里），不是源没有。
 
-## 五源已知硬边界（实测锁定，不必再试）
+## 各源已知硬边界（实测锁定，不必再试）
 
 | 源 | 能给 | 硬边界 |
 | :--- | :--- | :--- |
 | **fuyao**（aicubes.cn） | 股票实时快照 5578 只、日K/复权/财务 | **快照只含股票**，ETF/LOF 段 0 条 |
 | **TickFlow**（Free 档） | 日K、复权因子、财务、维表 | 实时/分钟K 抛 `PermissionError: 免费服务不支持实时行情数据` |
 | **gtimg**（qt.gtimg.cn） | ETF/LOF 实时快照、分钟K | 无 SLA、GBK 编码、`[32]` 是百分数 |
-| **LGDB**（`.15:7899`） | 历史日K/分钟K/净值（13 张结构化表见 `lgdb_schema.py::TABLE_BY_NAME`） | **当日键必然不存在**；单键偶发返空；只支持 get/vals/keys/len |
-| **LGDB 适配层**（`.10:3021`） | TSP 实际调的这层，非直连 `.15` | **必须 POST** + `symbols/start_time/end_time` |
+| **AxData**（`127.0.0.1:8666`，**现行主源**） | 日K/指数日K/复权/分钟K/净值/情绪/龙虎榜/涨停/五档/财务 | `/v1/query` 的 `limit` 默认 1000 需显式抬；`trade_date` 形如 `20261110`；`vol` 已是手 |
+| ~~**LGDB**（`.15:7899`）~~ **2026-11-22 下线** | ~~历史日K/分钟K/净值~~ | 端点已不可达。**唯两融 `daily_margin` 仍需它** |
+| ~~**LGDB 适配层**（`.10:3021`）~~ **已停用** | ~~TSP 实际调的这一层~~ | 与 LGDB 一并下线 |
 
 细节见 `docs/data-structure.md` §一~§三（改数据源前先读对应那节）。
 
 ## 探针命令
 
-五条探针（fuyao / TickFlow / gtimg / LGDB 裸接口 / LGDB 适配层 3021）的**完整可复制命令
+各源探针（fuyao / TickFlow / gtimg / AxData；LGDB 两条仅存档）的**完整可复制命令
 与实测判据**在 [`references/probes.md`](references/probes.md) —— 先读那个文件再动手。
 
 只需结论时看下表，**不要凭印象直接跑**：
@@ -129,11 +135,14 @@ TSP 的分类**只由维表决定**（`repository.py::resolve_asset_type`）：�
 ## 硬缺口的判真方式：source 列能骗人
 
 **有行 ≠ 有官方数据。** 判据用**构成式**表达（不写死行数，盘中每轮都在涨）：
-按 `source` 拆开看 —— 出现 `gtimg`/`lgdb` 才是官方数据，只有 `intraday_buffer` = 快照合成。
+按 `source` 拆开看 —— `source=axdata` 才是官方日终分钟，只有 `intraday_buffer` = 快照合成。
 
-**北交所三家源全空**（2026-10-23 复测）：gtimg `mkline?param=bj920000,m1,,320` → `m1: []`；
+**北交所分钟：axdata 有，gtimg/桥没有。** gtimg `mkline?param=bj920000,m1,,320` → `m1: []`；
 桥 `POST /minute` 对 `920000.BJ` → `{"data": []}`（沪深同参数返 242 根）；TickFlow Free 无 `minute` 能力。
-故 `kline_minute` 只覆盖沪深 5216 只。脚本见 [`references/units.md`](references/units.md)。
+但 axdata `table=minute` **返回 BJ**（2026-11-20：7,743 个代码 / 356 个 `.BJ`），TSP 同日分区
+也是 356 只 BJ / 86,152 行、source 全为 `axdata`。**真实缺口是一段窗口**：2026-01-21~2026-06-30
+共 104 个交易日，TSP 与 axdata 源端同时零 BJ 分钟（详见 `docs/known-gaps.yaml`
+`bj-minute-missing-2026-11-10`，已改写）。脚本见 [`references/units.md`](references/units.md)。
 
 ## 「假成功」三种形态（最容易误判）
 

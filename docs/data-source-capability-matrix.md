@@ -1,6 +1,12 @@
 # 数据源能力矩阵：LGDB / eltdx / AxData（2026-11-05 实测）
 
 > 本文所有数字都是 **2026-11-05 在本机实跑得到** 的，不是文档转述。
+>
+> ⚠️ **2026-11-22 更新：LGDB 已停用**。本文成文于 2026-11-05，当时 LGDB 仍是 TSP 的事实库；
+> 现 `data/data_sources/lgdb.yaml` 已删除、多数 LGDB 采集/分析脚本已停用（文件仍保留）、读服务 `10.10.10.10:7899` 不可达。
+> 两融 `collect_margin` 仍依赖 `lgdb_client.py`/`lgdb_writer.py`；`collect_nav_morning.py` 与 `daily_board_review_v6.py` 文件仍在库且仍被现有调度引用，另行处理。
+> **文中所有 LGDB 数字保留为历史对照基线**（它们仍是评估「AxData 是否够用」的尺子），
+> 但不能再照它去取数。当前取数以 AxData + 本地 ext 表为准；**两融目前只听 LGDB 存量、无落盘路径**——上游取数应改东方财富（`RPTA_RZRQ_LSHJ` 市场级 / `RPTA_WEB_RZRQ_GGMX` 个股级），见 `axdata-gaps-2026-11-22.md` 缺口 3。
 > 复现命令见 §7。三者的关系先说清楚，避免再混淆：
 >
 > - **LGDB** = 我们自建的 stockdb（NAS `10.10.10.10:7899`），TSP 的**事实库**，不是第三方包。

@@ -16,7 +16,7 @@ export TSP_HOME
 # 08:25 早报素材预采集（供 08:30 agent 早报 cron 只读文件，agent 不再自己跑脚本）
 # 产出：${TSP_HOME}/scripts/trading/news/raw/briefing_materials.md
 #   区块0 = premarket_facts.py 盘前事实（隔夜外盘/连板股/风险公告/停复牌/新股）
-#   区块1 = daily_board_review_v6.py 复盘（LGDB 7899 读层）
+#   区块1 = 昨日复盘（原 daily_board_review_v6.py，本脚本不再调用 daily_board_review_v6（文件仍在库，仍由 daily_board_review.sh 调用，另行处理），现仅留占位）
 #   区块2 = 增量新闻（fetch_incremental_news.py 拉取+解析，原早报agent第2步前移）
 #   区块3 = 昨日新闻分析 md 头部（已分析内容去重用）
 set -u
@@ -28,7 +28,6 @@ FACTS_PY="${TSP_HOME}/scripts/ops/premarket_facts.py"
 mkdir -p "$LOG_DIR" "$(dirname "$OUT")"
 
 PY=${TSP_HOME}/scripts/trading/.venv/bin/python3
-V6=${TSP_HOME}/scripts/trading/scripts/daily_board_review_v6.py
 SCRIPTS=${TSP_HOME}/scripts/trading/scripts
 
 # ── 步骤0：滚动24h分段采集（D1，产出 seg/YYYY-MM-DD_HHMM.json，供全链统一去重）──
@@ -79,11 +78,9 @@ echo "# 早报素材 · 生成于 $(date '+%Y-%m-%d %H:%M:%S')"
 echo
 echo "$FACTS"
 echo
-echo "## 区块1：昨日复盘（daily_board_review_v6，读 LGDB 7899）"
+echo "## 区块1：昨日复盘"
 echo
-# 过滤 urllib3/logging 噪声，只留报告正文
-"$PY" "$V6" 2>&1 | grep -vE "NotOpenSSLWarning|warnings.warn|^2026-.*INFO \|" | head -80
-V6RC=$?
+echo "（本脚本不再调用 daily_board_review_v6（文件仍在库，仍由 daily_board_review.sh 调用，另行处理））"
 echo
 echo "## 区块2：增量新闻（昨日16:00 → 今晨，含豆包分析补充源）"
 echo
@@ -101,7 +98,7 @@ else
   echo "(无历史新闻分析 md)"
 fi
 echo
-echo "--- 素材结束 v6rc=$V6RC ---"
+echo "--- 素材结束 ---"
 } > "$OUT" 2>> "${LOG_DIR}/briefing_materials_${DATE}.log"
 
 RC=$?

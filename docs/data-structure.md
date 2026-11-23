@@ -4,6 +4,12 @@
 > **维护责任**：改动数据源、字段口径、本地布局后**必须同步本文**，否则 agent 会按过期文档写错代码。
 > **最后核对**：2026-11-10（对应 TSP v0.3.34；本次仅校正 ETF 日K 主源口径 —— 已切 axdata 且 508/180 自 10-08 断供，其余章节仍为 2026-11-07 核对结果）
 > 易变值（数量/版本/端口）真源是 `docs/agent-facts.yaml`，本文不重复登记，只讲结构与口径。
+> ⚠️ **2026-11-22：LGDB 已停用。** `data/data_sources/lgdb.yaml` 已删除、多数 LGDB 采集/分析脚本已停用（文件仍保留），
+> 读服务 `10.10.10.10:7899` 不可达。两融 `collect_margin` 仍依赖 `lgdb_client.py`/`lgdb_writer.py`；
+> `collect_nav_morning.py` 与 `daily_board_review_v6.py` 文件仍在库且仍被现有调度引用，另行处理。**本文中凡出现 LGDB 的段落，一律按「历史口径」阅读**——
+> 它们仍解释了历史上某些数据是怎么来的、坑在哪里，但**不再是当前可用的取数通道**。
+> 现行取数：AxData（`127.0.0.1:8666`，适配层 `backend/app/plugins/axdata/`）+ 本地 ext 表。
+> **唯一例外：两融（`daily_margin`）仍依赖 LGDB**，因为 AxData 16 张表里没有两融。
 
 ---
 

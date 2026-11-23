@@ -92,3 +92,51 @@ EOF
 同期观察到 tdx 源对 **零成交但有价格** 的行写 `vol=0, amount=0, vol_unit='lot'`，
 价格沿用上一交易日收盘。这类行我们已确认需要保留（否则当日分区会少品种）。如果上游
 打算在 `daily` 里统一清理零成交行，请先告知，我们再调整消费侧。
+
+---
+
+## 缺口 3：两融没有落盘路径（接口有、采集器没有）
+
+**结论**：不是「axdata 没有两融接口」，是**没接采集**。三处事实需要分开看：
+
+| 层 | 现状（2026-11-22 实测） |
+|---|---|
+| 目录/接口 | 有。`eastmoney_margin_trading`（个股明细，catalog + adapter 齐全，$0.1$ 元/kg）、`stock_margin_trading_tdx`（TDX F10，仅目录）、`eastmoney_margin_market_tdx`（两融汇总，仅目录） |
+| source_request 实测 | 可用。`600519.SH` 11-10~11-20 返回 9 行、最新 **20261120**；单股返回 `total_count` 与 `total_pages` |
+| 落盘表 | **没有**。`data/core` 16 张表与 TSP 侧 `AXDATA_TABLES` 均无两融 |
+
+**「最新只到 2026-11-05」的真实来源**：这是 TSP 的 LGDB 存量表 `每日两融`
+（= `daily_margin`，85 行）的最后写入日，不是上游数据的最后日期。上游当天
+（11-20，周五；本文写作时 11-22 周日）仍有当日数据。日报原先拿这个存量表当判据，
+把「LGDB 写不进去」误读成「两融停更」，2026-11-22 已改为判东方财富市场级报表。
+
+**东方财富市场级报表（两融余额，替代 LGDB `每日两融` 的首选）**
+
+```
+GET https://datacenter-web.eastmoney.com/api/data/v1/get
+    ?reportName=RPTA_RZRQ_LSHJ&columns=ALL&source=WEB
+    &sortColumns=DIM_DATE&sortTypes=-1&pageNumber=1&pageSize=N
+```
+
+- 覆盖：2010-03-31 起，4,041 个交易日（`RZRQYE` = 两市融资融券余额）。
+- 最新：2026-11-19（11-20 当日收盘后仍未见，11-20 个股级明细已有 → 市场级晚于个股级发布）。
+- **该报表不支持日期过滤**：`filter=(DIM_DATE>='...')` 会被静默忽略并返回首页全量，
+  只能靠 `sortColumns=DIM_DATE&sortTypes=-1` 首页取最新。`pageSize` 实测上限 800
+  （请求 1000 返回 800）。
+- 字段即个股级 `RPTA_WEB_RZRQ_GGMX` 的市场汇总：`RZYE` 融资余额 / `RQYE` 融券余额 /
+  `RZRQYE` 合计 / `RZMRE` / `RZCHE` / `RZJME` / `RQYL` 等。
+
+**个股级明细分页的陷阱**：`RPTA_WEB_RZRQ_GGMX` 带 `SCODE` 过滤时翻页正常
+（`000001` 单键 4,026 行，`pageSize=200` 逐页翻全）；**不带代码、只按日期过滤时
+分页结果重叠**——同一页重复请求会返回不同行、翻页会撞见空页（`pageSize=500`
+实测第 1 页 500 行、第 2 页空、`sortColumns=DATE` 也修不好；改
+`sortColumns=DATE,SCODE&sortTypes=-1,-1` 才变成稳定的 9 页）。全市场日快照 4,491 行
+（11-19），其中 SH 3,812 / SZ 679，含 SH 基金 13 只；北交所不在该报表内。
+
+**补采集之前必须先解决的口径问题**（各源覆盖互不相同，混在一起会重复计数）：
+
+| 源 | 覆盖 | 结论 |
+|---|---|---|
+| 东方财富个股级 | 沪/深个股 + 13 只 SH 基金，**无北交所** | 两市合计能对上一个「沪深」口径 |
+| TDX `stock_margin_trading_tdx` | 字段仅 `margin_net_buy`/`margin_balance`/`short_balance`，无买入/偿还拆分 | 可交叉验证「融资余额」，不能当主源 |
+| akshare `macro_china_market_margin_sh/sz` | 只到 **2026-11-05** 后停 | 与旧 LGDB 表同源，不可作为接续源 |

@@ -70,7 +70,7 @@ facts:
     value: "10.10.10.10:7899"
     probe: tcp
     verified_at: "2026-11-01"
-    note: "LGDB 读服务已迁至 NAS (10.10.10.10:7899, Linux 版 stockdb, 数据格式与 Windows 版兼容)。**原 10.10.10.15:7899 已降为备份机且常态不可用**: 同步期间停服释放 LevelDB 锁, 且编排器 stockdb_sync_v5.py 已设 STOCKDB_AUTOSTART=0 同步结束不自启 —— 故 .15 返 502/拒连属预期, 不是故障, 不要据此判读服务挂了。判断读服务只看 10.10.10.10:7899 (实测 cmd=len&t=日k 返 19981771, 与 .15 停服前一致)。代码侧 2026-11-14 起已无 LGDB 直连：最后 3 个 lgdb_* 模块随 AxData 迁移删除，历史日K/复权/分钟/财务一律经 AxData (127.0.0.1:8666)，ETF 实时仍走桥 3021；此处仅作读服务本体的探活事实。"
+    note: "**2026-11-22 起 LGDB 已停用，本端点当前不可达**（Connection refused）。LGDB 数据源配置已删除、多数 LGDB 采集/分析脚本已停用（文件仍保留），数据面由 AxData (127.0.0.1:8666) 与本地 ext 表接管。两融 `collect_margin` 仍依赖 `lgdb_client.py`/`lgdb_writer.py`；`collect_nav_morning.py` 与 `daily_board_review_v6.py` 文件仍在库且仍被现有调度引用，另行处理。**唯一保留的 LGDB 数据依赖是两融 `daily_margin`**（AxData 16 张表里没有两融），由 `scripts/trading/scripts/collect_margin.py` 使用，端点恢复前该项每日失败属预期。历史背景：读服务原在 NAS 10.10.10.10:7899（Linux 版 stockdb）；原 10.10.10.15:7899 已降为备份机常态不可用。代码侧 2026-11-14 起已无 LGDB 直连。"
   nas.host:
     value: "10.10.10.10"
     probe: tcp_port
@@ -84,7 +84,7 @@ facts:
     value: "http://10.10.10.10:3021/health"
     probe: http
     verified_at: "2026-11-01"
-    note: "LGDB 适配层桥 (bridge.py, root 进程, 代码不在本仓库)。TSP 实际调用这一层而非直连 7899。端点 /daily /minute /adj_factor /moneyflow /realtime /health, 必须 POST + symbols/start_time/end_time (GET 返 404)。2026-11-01 实测 /health 返 lgdb_connected=true。"
+    note: "**随 LGDB 下线一并停用（2026-11-22）**：TSP 已无任何代码调用本桥。历史背景：LGDB 适配层桥 (bridge.py, root 进程, 代码不在本仓库), 端点 /daily /minute /adj_factor /moneyflow /realtime /health, 必须 POST + symbols/start_time/end_time (GET 返 404)。ETF 实时另走独立的 gtimg 桥, 不受本条影响。"
   eltdx.gateway:
     value: "http://127.0.0.1:8775/health"
     probe: http
@@ -99,7 +99,7 @@ facts:
     value: "/Users/admin/projects/tsp/data/user_data/preferences.json"
     probe: path
     verified_at: "2026-11-10"
-    note: "当前生效的路由**只认该文件**，不要从文档抄 provider 名。2026-11-10 实测: daily/realtime/financial/minute/full_minute/depth5 **六项全为 axdata**（`adj_factor_provider` 键在 preferences 中并不存在，复权随 daily 路由）（11-09 23:57 切完；AGENTS.md 2026-11-10 前写的 fuyao/LGDB 已过期）。对应能力注册表见 backend/app/data_providers/capabilities.py 的 CAPABILITY_REGISTRY。另: realtime_quotes_enabled=False（前端不出实时轮询），ETF/LOF 实时价仍走 gtimg 桥 10.10.10.10:3021/realtime，不受该开关与 axdata 路由影响。"
+    note: "当前生效的路由**只认该文件**，不要从文档抄 provider 名。2026-11-17 实测: daily/adj_factor/minute/full_minute/depth5/financial/realtime **七项全为 axdata**（`adj_factor_provider` 键**确实存在**且=axdata；11-09 23:57 切完）。对应能力注册表见 backend/app/data_providers/capabilities.py 的 CAPABILITY_REGISTRY。另: `realtime_quotes_enabled` **2026-11-17 实测为 true**（此前本条误写 False）；ETF/LOF 实时价仍走 gtimg 桥 10.10.10.10:3021/realtime，不受该开关与 axdata 路由影响。"
   data_source.routing.probe_values:
     value: "daily=axdata;realtime=axdata;financial=axdata;minute=axdata;full_minute=axdata;depth5=axdata"
     probe: command

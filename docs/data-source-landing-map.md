@@ -2,6 +2,11 @@
 
 > 目的：出问题时能**一眼定位**是哪个源、哪个时点、哪张表、哪一列、哪种写入语义出的错。
 > 全部从代码与运行日志实测得出，不是照抄文档。官方基线仍是 `docs/data-structure.md`，本文只补"谁在什么时候写什么"。
+>
+> **2026-11-22 大规模停用**：LGDB 数据源及其采集/分析脚本（`akshare_collect`、`collect_nav_morning`、
+> `collect_remote_aux`、`midday_scan`、`daily_board_*`、`s10_live_signal`、`preclose_decision` 等）多数已停用（文件仍保留），
+> 表格中以 ~~删除线~~ 标注。两融 `collect_margin` 仍依赖 `lgdb_client.py`/`lgdb_writer.py`；`collect_nav_morning.py` 与
+> `daily_board_review_v6.py` 文件仍在库且仍被现有调度引用，另行处理。**两融是唯一保留的 LGDB 数据依赖**（AxData 无两融表）。
 
 ## 一、源 → 表 → 列 → 时点 → 写入语义
 
@@ -11,12 +16,12 @@
 | **fuyao**（同一 key） | `services/index_sync.py` | 同上 | `instruments` / `instruments_etf` / `adj_factor` / `adj_factor_etf` | 见 `data-structure.md` §二 | merge |
 | **fuyao** | ext 配置（`schedule_minutes=1440`） | 18:40 左右 | `ext_gn_ths`（概念）/ `ext_hy_ths`（行业） | symbol/code/股票代码/简称/所属概念或行业 | **snapshot 覆盖** |
 | **gtimg**（腾讯 `qt.gtimg.cn` / `ifzq.gtimg.cn`） | `services/intraday_persist.py`、`quote_service.py` | 盘中每 5 分钟（09:30–15:33）；收盘 15:31–15:33 落最终版 | `kline_minute` / `kline_etf_minute`（分钟）→ 聚合出 `kline_etf_daily`（带 `source=gtimg_agg`）；`quote_service` 还会 **覆写** `kline_daily` / `kline_etf_daily` 当日分区 | 分钟 6 列；聚合日K 9 列（含 `source`） | 分钟=merge；**日K 有覆写路径** |
-| **LGDB**（`10.10.10.10:7899` 经桥 `:3021`） | `data/data_sources/lgdb.yaml` + `services/lgdb_*` | 01:46 起每小时 ext 回补；分钟K 回补按需 | `kline_*_ext`（复权扩展）、`kline_minute`/`kline_etf_minute`（历史回补）、板块/概念/情绪/龙虎榜/两融（读，不落本地） | 8 列 + `transforms: volume: value/100`（股→手，**`daily`/`realtime`/`minute`/`full_minute` 四个数据集都必须有**；分钟两个曾漏，见 changelog §36） | merge |
+| ~~**LGDB**（`10.10.10.10:7899` 经桥 `:3021`）~~ **已于 2026-11-22 下线** | ~~`data/data_sources/lgdb.yaml` + `services/lgdb_*`~~ | — | 原写 `kline_*_ext`、分钟K 回补、板块/概念/情绪/龙虎榜/两融；现由 AxData + 本地 ext 表接管（两融除外） | — | — |
 | **eltdx**（`127.0.0.1:8775`） | ext 配置 | 18:40 / 18:42 | `ext_limit_board`（涨停+炸板明细）/ `ext_market_mood`（市场情绪） | **15 列**：symbol/date/name/limit_type/limit_reason/limit_reason_extra/industry/seal_amount/limit_time/broken_count/board_level/highest_board_level/consecutive_limit_days/success_rate/code。**2529 个日期分区，2016-06-01 起**；11-05 = 涨停 84 + 炸板 49 | merge（去重键因表而异） |
 | **Miniflux RSS** | `news_collect_seg.py` → `import_news_to_ext.py` | 采集 08:25 / 14:00 / 18:30 / 22:21；落库 **22:24**；聚合 **22:30** | `news_feed`（22:24）、`news_count`（22:30） | date/published_at/category/feed_title/title/url… | append |
 | **同花顺导出** | `import_trades.py`（手动） | 手动 | `user_trades` | date/trade_date/code/name/action/qty/price/amount/fee/cash_balance/position_balance/market/source/updated_at/seq | **merge 去重**（`concat` 旧表+新行后整表重写） |
-| **akshare** | `akshare_collect.py` | 15:35 / 22:06 | 写 **LGDB**（情绪/龙虎榜），不落本地 parquet | — | 远程写 |
-| **净值采集** | `collect_nav_morning.py` | 09:13 | **双写**：LGDB `etf_nav` 表 + 本地 `data/fund_nav/part.parquet` | code/date/nav/acc_nav/source/created_at | 本地按 code+date 去重保最新 |
+| ~~**akshare**~~ **2026-11-22 下线** | ~~`akshare_collect.py`~~ | — | 原写 LGDB 情绪/龙虎榜；现由 AxData `market_mood` / `dragon_tiger_*` 接管 | — | — |
+| ~~**净值采集**~~ **2026-11-22 下线** | ~~`collect_nav_morning.py`~~ | — | 原双写 LGDB `etf_nav` + 本地 `fund_nav`；现由 AxData `fund_nav` 单一主源接管（见下一行） | — | — |
 | **净值（新主源）** | AxData `fund_nav_sync.py` | 20:30（交易日） | AxData `data/core/fund_nav.parquet`，TSP 经 HTTP 读取 | code/date/nav/acc_nav/source | AxData 侧主键 upsert；TSP 每只取最新一条。日更默认 S10 池 10 只，`--all-funds` 可一次性回补全市场 2,298 只（约 334 万行 / 25–30 MB） |
 | **个股资金流** | AxData `moneyflow_sync.py` | 20:30（交易日） | AxData `data/core/moneyflow.parquet`，TSP 经 HTTP 读取 | instrument_id/symbol/trade_date/main_net… | AxData 侧主键 upsert；TSP 按日期取尾部 N 行 |
 
@@ -46,20 +51,17 @@
 ```
 08:25  新闻采集 ──► news seg JSON
 08:30  新闻素材 → 08:35 LLM 早报
-09:13  净值采集 ──► fund_nav（code/date/nav/acc_nav/source）
+20:30  AxData 净值同步 ──► fund_nav（code/date/nav/acc_nav/source）
 09:30  竞价报告
 09:30~ 每 5 分钟：gtimg 分钟K ──► kline_minute / kline_etf_minute
        └─ 同时聚合写当日 ETF 日K（source=gtimg_agg）+ quote_service 覆写当日日K
 15:31~15:33  buffer 最终版落盘（ETF 日K 聚合 rows≈2175）
-15:35  akshare（写 LGDB）+ remote_aux
-18:10  两融（读 LGDB）
+18:10  两融（读 LGDB —— 唯一保留的 LGDB 依赖，端点当前不可达）
 18:30  新闻采集 → 18:40 素材 → 18:45 LLM
 18:40  ext 快照拉取（fuyao 概念/行业 + eltdx 涨停/情绪）
 19:00  **daily_pipeline 主跑**：fuyao 全量回补（365 天窗口）→ 覆盖为官方口径
 20:00~07:00  **每小时重试**（core_ready 未就绪就整条管道重跑，最多 12 次）
-22:06  akshare 晚盘补采
 22:21  新闻采集 → 22:24 落 news_feed → 22:30 聚合 news_count
-01:46  起每小时 LGDB ext 回补（当日未入库就跳过）
 ```
 
 ## 三、冲突点（同一张表被多个源写）—— 问题都出在这里
@@ -69,10 +71,10 @@
 | `kline_etf_daily` | gtimg（buffer 聚合，带 `source`）↔ fuyao（官方，无 `source`） | 11-04 分区确实是 2109 行/无 `source`（丢 87 只），但**归因已修正**：不是"fuyao 抹掉 gtimg"，现行代码里 append 是 merge、拿不掉品种也拿不掉列。见 §7.2 |
 | `kline_daily` | gtimg（`quote_service.flush_live_daily` **覆写**）↔ fuyao（merge） | 盘中覆写后靠 19:00 merge 修正；若 19:00 源不全，盘中残缺版会被当成收盘 |
 | `kline_index_daily` | fuyao（官方） | **无 `source` 列**，查来源那条判据不适用；曾观测到 11-05 只剩 8 行，后续恢复至 568 行，见 §7.4 |
-| `kline_minute` / `kline_etf_minute` | gtimg（盘中）↔ LGDB（回补） | 同一分钟可能被两源各写一次，靠 merge keep=last 决胜负（后写者赢） |
+| `kline_minute` / `kline_etf_minute` | gtimg（盘中）↔ AxData（回补） | 同一分钟可能被两源各写一次，靠 merge keep=last 决胜负（后写者赢）。2026-11-22 起回补方不再是 LGDB |
 | `kline_daily_enriched` / `kline_etf_enriched` | 盘中增量计算 ↔ 19:00 全量重算 | 盘中版指标基于不完整当日数据 |
 | `ext_gn_ths` / `ext_hy_ths` | fuyao snapshot | 整表覆盖，源挂一天就退回旧快照且无告警 |
-| `fund_nav` | 09:13 采集 ↔ LGDB 净值 | 跨境 T+1，全表 max 会掩盖（必须按 code 分组看） |
+| `fund_nav` | AxData `fund_nav` ↔ 本地表 | 跨境 T+1，全表 max 会掩盖（必须按 code 分组看） |
 
 **三种写入语义的风险等级**：
 
@@ -132,7 +134,7 @@
 |---|---|
 | 写入语义分三档、风险差三个量级 | 代码：`append_*_daily` → `_optimistic_upsert_partition` 是 merge（`unique(subset=["symbol","date"], keep="last")`）；`flush_live_daily_asset` → `_atomic_write_parquet` 是整分区覆写 |
 | `core_ready` 判据不含 ETF 品种覆盖 | `pipeline_state.py` 的 `compute_readiness()`：只看 `universe_size` 与 `kline_daily_enriched` 行数之比，`ENRICHED_COVERAGE_MIN=0.90` |
-| `collect_nav_morning` 是双写 | `collect_nav_morning.py`：先 `write_rows(client, spec_for("etf_nav"), rows)` 写 LGDB，再 `_write_local_nav(rows)` 写本地 → **原文档写"只写本地"是错的** |
+| ~~`collect_nav_morning` 是双写~~ **2026-11-22 该脚本已停用（文件仍在库）** | 历史事实：曾先 `write_rows(client, spec_for("etf_nav"), rows)` 写 LGDB，再 `_write_local_nav(rows)` 写本地。现由 AxData `fund_nav` 单一主源接管，双写问题不复存在 |
 | `import_trades` 是 merge 去重 | `write_local()`：`pl.concat([old,new]).unique(subset=["date","seq"], keep="last")` → **原文档写"整表覆盖"是错的** |
 
 ### 7.2 哪些说法不成立

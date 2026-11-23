@@ -1,3 +1,10 @@
+> ⚠️ **2026-11-22：LGDB 已下线，本文件仅作历史存档。**
+> TSP 侧 `data/data_sources/lgdb.yaml` 已删除、多数 LGDB 采集/分析脚本已停用（文件仍保留），读服务 `10.10.10.10:7899` 不可达，
+> 两融 `collect_margin` 仍依赖 `lgdb_client.py`/`lgdb_writer.py`；`collect_nav_morning.py` 与 `daily_board_review_v6.py` 文件仍在库且仍被现有调度引用，另行处理，
+> **7899 探针返 Connection refused 现在是预期结果，不是「同步期」。**
+> 下文排查 `.part` / `数据更新.exe` 的流程只在「上游恢复并要重新接回两融」时才可能用上。
+> 当前唯一仍依赖 LGDB 的数据是两融（`daily_margin`）。
+
 ## LGDB「7899 不通」：先分清是同步期还是真挂了
 
 **7899 在每日同步期间必然不通** —— 编排脚本第一步就是 `schtasks /end stockdb-service`
