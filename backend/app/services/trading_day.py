@@ -7,7 +7,7 @@
 探测链 (按确定性排序, 先到先得):
   0. 本地交易日历表 (data/trading_calendar/all.parquet): 覆盖范围内直接给
      确定答案, 覆盖不到 (未来日期) 返回 None 交给下一环。这份表由
-     scripts/ops/collect_trading_calendar.py 每个交易日 15:20 从通达信补齐,
+     scripts/ops/collect_trading_calendar.py 每个交易日 15:20 从 AxData `trade_cal` 补齐,
      是**唯一能回答「今天确定是/不是交易日」的源** —— 下面两环本质都是猜:
      fuyao 的窗口只到它自己认的「今天」, tickflow 靠行情时间戳间接推断。
   1. fuyao 交易日历 (已配置 fuyao 时): GET /api/a-share/calendar/trading-days,

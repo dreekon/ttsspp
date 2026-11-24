@@ -13,17 +13,23 @@
 
 ## 数据来源
 
-主源 eltdx（通达信 7709），`client.workdays.range(d0, d1)` 一次拿到整段日历：
-实测近 20 年 5057 天、0ms、与本地 `kline_daily` 分区零差异。它是**外部库**，
-只在采集脚本里用，不进 backend 运行时依赖（见 `scripts/ops/collect_trading_calendar.py`）。
+主源 AxData `trade_cal`（本机 8666，纯 HTTP），一次 `/v1/query` 拿回全量：
+实测 13162 行、`1990-12-19 ~ 2026-12-31`、8853 个交易日，含休市日与
+`pretrade_date` / `next_trade_date` 字段。它只在采集脚本里用，不进 backend
+运行时依赖（见 `scripts/ops/collect_trading_calendar.py`）。
 
-表落盘后本模块不再依赖 eltdx，只读 parquet。
+2026-11-24 从 eltdx（通达信 7709）切到 AxData：覆盖从 2006-01-04 扩到
+1990-12-19（与本地 `kline_daily` 分区起点对齐，旧口径下 3752 个交易日
+「源端有、日历没有」），并去掉 eltdx 的 Non-Commercial 许可依赖与原生库。
+
+表落盘后本模块不依赖任何数据源，只读 parquet。
 
 ## 已知边界
 
-日历**不含未来日期**：A 股次年休市安排由国务院每年 11-12 月才公布，通达信服务器
-在没有数据时返回空。所以「下一个交易日」无法提前确定 —— 调用方必须准备好近似
-（`next_trading_day` 会在日历尽头返回 None，由上层决定如何退化，而不是悄悄按
+日历覆盖到**当年年末**（AxData 侧数据范围）；次年休市安排要等国务院
+11-12 月公布后由深交所月历补进来（`--year 0`，周六 10:00 跑）。
+在那之前「下一个交易日」在日历尽头返回 None —— 调用方必须准备好近似
+（`next_trading_day` 会返回 None，由上层决定如何退化，而不是悄悄按
 周几猜）。
 """
 
@@ -239,8 +245,8 @@ def ensure_weekdays(data_dir: Path, start: date, end: date) -> int:
     """把 [start, end] 的工作日用**近似**补齐（跳周末），作为日历的兜底底座。
 
     仅用于日历表首次创建时的历史回填：节假日会被误判为交易日，但随后
-    `collect_trading_calendar.py` 会用 eltdx 的真日历覆盖修正（keep="last"）。
-    日常运行**不应**调用它。
+    `collect_trading_calendar.py` 会用 AxData `trade_cal` 的真日历覆盖修正
+    （keep="last"）。日常运行**不应**调用它。
     """
     days = []
     cur = start
