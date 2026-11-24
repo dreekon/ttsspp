@@ -92,3 +92,75 @@ def test_no_gap_when_table_has_today(report, tmp_path):
     out = report.news_pipeline_probe(date(2026, 11, 20))
     assert out["missing"] == []
     assert out["tables"]["news_feed"]["gap"] is False
+
+
+# ── 交易日判定：日历优先，不能拿「指数日K 分区」当主判据 ──────────────
+#
+# 2026-11-06 起连续 13 个工作日 rc=2 空跑（11-06/09~13/16~20/23），根因就是
+# `main()` 用的 is_trading_day 只看指数日K 分区，而那个分区要盘后 19:00 才写，
+# 日报 16:30 触发时必然不存在 → 每个工作日都被判「非交易日」直接退出。
+
+
+def _seed_calendar(report, tmp_path, days):
+    """在隔离 data_dir 里落一份交易日历。"""
+    from app.services import trading_calendar as tc
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    tc.upsert(data_dir, days, source="axdata")
+    tc.load(data_dir, force=True)
+
+
+def test_is_trading_day_uses_calendar_not_index_partition(report, tmp_path, monkeypatch):
+    """16:30 的真实状态：指数日K 分区还没写，但日历说是交易日 → 必须判 True。
+
+    这条锁住 13 个工作日空跑事故。
+    """
+    _seed_calendar(report, tmp_path, [date(2026, 11, 23), date(2026, 11, 24)])
+    monkeypatch.setattr(report, "DATA_DIR", tmp_path / "data")
+    # 当日指数分区刻意不写 —— 复刻 16:30 盘后管道尚未跑的现场
+    assert report.part_path("kline_index_daily", date(2026, 11, 24)) is None
+    assert report.is_trading_day(date(2026, 11, 24)) is True
+
+
+def test_is_trading_day_rejects_holiday_even_with_stale_partition(report, tmp_path, monkeypatch):
+    """日历说休市，即便分区有残留（历史写坏过）也必须判 False。
+
+    日历只存开市日，所以「某天休市」的判定要求该日落在日历覆盖区间内
+    （lo <= day <= hi）却不在开市集合里 —— 这正是 09-30 / 11-23 两端的作用。
+    """
+    _seed_calendar(report, tmp_path, [date(2026, 9, 30), date(2026, 11, 23)])
+    monkeypatch.setattr(report, "DATA_DIR", tmp_path / "data")
+    _write_partition(tmp_path / "data", "kline_index_daily", "2026-10-01", nested=False)
+    assert report.is_trading_day(date(2026, 10, 1)) is False
+
+
+def test_is_trading_day_falls_back_when_calendar_out_of_range(report, tmp_path, monkeypatch):
+    """日历覆盖不到的日子（表外）才退回分区判据 —— 不能假装知道。"""
+    _seed_calendar(report, tmp_path, [date(2026, 11, 23)])
+    monkeypatch.setattr(report, "DATA_DIR", tmp_path / "data")
+    _write_partition(tmp_path / "data", "kline_index_daily", "2026-10-01", nested=False)
+    # 10-01 早于日历最早日 → 日历无资格回答 → 退回分区判据 → 有分区即 True
+    assert report.is_trading_day(date(2026, 10, 1)) is True
+
+
+def test_is_trading_day_weekend_false(report, tmp_path, monkeypatch):
+    _seed_calendar(report, tmp_path, [date(2026, 11, 23)])
+    monkeypatch.setattr(report, "DATA_DIR", tmp_path / "data")
+    assert report.is_trading_day(date(2026, 11, 22)) is False  # 周日
+
+
+def test_etf_gap_counts_today_from_calendar(report, tmp_path, monkeypatch):
+    """ETF 缺口基准必须是日历，不能是分区 —— 否则当日永远算不进缺口。
+
+    事故形态：16:30 跑报告时 ETF 日K 当日分区不存在（正常），旧口径的 ref
+    取自指数分区，当日不在 ref 里 → 报告显示「无缺口」，掩盖真实缺失。
+    """
+    _seed_calendar(report, tmp_path, [date(2026, 11, 20), date(2026, 11, 23), date(2026, 11, 24)])
+    monkeypatch.setattr(report, "DATA_DIR", tmp_path / "data")
+    # ETF 日K 只到 11-23，缺 11-24
+    for day in ("2026-11-20", "2026-11-23"):
+        _write_partition(tmp_path / "data", "kline_etf_daily", day, nested=False)
+
+    gap = report.etf_gap(date(2026, 11, 24))
+    assert gap["latest"] == date(2026, 11, 23)
+    assert gap["missing"] == [date(2026, 11, 24)]

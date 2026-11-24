@@ -181,9 +181,61 @@ def ts_to_dt(ms) -> datetime | None:
 
 # ────────────────────────────── 数据采集 ──────────────────────────────
 
+def _load_calendar_is_trading_day():
+    """取后端权威日历判定；后端包不可用时返回 None（调用方退回分区判据）。"""
+    try:
+        from app.services.trading_calendar import is_trading_day as _cal
+        return _cal
+    except Exception:  # noqa: BLE001 — 缺后端包不该让报表脚本挂掉
+        pass
+    try:
+        sys.path.insert(0, str(BACKEND_DIR))
+        from app.services.trading_calendar import is_trading_day as _cal
+        return _cal
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_CAL_IS_TRADING_DAY = _load_calendar_is_trading_day()
+
+
 def is_trading_day(day: date) -> bool:
-    """指数日K 当日有分区即视为交易日 (节假日无分区)。"""
+    """`day` 是否交易日。
+
+    日历优先（`data/trading_calendar/all.parquet`，198 天前已废除按周几近似）；
+    只有日历没资格回答（表缺失 / 该日超出日历范围）时才退回「指数日K 当日有分区」。
+
+    **为什么不能拿分区当主判据**：指数日K 由盘后管道 19:00 之后才写。日报 16:30
+    触发时当日分区必然不存在，于是每个工作日都被判成「非交易日」直接 rc=2 退出
+    —— 2026-11-06 起连续 13 个工作日空跑（11-06/09~13/16~20/23），直到 11-24
+    才发现。分区判据还会把「同步失败」和「休市」混成同一个现象。
+    """
+    if _CAL_IS_TRADING_DAY is not None:
+        try:
+            verdict = _CAL_IS_TRADING_DAY(day, DATA_DIR)
+        except Exception:  # noqa: BLE001 — 日历坏了退回分区判据
+            verdict = None
+        if verdict is not None:
+            return verdict
     return part_path("kline_index_daily", day) is not None
+
+
+def trading_day_refs(today: date, *, lookback: int = 15) -> list[date]:
+    """最近 `lookback` 个交易日（日历优先，缺失时退回指数日K 分区）。
+
+    用于「ETF 日K 缺哪几天」这类需要交易日基准的场景：分区口径会漏掉当日
+    （分区尚未写入时的正常状态），日历口径不会。
+    """
+    if _CAL_IS_TRADING_DAY is not None:
+        try:
+            from app.services.trading_calendar import trading_days as _cal_days
+            start = today - timedelta(days=lookback * 3 + 20)
+            days = [d for d in _cal_days(start, today, DATA_DIR) if d <= today]
+            if days:
+                return days[-lookback:]
+        except Exception:  # noqa: BLE001
+            pass
+    return [d for d in part_days("kline_index_daily") if d <= today][-lookback:]
 
 
 def daily_stats(day: date) -> dict:
@@ -235,8 +287,8 @@ def table_quick(table: str, day: date) -> dict:
 def etf_gap(today: date) -> dict:
     etf_days = set(part_days("kline_etf_daily"))
     latest = max(etf_days) if etf_days else None
-    # 交易日基准取指数日K 分区 (TSP 自身认定的交易日)
-    ref = [d for d in part_days("kline_index_daily") if d <= today][-15:]
+    # 交易日基准取权威日历（分区口径会漏掉当日：分区 19:00 后才写，日报 16:30 就跑）
+    ref = trading_day_refs(today)
     missing = [d for d in ref if d not in etf_days]
     syms = None
     if latest:
@@ -757,7 +809,8 @@ def build_report(today: date, ready: bool, d: dict, m: dict) -> tuple[str, str]:
     lines.append(
         "**口径**：日K「定版」= `quote_ts ≥ 15:00` 且覆盖 ≥ "
         f"{MIN_DAILY_ROWS} 只；分钟K「收满」= 覆盖 ≥ {MIN_MINUTE_SYMBOLS} 只且末根 ≥ 14:57。"
-        "ETF 缺口以指数日K 分区为交易日基准计算。本报告由 `scripts/daily_data_report.py` 自动生成。"
+        "ETF 缺口以交易日历（`data/trading_calendar/all.parquet`）为交易日基准计算。"
+        "本报告由 `scripts/daily_data_report.py` 自动生成。"
     )
 
     return "\n".join(lines), status
@@ -862,7 +915,7 @@ def main() -> int:
 
     today = now().date()
     if not is_trading_day(today):
-        print(f"[skip] {today} 非交易日 (无指数日K 分区)")
+        print(f"[skip] {today} 非交易日 (交易日历判定)")
         return 2
 
     if args.wait:
