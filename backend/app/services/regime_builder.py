@@ -21,6 +21,7 @@ from pathlib import Path
 import polars as pl
 
 from app.market_time import cn_today
+from app.parquet import scan_enriched_parquet
 from app.services.fs_utils import atomic_write_parquet
 from app.services.table_reader import partition_files
 
@@ -345,7 +346,7 @@ def _compute_batch(repo, enriched_dir, instruments, historical_shares,
     from datetime import timedelta
     from app.indicators.pipeline import compute_indicators, compute_limit_signals
     warmup_start = batch_start - timedelta(days=warmup_days)
-    df = pl.scan_parquet(enriched_dir / "**" / "*.parquet").filter(
+    df = scan_enriched_parquet(enriched_dir / "**" / "*.parquet").filter(
         (pl.col("date") >= warmup_start) & (pl.col("date") <= batch_end)
     ).collect()
     if df.is_empty():
