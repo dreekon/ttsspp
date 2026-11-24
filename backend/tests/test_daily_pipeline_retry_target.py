@@ -91,3 +91,156 @@ def test_scheduled_task_forwards_state_day_and_trigger(monkeypatch):
         fake_pipeline, state_day=date(2026, 11, 5), trigger="retry",
     )
     assert seen == {"state_day": date(2026, 11, 5), "trigger": "retry"}
+
+
+# ───────────────────────── _pipeline_retry_tick (问题 2a/2b) ─────────────────────────
+
+
+from datetime import datetime  # noqa: E402
+
+import polars as pl  # noqa: E402
+
+from app.services import pipeline_state as ps  # noqa: E402
+
+D_PREV, D_TODAY = date(2026, 11, 23), date(2026, 11, 24)
+
+
+def _write_calendar(data_dir, days) -> None:
+    path = data_dir / "trading_calendar" / "all.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "date": days,
+        "is_open": [True] * len(days),
+        "source": ["test"] * len(days),
+        "updated_at": [None] * len(days),
+    }).write_parquet(path)
+
+
+def _write_state(data_dir, day, *, core_ready: bool, streak: int = 0,
+                 escalated: bool = False, probe_at: str | None = None) -> None:
+    state = {
+        "date": day.isoformat(),
+        "core_ready": core_ready,
+        "attempts": [
+            {"trigger": "retry", "core_ready": core_ready} for _ in range(streak)
+        ],
+    }
+    if escalated:
+        state["retry_escalated_at"] = "2026-11-24 00:00:00"
+    if probe_at:
+        state["recovery_probe_at"] = probe_at
+    path = data_dir / ps.STATE_DIR / f"{day.isoformat()}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(__import__("json").dumps(state), encoding="utf-8")
+
+
+class _Recorder:
+    def __init__(self):
+        self.runs = []
+        self.notifies = []
+
+    def run(self, day_override):
+        self.runs.append(day_override)
+
+    def notify(self, target, msg):
+        self.notifies.append((target, msg))
+
+
+def _tick(data_dir, now, rec):
+    return daily_pipeline._pipeline_retry_tick(
+        data_dir, now, run=rec.run, notify=rec.notify)
+
+
+class TestRetryTarget:
+    def test_early_morning_prev_ready_skips(self, tmp_path):
+        """00:30 且上一交易日已就绪 → 不把未收盘的当天当目标, 直接跳过。"""
+        _write_calendar(tmp_path, [D_PREV, D_TODAY])
+        _write_state(tmp_path, D_PREV, core_ready=True)
+        rec = _Recorder()
+        assert _tick(tmp_path, datetime(2026, 11, 24, 0, 30), rec) == "skip_ready"
+        assert rec.runs == [] and rec.notifies == []
+
+    def test_early_morning_prev_not_ready_runs_prev(self, tmp_path):
+        _write_calendar(tmp_path, [D_PREV, D_TODAY])
+        _write_state(tmp_path, D_PREV, core_ready=False)
+        rec = _Recorder()
+        assert _tick(tmp_path, datetime(2026, 11, 24, 0, 30), rec) == "run"
+        assert rec.runs == [D_PREV]
+
+    def test_evening_prev_not_ready_runs_prev(self, tmp_path):
+        """20:30 保留既有优先级: 上一交易日未就绪时补它。"""
+        _write_calendar(tmp_path, [D_PREV, D_TODAY])
+        _write_state(tmp_path, D_PREV, core_ready=False)
+        rec = _Recorder()
+        assert _tick(tmp_path, datetime(2026, 11, 24, 20, 30), rec) == "run"
+        assert rec.runs == [D_PREV]
+
+    def test_evening_prev_ready_runs_today(self, tmp_path):
+        """20:30 且上一交易日已就绪 → 补当天(None 表示今天)。"""
+        _write_calendar(tmp_path, [D_PREV, D_TODAY])
+        _write_state(tmp_path, D_PREV, core_ready=True)
+        rec = _Recorder()
+        assert _tick(tmp_path, datetime(2026, 11, 24, 20, 30), rec) == "run"
+        assert rec.runs == [None]
+
+
+class TestRetryBreaker:
+    def _broken_target(self, tmp_path, *, escalated: bool = True):
+        _write_calendar(tmp_path, [D_PREV, D_TODAY])
+        _write_state(tmp_path, D_PREV, core_ready=False, streak=3, escalated=escalated)
+
+    def test_cooling_down_skips_without_notify(self, tmp_path):
+        _write_calendar(tmp_path, [D_PREV, D_TODAY])
+        # 00:15 刚探测过一次 → 00:30 仍在 4 小时冷却内
+        _write_state(tmp_path, D_PREV, core_ready=False, streak=3, escalated=True,
+                     probe_at="2026-11-24 00:15:00")
+        before = ps.load_state(tmp_path, D_PREV)
+        rec = _Recorder()
+        assert _tick(tmp_path, datetime(2026, 11, 24, 0, 30), rec) == "skip_escalated"
+        assert rec.runs == [] and rec.notifies == []
+        after = ps.load_state(tmp_path, D_PREV)
+        assert after["attempts"] == before["attempts"]
+        assert after["retry_escalated_at"] == before["retry_escalated_at"]
+
+    def test_probe_after_cooldown_runs_without_notify(self, tmp_path):
+        self._broken_target(tmp_path)
+        rec = _Recorder()
+        # 首次探测(无 recovery_probe_at) → 补跑一次且不告警
+        assert _tick(tmp_path, datetime(2026, 11, 24, 0, 30), rec) == "probe"
+        assert rec.runs == [D_PREV] and rec.notifies == []
+        assert ps.load_state(tmp_path, D_PREV)["recovery_probe_at"] == "2026-11-24 00:30:00"
+        # 冷却内再调一次 → 跳过
+        assert _tick(tmp_path, datetime(2026, 11, 24, 0, 40), rec) == "skip_escalated"
+        assert rec.runs == [D_PREV] and rec.notifies == []
+
+    def test_escalation_notifies_exactly_once(self, tmp_path):
+        self._broken_target(tmp_path, escalated=False)
+        rec = _Recorder()
+        assert _tick(tmp_path, datetime(2026, 11, 24, 0, 30), rec) == "escalate"
+        assert len(rec.notifies) == 1 and rec.runs == []
+        # 之后每轮(含探测)都不再告警
+        assert _tick(tmp_path, datetime(2026, 11, 24, 1, 30), rec) == "probe"
+        assert _tick(tmp_path, datetime(2026, 11, 24, 2, 30), rec) == "skip_escalated"
+        assert len(rec.notifies) == 1
+
+    def test_probe_success_makes_target_ready_and_review_can_start(self, tmp_path):
+        """探测补跑成功后 → 下一轮 skip_ready; 复盘的就绪门立即放行(问题 3)。"""
+        import asyncio
+
+        self._broken_target(tmp_path)
+
+        def _run(day_override):
+            # 模拟一轮完整管道: 状态登记恢复就绪
+            p = tmp_path / ps.STATE_DIR / f"{D_PREV.isoformat()}.json"
+            import json
+
+            state = json.loads(p.read_text(encoding="utf-8"))
+            state["core_ready"] = True
+            state.setdefault("attempts", []).append({"trigger": "retry", "core_ready": True})
+            p.write_text(json.dumps(state), encoding="utf-8")
+
+        rec = _Recorder()
+        rec.run = _run
+        assert _tick(tmp_path, datetime(2026, 11, 24, 0, 30), rec) == "probe"
+        assert _tick(tmp_path, datetime(2026, 11, 24, 1, 30), rec) == "skip_ready"
+        assert asyncio.run(daily_pipeline._wait_core_ready(tmp_path, D_PREV)) is True

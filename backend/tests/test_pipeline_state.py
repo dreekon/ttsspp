@@ -388,3 +388,66 @@ def test_enriched_rows_ignores_empty_directory(tmp_path):
     (tmp_path / "kline_daily_enriched" / f"date={DAY.isoformat()}").mkdir(parents=True)
     assert ps.enriched_rows_for(tmp_path, DAY) == 0
     assert ps.close_basis_ratio(tmp_path, DAY) is None
+
+
+# ───────────────────────── 熔断后的恢复探测冷却 ─────────────────────────
+
+
+def test_mark_recovery_probe_cooldown(tmp_path):
+    """4 小时冷却窗口内只允许一次探测, 且不碰 attempts / core_ready / 熔断标记。"""
+    from datetime import datetime
+
+    _write_enriched(tmp_path, DAY, 0)
+    ps.record_attempt(tmp_path, DAY, _result(), trigger="retry")
+    assert ps.claim_escalation(tmp_path, DAY) is True
+    before = ps.load_state(tmp_path, DAY)
+
+    t0 = datetime(2026, 11, 24, 0, 30)
+    assert ps.mark_recovery_probe(tmp_path, DAY, t0) is True
+    state = ps.load_state(tmp_path, DAY)
+    assert state["recovery_probe_at"] == "2026-11-24 00:30:00"
+    # 冷却内: 拒绝并保持原值
+    assert ps.mark_recovery_probe(tmp_path, DAY, datetime(2026, 11, 24, 4, 29)) is False
+    # 满 4 小时: 允许并覆盖
+    assert ps.mark_recovery_probe(tmp_path, DAY, datetime(2026, 11, 24, 4, 31)) is True
+    assert ps.load_state(tmp_path, DAY)["recovery_probe_at"] == "2026-11-24 04:31:00"
+
+    after = ps.load_state(tmp_path, DAY)
+    assert after["attempts"] == before["attempts"]
+    assert after["core_ready"] == before["core_ready"]
+    assert after["retry_escalated_at"] == before["retry_escalated_at"]
+
+
+def test_mark_recovery_probe_tolerates_corrupt_timestamp(tmp_path):
+    """recovery_probe_at 不可解析时按「从未探测」处理, 不抛异常。"""
+    from datetime import datetime
+
+    path = tmp_path / ps.STATE_DIR / f"{DAY.isoformat()}.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"recovery_probe_at": "not-a-time"}', encoding="utf-8")
+    assert ps.mark_recovery_probe(tmp_path, DAY, datetime(2026, 11, 24, 1, 0)) is True
+
+
+def test_mark_recovery_probe_treats_future_timestamp_as_expired(tmp_path):
+    """recovery_probe_at 落在未来(时钟回拨/NTP/手改)时必须允许探测, 不能永久卡死。
+
+    朴素写法 `now - last < cooldown` 在未来时间戳下差值恒为负 → 永远判「冷却中」
+    → 探测被永久跳过 → 熔断恢复静默失效(正是本次要消灭的那类问题)。
+    未来时间戳不可能由本函数正常写入, 故按「记录无效、允许探测」处理。
+    """
+    from datetime import datetime
+
+    path = tmp_path / ps.STATE_DIR / f"{DAY.isoformat()}.json"
+    path.parent.mkdir(parents=True)
+    # 探测记录比 now 晚 34 小时
+    path.write_text(
+        '{"recovery_probe_at": "2026-11-25 12:00:00"}', encoding="utf-8")
+
+    now = datetime(2026, 11, 24, 2, 0)
+    assert ps.mark_recovery_probe(tmp_path, DAY, now) is True
+    # 且必须把错误值覆盖成正确值, 否则后续仍会卡住
+    assert ps.load_state(tmp_path, DAY)["recovery_probe_at"] == "2026-11-24 02:00:00"
+    # 覆盖后冷却语义恢复正常: 冷却内拒绝
+    assert ps.mark_recovery_probe(tmp_path, DAY, datetime(2026, 11, 24, 5, 0)) is False
+    # 满 4 小时允许
+    assert ps.mark_recovery_probe(tmp_path, DAY, datetime(2026, 11, 24, 6, 1)) is True

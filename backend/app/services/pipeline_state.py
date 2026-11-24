@@ -36,7 +36,7 @@ import json
 import logging
 import os
 import time
-from datetime import date, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -296,6 +296,13 @@ def core_ready(data_dir: Path, day: date) -> bool:
 # 「源端数据晚了」和「管道坏了」: 前者通常在 1~2 轮内自愈。
 RETRY_MAX_CONSECUTIVE_FAILURES = 3
 
+# 熔断后仍允许「探测性补跑」的最小间隔(小时)。
+# 熔断的动机是「别每小时白烧一整夜的算力」, 但上游晚到(2026-11-24 的形态)时,
+# 完全停手会让数据到达后仍要等人工触发。折中: 同一 target 两次探测至少隔
+# 这个冷却窗口 —— 夜间窗口(20:00~07:00)最多约 3 次, 远低于熔断前的每小时一次,
+# 上游当晚到达仍能自动恢复。调大更省算力但拉长恢复延迟。
+RETRY_PROBE_COOLDOWN_HOURS = 4
+
 
 def consecutive_failures(data_dir: Path, day: date) -> int:
     """某交易日尾部连续「未就绪」的轮次数。
@@ -337,6 +344,49 @@ def claim_escalation(data_dir: Path, day: date) -> bool:
     if state.get("retry_escalated_at"):
         return False
     state["retry_escalated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    state.setdefault("date", day.isoformat())
+    _atomic_write_json(path, state)
+    return True
+
+
+def mark_recovery_probe(data_dir: Path, day: date, now: datetime) -> bool:
+    """熔断后「探测性补跑」的门票: 冷却期外返回 True 并登记探测时刻。
+
+    - `recovery_probe_at` 可解析且距 `now` 不足 `RETRY_PROBE_COOLDOWN_HOURS`,
+      返回 False(本轮不补跑);
+    - 否则写入/覆盖 `recovery_probe_at` 并返回 True。
+
+    只写这一个键: attempts / core_ready / retry_escalated_at 都不动 ——
+    保持「告警只发一次」的 claim_escalation 语义, 探测补跑不产生新的熔断告警。
+
+    **未来时间戳视为「冷却已过」。** 若 `recovery_probe_at` 晚于 `now`(时钟回拨 /
+    NTP 校正 / 手工改过状态文件), 朴素的 `now - last < cooldown` 差值恒为负 →
+    永远判冷却中 → 探测被永久跳过, 熔断恢复静默失效(正是本次要消灭的那类问题)。
+    未来时间戳不可能来自本函数的正常写入, 故按「记录无效、允许探测」处理,
+    并由本次写入覆盖成正确值。
+    """
+    path = _state_path(data_dir, day)
+    state: dict[str, Any] = {}
+    if path.exists():
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001 — 状态文件损坏按「未探测过」处理
+            logger.warning("pipeline_state 读取失败(恢复探测标记): %s", e)
+            state = {}
+    now_naive = now.replace(tzinfo=None) if now.tzinfo is not None else now
+    last_raw = state.get("recovery_probe_at")
+    if last_raw:
+        try:
+            last = datetime.strptime(str(last_raw), "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            last = None
+        if (
+            last is not None
+            and last <= now_naive
+            and now_naive - last < timedelta(hours=RETRY_PROBE_COOLDOWN_HOURS)
+        ):
+            return False
+    state["recovery_probe_at"] = now_naive.strftime("%Y-%m-%d %H:%M:%S")
     state.setdefault("date", day.isoformat())
     _atomic_write_json(path, state)
     return True

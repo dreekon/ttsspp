@@ -354,12 +354,12 @@ def run_now(
         else:
             gap_days = (today - start_date).days
             new_daily_days = gap_days
-            emit("sync_daily", 45, f"日K 完成,覆盖 {gap_days} 天")
+            emit("sync_daily", 45, f"日K 完成,覆盖 {gap_days} 天, 写入 {written_daily} 行")
         logger.info(
-            "sync_daily: [%s ~ %s] done, symbols=%d(%s) failed=%d",
+            "sync_daily: [%s ~ %s] done, symbols=%d(%s) failed=%d, written_daily=%d rows",
             start_date, today, len(symbols_for_repair),
             "targeted" if override_symbols else "universe",
-            len(repair_failed_symbols),
+            len(repair_failed_symbols), written_daily,
         )
         if repair_failed_symbols:
             preview = ", ".join(repair_failed_symbols[:10])
@@ -404,8 +404,11 @@ def run_now(
         )
         gap_days = (today - start_date).days
         new_daily_days = gap_days
-        emit("sync_daily", 45, f"日K 完成,覆盖 {gap_days} 天")
-        logger.info("sync_daily: [%s ~ %s] done, %d days", start_date, today, gap_days)
+        emit("sync_daily", 45, f"日K 完成,覆盖 {gap_days} 天, 写入 {written_daily} 行")
+        logger.info(
+            "sync_daily: [%s ~ %s] done, %d days, written_daily=%d rows",
+            start_date, today, gap_days, written_daily,
+        )
     else:
         # 首次：无任何数据 → batch 拉 1 年
         start_date = today - _td(days=365)
@@ -1607,6 +1610,77 @@ def _maybe_push_review(content: str, meta: dict) -> None:
         logger.warning("review push error: %s", e)
 
 
+def _pipeline_retry_tick(data_dir, now, *, run, notify) -> str:
+    """盘后补跑的一轮决策与执行; 返回动作字符串(便于测试断言)。
+
+    补跑哪一天:
+    - 今天已就绪 → 不跑;
+    - 上一交易日未就绪, 或现在还没到收盘后(15:00 前) → 补上一交易日;
+      凌晨时 cn_today() 已是新的一天, 那天根本没有收盘数据, 不能当目标
+      (2026-11-04/05 实测空转整夜);
+    - 否则补今天;
+    - target 已就绪 → 不跑(凌晨补上一交易日的日子已就绪时避免整跑一遍)。
+
+    熔断: 同一 target 连续 RETRY_MAX_CONSECUTIVE_FAILURES 轮未就绪 → 停手并
+    告警一次(claim_escalation 记在状态文件, 重启也不重推)。熔断后不再每轮真跑,
+    但按 RETRY_PROBE_COOLDOWN_HOURS 冷却窗口允许一次「探测性补跑」(不重发告警),
+    上游晚到时无需人工触发即可恢复; 探测成功后 target 变 core_ready, 下一轮跳过。
+
+    `run` 接收补跑日(今天的补跑传 None, 沿用既有 `_pipeline_with_state` 形态);
+    `notify(target, msg)` 接收熔断日与告警文案。
+    """
+    from app.services import pipeline_state
+    from app.services.trading_calendar import previous_trading_day
+
+    day = now.date() if hasattr(now, "date") else now
+    if pipeline_state.core_ready(data_dir, day):
+        logger.info("pipeline retry: %s 核心数据已就绪, 跳过", day)
+        return "skip_ready"
+
+    target = day
+    prev = previous_trading_day(day, data_dir)
+    if prev is not None and (now.hour < 15 or not pipeline_state.core_ready(data_dir, prev)):
+        target = prev
+    if pipeline_state.core_ready(data_dir, target):
+        logger.info("pipeline retry: %s 核心数据已就绪, 跳过", target)
+        return "skip_ready"
+
+    streak = pipeline_state.consecutive_failures(data_dir, target)
+    if streak < pipeline_state.RETRY_MAX_CONSECUTIVE_FAILURES:
+        logger.info("pipeline retry: %s 核心数据未就绪(连续 %d 轮), 补跑管道", target, streak)
+        run(target if target != day else None)
+        return "run"
+
+    state = pipeline_state.load_state(data_dir, target) or {}
+    if not state.get("retry_escalated_at"):
+        if pipeline_state.claim_escalation(data_dir, target):
+            msg = (
+                f"⚠️ 管道连续 {streak} 轮未就绪, 已停止自动补跑: {target} "
+                f"({'; '.join(pipeline_state.missing_summary(data_dir, target)) or '原因未记录'})"
+            )
+            logger.error(msg)
+            notify(target, msg)
+            return "escalate"
+        logger.error(
+            "pipeline retry: %s 连续 %d 轮未就绪, 已熔断(告警此前已发), 跳过",
+            target, streak,
+        )
+        return "skip_escalated"
+
+    if pipeline_state.mark_recovery_probe(data_dir, target, now):
+        logger.warning(
+            "pipeline retry: %s 已熔断(连续 %d 轮), 冷却窗口已过, 探测性补跑一轮",
+            target, streak,
+        )
+        run(target if target != day else None)
+        return "probe"
+    logger.error(
+        "pipeline retry: %s 连续 %d 轮未就绪, 已熔断(告警此前已发, 探测冷却中), 跳过",
+        target, streak,
+    )
+    return "skip_escalated"
+
+
 def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
     """注册/更新定时复盘 job(工作日 mon-fri, Asia/Shanghai)。
 
@@ -1709,60 +1783,22 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     # (涨停 51, 真值 126), 之后数据补全也没重算。这里每小时补一次, 直到核心
     # 数据就绪; 次日 08:00 仍未就绪则报警(列出缺哪些)。
     def _pipeline_retry():
-        from app.market_time import cn_today
-        from app.services import pipeline_state
-        from app.services.trading_calendar import previous_trading_day
+        from app.market_time import cn_now
 
-        data_dir = repo.store.data_dir
-        day = cn_today()
-        if pipeline_state.core_ready(data_dir, day):
-            logger.info("pipeline retry: %s 核心数据已就绪, 跳过", day)
-            return
+        def _run(day_override):
+            _pipeline_with_state(
+                _scheduled_pipeline_task, _pipeline_then_refresh, repo, "retry"
+            )(day_override)
 
-        # 判「补跑哪天」不能只看今天: 这个 job 从 20:00 一直跑到次日 07:00,
-        # 而 00:00 之后 cn_today() 已经是**新的一天**, 那天根本还没有收盘数据。
-        # 2026-11-04/05 的实测: 凌晨每次重试都是 5890 只 / 0 行 / 覆盖率 0.0%,
-        # 空转 8 轮, 每轮都从 00:00 跑到 01:45 (真跑完了一整条管道)。
-        # 所以: 今天没就绪、但上一交易日也没就绪时, 补跑的是上一交易日。
-        target = day
-        prev = previous_trading_day(day, data_dir)
-        if prev is not None and not pipeline_state.core_ready(data_dir, prev):
-            target = prev
+        def _notify(target, msg):
+            try:
+                from app.services.news_analysis import _push_wb
 
-        # 熔断: 同一交易日连续 N 轮未就绪就停手。
-        # 2026-11-10 那一夜撞了 10 轮(20:00~07:00 每小时一次), 每轮都真跑完整条
-        # 管道(单轮 75 分钟), 日志里每轮一行 `ERROR scheduled daily_pipeline
-        # failed`, 但没有任何机制在看这个信号 —— 它一直撞到窗口结束。
-        # 继续撞下去只有两个后果: 白烧一整夜的算力, 以及把「源端晚了」和
-        # 「管道坏了」混成同一个现象。停手 + 报一次, 让人来看。
-        streak = pipeline_state.consecutive_failures(data_dir, target)
-        if streak >= pipeline_state.RETRY_MAX_CONSECUTIVE_FAILURES:
-            # 每小时都会走到这里, 告警只推一次(标记落在状态文件里, 重启也不重推)。
-            if pipeline_state.claim_escalation(data_dir, target):
-                msg = (
-                    f"⚠️ 管道连续 {streak} 轮未就绪, 已停止自动补跑: {target} "
-                    f"({'; '.join(pipeline_state.missing_summary(data_dir, target)) or '原因未记录'})"
-                )
-                logger.error(msg)
-                try:
-                    from app.services.news_analysis import _push_wb
+                _push_wb(f"管道熔断 {target}", msg[:600])
+            except Exception as e:  # noqa: BLE001 — 报警失败不影响调度
+                logger.warning("pipeline retry escalation push failed: %s", e)
 
-                    _push_wb(f"管道熔断 {target}", msg[:600])
-                except Exception as e:  # noqa: BLE001 — 报警失败不影响调度
-                    logger.warning("pipeline retry escalation push failed: %s", e)
-            else:
-                logger.error(
-                    "pipeline retry: %s 连续 %d 轮未就绪, 已熔断(告警此前已发), 跳过",
-                    target, streak,
-                )
-            return
-
-        logger.info("pipeline retry: %s 核心数据未就绪(连续 %d 轮), 补跑管道", target, streak)
-        _pipeline_with_state(
-            _scheduled_pipeline_task, _pipeline_then_refresh, repo, "retry"
-        )(
-            target if target != day else None
-        )
+        _pipeline_retry_tick(repo.store.data_dir, cn_now(), run=_run, notify=_notify)
 
     scheduler.add_job(
         _pipeline_retry,
