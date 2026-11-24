@@ -16,7 +16,9 @@ def _write_enriched(root, rows: list[dict]) -> None:
     for d, day_rows in by_date.items():
         part = enriched / f"date={d.isoformat()}" / "part.parquet"
         part.parent.mkdir(parents=True, exist_ok=True)
-        pl.DataFrame(day_rows).write_parquet(part)
+        pl.DataFrame(
+            day_rows, schema_overrides={"consecutive_limit_ups": pl.UInt32}
+        ).write_parquet(part)
 
 
 def _fake_repo(tmp_path):
@@ -226,3 +228,61 @@ class TestExcludeST:
         assert x_d1_keep["limit_up_count"] == 4
         assert x_d1_keep["ge2_count"] == 2      # S1=2板, S4=2板
         assert x_d1_keep["leader_symbol"] == "S1.SH"
+
+
+class TestMixedSchema:
+    def test_mixed_schema_matches_all_new_schema(self, tmp_path, monkeypatch):
+        """14 列旧分区与 15 列新分区混合时结果必须与全 15 列一致, 且不抛 SchemaError。"""
+        from app.parquet import ENRICHED_STORAGE_SCHEMA
+
+        d1, d2 = date(2024, 1, 2), date(2024, 1, 3)
+        rows = _mk_rows(d1, [("S1.SH", 2, 5e8), ("S2.SH", 1, 1e8), ("S3.SH", 1, 2e8)])
+        rows += _mk_rows(d2, [("S1.SH", 3, 6e8), ("S2.SH", 2, 2e8), ("S3.SH", 0, 1e8)])
+
+        def _frame(day_rows, *, with_quote_ts: bool) -> pl.DataFrame:
+            cols = dict(ENRICHED_STORAGE_SCHEMA)
+            if not with_quote_ts:
+                cols.pop("quote_ts")
+            data = {**{name: pl.Series([None] * len(day_rows), dtype=dt) for name, dt in cols.items()}}
+            data["symbol"] = pl.Series([r["symbol"] for r in day_rows], dtype=pl.Utf8)
+            data["date"] = pl.Series([r["date"] for r in day_rows], dtype=pl.Date)
+            data["amount"] = pl.Series([r["amount"] for r in day_rows], dtype=pl.Float64)
+            data["consecutive_limit_ups"] = pl.Series(
+                [r["consecutive_limit_ups"] for r in day_rows], dtype=pl.UInt32)
+            return pl.DataFrame(data, schema=cols)
+
+        old_rows = [r for r in rows if r["date"] == d1]
+        new_rows = [r for r in rows if r["date"] == d2]
+        old_df = _frame(old_rows, with_quote_ts=False)
+        new_df = _frame(new_rows, with_quote_ts=True)
+        assert old_df.width == 14 and new_df.width == 15
+        for d, df in ((d1, old_df), (d2, new_df)):
+            part = tmp_path / "kline_daily_enriched" / f"date={d.isoformat()}" / "part.parquet"
+            part.parent.mkdir(parents=True, exist_ok=True)
+            df.write_parquet(part)
+
+        _patch_map(monkeypatch, {"S1.SH": ["X"], "S2.SH": ["X"], "S3.SH": ["X"]})
+        cfg = {"min_members": 1, "max_members": 100000, "blacklist": []}
+        mixed = market_mainline.compute_mainline_range(
+            _fake_repo(tmp_path), tmp_path, d1, d2,
+            kind="concept", filter_cfg=cfg, exclude_st=False,
+        )
+        assert not mixed.is_empty()
+        assert {"member", "score"} <= set(mixed.columns)
+
+        # 把旧分区补成 15 列后结果应逐行一致
+        old_part = tmp_path / "kline_daily_enriched" / f"date={d1.isoformat()}" / "part.parquet"
+        _frame(old_rows, with_quote_ts=True).write_parquet(old_part)
+        full = market_mainline.compute_mainline_range(
+            _fake_repo(tmp_path), tmp_path, d1, d2,
+            kind="concept", filter_cfg=cfg, exclude_st=False,
+        )
+        key = lambda r: (r["date"], r["member"])  # noqa: E731
+        assert sorted(mixed.to_dicts(), key=key) == sorted(full.to_dicts(), key=key)
+
+
+_OLD_14_COLUMNS = [
+    "symbol", "date", "open", "high", "low", "close", "volume", "amount",
+    "raw_close", "raw_high", "raw_low", "turnover_rate",
+    "consecutive_limit_ups", "consecutive_limit_downs",
+]

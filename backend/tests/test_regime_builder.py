@@ -487,3 +487,52 @@ def test_build_regime_mask_first_formal_day_requires_warmup_predecessor(tmp_path
     )
     assert mask is not None
     assert mask.tolist() == [True, False, True]
+
+
+# ───────────────────────── 混合 schema 分区 (问题 1) ─────────────────────────
+
+
+def test_compute_batch_reads_mixed_schema_partitions(tmp_path):
+    """旧 14 列分区(无 quote_ts)与新 15 列分区必须一次扫描成功。
+
+    2026-11-24 事故: regen 走裸 `pl.scan_parquet` 扫全量 enriched glob 时,
+    盘上同时存在 2560 个 14 列历史分区与 15 列新分区 → SchemaError,
+    regime 与市场主线双双失败。这里钉住调用点改用 `scan_enriched_parquet`
+    (missing_columns=insert / extra_columns=ignore)。
+    """
+    enriched_dir = tmp_path / "kline_daily_enriched"
+    d_old, d_new = date(2026, 11, 20), date(2026, 11, 23)
+    base = {
+        "symbol": ["A", "B"],
+        "open": [10.0, 10.0],
+        "high": [10.5, 10.5],
+        "low": [9.8, 9.8],
+        "close": [10.2, 10.1],
+        "volume": [1e6, 1e6],
+        "amount": [1e8, 1e8],
+        "raw_close": [10.2, 10.1],
+        "raw_high": [10.5, 10.5],
+        "raw_low": [9.8, 9.8],
+        "turnover_rate": [1.0, 1.0],
+        "consecutive_limit_ups": [1, 0],
+        "consecutive_limit_downs": [0, 0],
+    }
+    overrides = {
+        "consecutive_limit_ups": pl.UInt32,
+        "consecutive_limit_downs": pl.UInt32,
+    }
+    # 14 列旧分区: 无 quote_ts
+    old_df = pl.DataFrame({"date": [d_old, d_old], **base}, schema_overrides=overrides)
+    new_df = pl.DataFrame(
+        {"date": [d_new, d_new], **base, "quote_ts": pl.Series([None, None], dtype=pl.Int64)},
+        schema_overrides={**overrides, "quote_ts": pl.Int64},
+    )
+    assert old_df.width == 14 and new_df.width == 15
+    for d, df in ((d_old, old_df), (d_new, new_df)):
+        part = enriched_dir / f"date={d.isoformat()}" / "part.parquet"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        df.write_parquet(part)
+
+    out = regime_builder._compute_batch(None, enriched_dir, None, None, d_old, d_new, 1)
+    assert set(out["date"].to_list()) == {d_old, d_new}
+    assert out.height == 4  # 两分区各 2 行, 一次扫描之和
