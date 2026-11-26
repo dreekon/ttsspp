@@ -124,8 +124,18 @@ def active_daily_tables() -> tuple[str, ...]:
 DAILY_REQUIRED = ("symbol", "date", "open", "high", "low", "close", "volume")
 
 
-def _daily_validation(frame: pl.DataFrame, day: date | None) -> tuple[pl.DataFrame, dict[str, pl.Expr]]:
-    """数值判据同时用于拦截与错误说明, 停牌零价沿用现有规则。"""
+def _daily_validation(
+    frame: pl.DataFrame,
+    day: date | None,
+    *,
+    bond_symbols: Iterable[str] | None = None,
+) -> tuple[pl.DataFrame, dict[str, pl.Expr]]:
+    """数值判据同时用于拦截与错误说明, 停牌零价沿用现有规则。
+
+    `bond_symbols` 非空时, 只对「名单内 symbol 且 volume 为 null」豁免成交量
+    判据 (axdata 债券指数 vol_unit=null, 原始量无从换算); 其它检查不变。
+    为 None/空时与修改前逐字节一致。
+    """
     if not set(DAILY_REQUIRED).issubset(frame.columns):
         raise ValueError("日K字段不完整")
     frame = frame.with_columns(
@@ -136,12 +146,17 @@ def _daily_validation(frame: pl.DataFrame, day: date | None) -> tuple[pl.DataFra
     prices = ("open", "high", "low", "close")
     halted = ((pl.col("volume") == 0) & (pl.col("open") == 0)
               & (pl.col("high") == 0) & (pl.col("low") == 0) & (pl.col("close") >= 0))
+    volume_bad = (
+        pl.col("volume").is_null() | ~pl.col("volume").is_finite() | (pl.col("volume") < 0)
+    )
+    if bond_symbols:
+        # 仅豁免「名单内且 volume 为 null」; 非有限/负数仍判坏, 非 bond 的 null 也仍判坏。
+        exempt = pl.col("symbol").is_in(sorted(set(bond_symbols))) & pl.col("volume").is_null()
+        volume_bad = volume_bad & ~exempt
     checks = {
         "股票代码缺失": pl.col("symbol").is_null() | (pl.col("symbol").str.strip_chars() == ""),
         "日期缺失或非法": pl.col("date").is_null(),
-        "成交量缺失、非有限或为负": (
-            pl.col("volume").is_null() | ~pl.col("volume").is_finite() | (pl.col("volume") < 0)
-        ),
+        "成交量缺失、非有限或为负": volume_bad,
         **{f"{label}缺失或非有限": pl.col(column).is_null() | ~pl.col(column).is_finite()
            for column, label in zip(prices, ("开盘价", "最高价", "最低价", "收盘价"), strict=True)},
         "非停牌日开高低收存在零价或负价": (
@@ -162,17 +177,24 @@ def _daily_validation(frame: pl.DataFrame, day: date | None) -> tuple[pl.DataFra
     return frame, checks
 
 
-def invalid_daily_rows(frame: pl.DataFrame, day: date | None = None) -> pl.DataFrame:
+def invalid_daily_rows(
+    frame: pl.DataFrame,
+    day: date | None = None,
+    *,
+    bond_symbols: Iterable[str] | None = None,
+) -> pl.DataFrame:
     """自检与入库校验共享同一判据; 停牌零价与异常数值明确区分。"""
-    frame, checks = _daily_validation(frame, day)
+    frame, checks = _daily_validation(frame, day, bond_symbols=bond_symbols)
     invalid = pl.lit(False)
     for check in checks.values():
         invalid = invalid | check
     return frame.filter(invalid.fill_null(True))
 
 
-def _invalid_daily_reason(frame: pl.DataFrame, day: date) -> str:
-    frame, checks = _daily_validation(frame, day)
+def _invalid_daily_reason(
+    frame: pl.DataFrame, day: date, *, bond_symbols: Iterable[str] | None = None,
+) -> str:
+    frame, checks = _daily_validation(frame, day, bond_symbols=bond_symbols)
     flags = frame.select(check.fill_null(False).any().alias(label) for label, check in checks.items()).row(0, named=True)
     return "；".join(label for label, found in flags.items() if found)
 
@@ -195,6 +217,7 @@ def inspect_invalid_history(root: Path, table: str, files: list[Path], invalid: 
 
 def _partition_problem(
     root: Path, part: Path, day: date, *, deep: bool,
+    bond_symbols: Iterable[str] | None = None,
 ) -> tuple[str, str, tuple[str, ...], tuple[str, ...]] | None:
     """有界逐文件检查, 读取错误不能与「权威历史没有 quote_ts」混为一谈。"""
     import pyarrow.parquet as pq
@@ -223,10 +246,10 @@ def _partition_problem(
                 continue
             columns = [*DAILY_REQUIRED, *(["amount"] if "amount" in parquet.schema.names else [])]
             for batch in parquet.iter_batches(batch_size=65536, columns=columns):
-                invalid = invalid_daily_rows(pl.from_arrow(batch), day)
+                invalid = invalid_daily_rows(pl.from_arrow(batch), day, bond_symbols=bond_symbols)
                 if not invalid.is_empty():
                     bad.append(path.name)
-                    reasons.append(_invalid_daily_reason(invalid, day))
+                    reasons.append(_invalid_daily_reason(invalid, day, bond_symbols=bond_symbols))
                     values = invalid["symbol"].unique().to_list()
                     unknown_symbols |= any(s is None or not s.strip() for s in values)
                     symbols.update(s for s in values if s and s.strip())
@@ -381,13 +404,25 @@ def _partition_is_snapshot(day: date, part_dir: Path, quote_ts_max_ms: int | Non
     return defects is None or bool(defects)
 
 
-def inspect_daily_partition(data_dir: Path, table: str, day: date, *, deep: bool = True) -> IntegrityIssue | None:
+def inspect_daily_partition(
+    data_dir: Path, table: str, day: date, *, deep: bool = True,
+    bond_symbols: Iterable[str] | None = None,
+) -> IntegrityIssue | None:
+    """检查单个日分区。指数表未显式传名单时自动取 axdata bond 名单。
+
+    只有 `kline_index_daily` 会取名单（其它表 bond 豁免不适用）;
+    显式传入（含空集）时按传入值处理, 便于调用方与测试锁定行为。
+    """
     if table not in TABLE_FAMILY:
         raise ValueError("不支持的日K资产类型")
     part = Path(data_dir) / table / f"date={day}"
     if not part.is_dir():
         return IntegrityIssue(day, table, "missing", reason="交易日日K缺失")
-    problem = _partition_problem(Path(data_dir), part, day, deep=deep)
+    if bond_symbols is None and table == "kline_index_daily":
+        from app.services import index_class
+
+        bond_symbols = index_class.bond_symbols()
+    problem = _partition_problem(Path(data_dir), part, day, deep=deep, bond_symbols=bond_symbols)
     if problem:
         kind, reason, files, symbols = problem
         return IntegrityIssue(day, table, kind, symbols=symbols, reason=reason, files=files)

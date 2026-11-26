@@ -1550,7 +1550,7 @@ def recompute_daily_symbols(
     复用正式的复权、历史股本、停牌及连板计算, 不用已有 enriched 作原始价格前缀。
     均线/MACD 等宽指标由现有读取链按新版本重新计算。
     """
-    from app.services import daily_health, data_integrity, preferences
+    from app.services import daily_health, data_integrity, index_class, preferences
     from app.tickflow.repository import daily_dirname, enriched_dirname
 
     root = Path(repo.store.data_dir)
@@ -1578,7 +1578,10 @@ def recompute_daily_symbols(
         for offset in range(0, len(selected), batch_size):
             batch = selected[offset:offset + batch_size]
             raw = raw_scan.filter(pl.col("symbol").is_in(batch)).sort(["symbol", "date"]).collect(engine="streaming")
-            bad = data_integrity.invalid_daily_rows(raw)
+            bad = data_integrity.invalid_daily_rows(
+                raw,
+                bond_symbols=(index_class.bond_symbols() if asset_type == "index" else None),
+            )
             if not bad.is_empty():
                 issues = data_integrity.inspect_invalid_history(root, daily_dirname(asset_type), files, bad)
                 daily_health.record_issues(root, issues)

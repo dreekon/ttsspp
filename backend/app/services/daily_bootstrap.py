@@ -8,7 +8,7 @@ import polars as pl
 
 from app.indicators.pipeline import compute_enriched
 from app.market_time import CN_TZ, cn_today, in_intraday_write_window
-from app.services import kline_sync
+from app.services import index_class, kline_sync
 from app.services.data_integrity import invalid_daily_rows
 from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError, shared_heavy_job_limiter
 from app.services.shared_work import SharedWork, WorkBusyError
@@ -62,7 +62,10 @@ def _ensure_history(
     if not frames:
         return pl.DataFrame()
     raw = kline_sync._normalize_daily(pl.concat(frames, how="diagonal_relaxed"))
-    if not invalid_daily_rows(raw).is_empty():
+    if not invalid_daily_rows(
+        raw,
+        bond_symbols=(index_class.bond_symbols() if asset_type == "index" else None),
+    ).is_empty():
         raise ValueError("日K数据校验失败，原数据保持不变")
     raw = raw.filter((pl.col("symbol") == symbol) & pl.col("date").is_between(start, end)).sort("date")
     if raw.is_empty():

@@ -13,6 +13,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from app.market_time import CN_TZ, cn_today
+from app.services import index_class
 from app.tickflow.capabilities import CapabilitySet
 from app.tickflow.repository import KlineRepository
 
@@ -92,7 +93,11 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
                 incoming = incoming.with_columns(pl.col("date").cast(pl.Date, strict=False), pl.col("symbol").cast(pl.String))
                 incoming = incoming.filter((pl.col("date") == target.day) & pl.col("symbol").is_in(symbols))
                 if not incoming.is_empty():
-                    if not data_integrity.invalid_daily_rows(incoming, target.day).is_empty():
+                    if not data_integrity.invalid_daily_rows(
+                        incoming, target.day,
+                        bond_symbols=(index_class.bond_symbols()
+                                      if target.asset_type == "index" else None),
+                    ).is_empty():
                         raise ValueError(f"数据源返回的 {target.day} 日K仍异常, 未写入正式数据")
                     frames.append(incoming)
             frame = (pl.concat(frames, how="diagonal_relaxed").unique(subset=["symbol", "date"], keep="last")

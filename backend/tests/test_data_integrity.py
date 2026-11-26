@@ -1075,3 +1075,105 @@ def test_closed_day_partition_in_other_asset_is_not_a_candidate(tmp_path, monkey
         tmp_path, today=date(2026, 5, 8), lookback_days=7, deep=True,
     )
     assert [i for i in issues if i.kind == "missing"] == []
+
+
+# ── 指数 bond 成交量豁免 (asset_type=bond 且 volume 为 null) ─────────────
+
+
+def _validation_frame(rows: list[dict]) -> pl.DataFrame:
+    return pl.DataFrame({
+        "symbol": [r["symbol"] for r in rows],
+        "date": [r.get("date", TODAY) for r in rows],
+        "open": [r.get("open", 10.0) for r in rows],
+        "high": [r.get("high", 10.1) for r in rows],
+        "low": [r.get("low", 9.9) for r in rows],
+        "close": [r.get("close", 10.0) for r in rows],
+        "volume": [r.get("volume") for r in rows],
+    })
+
+
+def test_bond_volume_null_is_exempt():
+    frame = _validation_frame([{"symbol": "000012.SH", "volume": None}])
+    assert di.invalid_daily_rows(frame, TODAY, bond_symbols={"000012.SH"}).is_empty()
+    # 未传名单 → 与修改前一致, 仍判 invalid
+    assert not di.invalid_daily_rows(frame, TODAY).is_empty()
+
+
+def test_non_bond_volume_null_still_invalid():
+    frame = _validation_frame([
+        {"symbol": "000012.SH", "volume": None},
+        {"symbol": "399413.SZ", "volume": None},
+    ])
+    bad = di.invalid_daily_rows(frame, TODAY, bond_symbols={"000012.SH"})
+    assert bad["symbol"].to_list() == ["399413.SZ"]
+
+
+def test_bond_volume_null_and_zero_open_still_invalid():
+    """豁免只覆盖成交量一条, 其它检查照旧拦截。"""
+    frame = _validation_frame([{"symbol": "000012.SH", "volume": None, "open": 0.0}])
+    bad = di.invalid_daily_rows(frame, TODAY, bond_symbols={"000012.SH"})
+    assert bad["symbol"].to_list() == ["000012.SH"]
+    assert "零价或负价" in di._invalid_daily_reason(bad, TODAY, bond_symbols={"000012.SH"})
+
+
+def test_bond_volume_value_is_normal():
+    frame = _validation_frame([{"symbol": "000012.SH", "volume": 123.0}])
+    assert di.invalid_daily_rows(frame, TODAY, bond_symbols={"000012.SH"}).is_empty()
+
+
+def test_bond_high_below_open_still_invalid():
+    frame = _validation_frame([
+        {"symbol": "000012.SH", "volume": None, "high": 9.0, "open": 10.0},
+    ])
+    bad = di.invalid_daily_rows(frame, TODAY, bond_symbols={"000012.SH"})
+    assert bad["symbol"].to_list() == ["000012.SH"]
+
+
+def _write_index_partition(root, table, day, symbols, volumes):
+    part = root / table / f"date={day.isoformat()}"
+    part.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": list(symbols),
+        "date": [day] * len(symbols),
+        "open": [10.0] * len(symbols),
+        "high": [10.1] * len(symbols),
+        "low": [9.9] * len(symbols),
+        "close": [10.0] * len(symbols),
+        "volume": list(volumes),
+        "quote_ts": [None] * len(symbols),
+    }).write_parquet(part / "part.parquet")
+
+
+def test_inspect_index_partition_auto_fetches_bond_symbols(tmp_path, monkeypatch):
+    from app.services import index_class
+
+    calls: list[int] = []
+
+    def _bonds():
+        calls.append(1)
+        return frozenset({"000012.SH"})
+
+    monkeypatch.setattr(index_class, "bond_symbols", _bonds)
+    _write_index_partition(
+        tmp_path, "kline_index_daily", FRIDAY, ["000012.SH", "399413.SZ", "000001.SH"],
+        [None, None, 100.0],
+    )
+    issue = di.inspect_daily_partition(tmp_path, "kline_index_daily", FRIDAY)
+    # 399413.SZ 不在 bond 名单 (axdata 未标) → 仍报它
+    assert issue is not None and issue.kind == "invalid"
+    assert issue.symbols == ("399413.SZ",)
+    assert "成交量缺失" in issue.reason
+    assert calls, "kline_index_daily 未显式传名单时应自动取名单"
+
+
+def test_inspect_non_index_tables_never_fetch_bond_symbols(tmp_path, monkeypatch):
+    from app.services import index_class
+
+    def _boom():
+        raise AssertionError("非指数表不应读取 bond 名单")
+
+    monkeypatch.setattr(index_class, "bond_symbols", _boom)
+    for table in ("kline_daily", "kline_etf_daily"):
+        _write_index_partition(tmp_path, table, FRIDAY, ["600001.SH"], [None])
+        issue = di.inspect_daily_partition(tmp_path, table, FRIDAY)
+        assert issue is not None and issue.kind == "invalid"
