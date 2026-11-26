@@ -215,3 +215,123 @@ def test_custom_etf_stock_only_falls_back_to_tickflow(harness):
 
     assert rows == 0
     assert len(harness.tickflow_calls) >= 1
+
+
+# ---------------------------------------------------------------- 维表 asset_type 落值
+def _instr_frame(symbols, asset_type="index"):
+    return pl.DataFrame({
+        "symbol": list(symbols),
+        "name": list(symbols),
+        "code": [s.split(".")[0] for s in symbols],
+        "asset_type": [asset_type] * len(symbols),
+    })
+
+
+class _InstrRepo:
+    """捕获 save_index_instruments / save_etf_instruments 入参的仓库替身。"""
+
+    def __init__(self, tmp_path) -> None:
+        self.tmp = tmp_path
+        self.saved_index: list[pl.DataFrame] = []
+        self.saved_etf: list[pl.DataFrame] = []
+        self.refreshed = 0
+
+    @property
+    def store(self):
+        return SimpleNamespace(data_dir=self.tmp)
+
+    def save_index_instruments(self, df):
+        self.saved_index.append(df)
+
+    def save_etf_instruments(self, df):
+        self.saved_etf.append(df)
+
+    def get_etf_instruments(self):
+        return pl.DataFrame({"symbol": [], "name": []})
+
+    def refresh_index_views(self):
+        self.refreshed += 1
+
+
+def _isolate_sync(monkeypatch, frames):
+    """免费通道返回预置帧；付费补充返回 index 帧；状态/基金补回全部隔离。"""
+    done: set[str] = set()
+
+    def _fetch(instrument_type, label):
+        if instrument_type not in frames or instrument_type in done:
+            return pl.DataFrame()
+        done.add(instrument_type)
+        return frames[instrument_type]
+
+    monkeypatch.setattr(index_sync, "_fetch_instruments_by_type", _fetch)
+    monkeypatch.setattr(index_sync, "apply_instrument_status", lambda data_dir, family, frame, **kw: frame)
+    monkeypatch.setattr(index_sync, "_preserve_fund_instruments", lambda repo, df: df)
+    monkeypatch.setattr(index_sync, "_fund_symbols_from_axdata", lambda: {})
+    monkeypatch.setattr(index_sync, "_fund_symbols_from_repo", lambda repo: set())
+
+
+def test_sync_index_instruments_maps_bond_and_equity_from_both_sources(harness, monkeypatch):
+    from app.services import index_class
+
+    monkeypatch.setattr(index_class, "bond_symbols", lambda *, force=False: frozenset({"000012.SH"}))
+    frames = {
+        "index": _instr_frame(["000012.SH", "000001.SH"]),
+        "etf": _instr_frame(["510300.SH"], asset_type="etf"),
+    }
+    _isolate_sync(harness.monkeypatch, frames)
+
+    # 付费补充: 再加一只债券指数 (待由 bond 名单统一覆盖)
+    class _Caps2:
+        def has(self, cap):
+            return True
+
+    class _Quotes:
+        def get_by_universes(self, **kwargs):
+            return [{"symbol": "399001.SZ"}]
+
+    monkeypatch.setattr(index_sync, "get_client", lambda: SimpleNamespace(quotes=_Quotes()))
+    from app.tickflow import policy
+    monkeypatch.setattr(policy, "detect_capabilities", lambda force=False: _Caps2())
+    monkeypatch.setattr(
+        index_sync, "_quotes_to_index_instruments",
+        lambda resp: _instr_frame([q["symbol"] for q in resp]),
+    )
+
+    repo = _InstrRepo(harness.tmp_path)
+    total = index_sync.sync_index_instruments(repo)
+
+    assert total == 4  # 3 指数 (2 免费 + 1 付费补充) + 1 ETF
+    saved = repo.saved_index[0]
+    mapping = dict(zip(saved["symbol"].to_list(), saved["asset_type"].to_list(), strict=True))
+    assert mapping == {
+        "000012.SH": "bond",
+        "000001.SH": "equity",
+        "399001.SZ": "equity",
+    }
+    assert "index" not in saved["asset_type"].to_list()
+    # ETF 分支不变
+    assert repo.saved_etf[0]["asset_type"].unique().to_list() == ["etf"]
+
+
+def test_sync_index_instruments_soft_failure_makes_all_equity(harness, monkeypatch):
+    from app.plugins.axdata import client as axdata_client
+    from app.services import index_class
+
+    def _boom(*, for_probe=False):
+        raise RuntimeError("axdata down")
+
+    index_class.invalidate_cache()
+    monkeypatch.setattr(axdata_client, "build_client", _boom)
+    frames = {"index": _instr_frame(["000012.SH", "000001.SH"])}
+    _isolate_sync(harness.monkeypatch, frames)
+    from app.tickflow import policy
+    monkeypatch.setattr(policy, "detect_capabilities", lambda force=False: None)
+
+    repo = _InstrRepo(harness.tmp_path)
+    try:
+        index_sync.sync_index_instruments(repo)
+    finally:
+        index_class.invalidate_cache()
+
+    saved = repo.saved_index[0]
+    assert saved["asset_type"].unique().to_list() == ["equity"]

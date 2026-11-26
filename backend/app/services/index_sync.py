@@ -15,7 +15,7 @@ from pathlib import Path
 import polars as pl
 
 from app.indicators.pipeline import compute_enriched
-from app.services import kline_sync, preferences
+from app.services import index_class, kline_sync, preferences
 from app.services.daily_partition_audit import (
     partition_symbols,
     symbol_loss_tolerance,
@@ -344,6 +344,9 @@ def sync_index_instruments(
     if index_parts:
         index_inst = pl.concat(index_parts, how="diagonal_relaxed").unique(subset=["symbol"], keep="last").sort("symbol")
         if not index_inst.is_empty():
+            # 免费/付费两路来源都是 pl.lit('index')；concat 后按 axdata bond 名单
+            # 统一落 bond / equity 真值（覆盖 keep='last' 的付费补充行）。
+            index_inst = index_class.apply_asset_type(index_inst)
             index_inst = apply_instrument_status(
                 repo.store.data_dir,
                 "index",
