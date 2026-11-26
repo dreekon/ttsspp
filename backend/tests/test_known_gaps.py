@@ -275,3 +275,29 @@ def test_prune_drops_accepted_and_stale_symbol_regression(tmp_path, monkeypatch)
     assert "backup" in applied
     remaining = daily_health.snapshot(tmp_path)["entries"]
     assert {entry["symbol"] for entry in remaining} == {"600003.SH", None}
+
+
+def test_index_bond_volume_null_gap_matches_399413():
+    """399413.SZ 债券指数 volume 恒 null (axdata 未标 bond), 由登记接受。"""
+    day = date(2026, 11, 20)
+    gap = known_gaps.matching_gap(
+        "kline_index_daily", day, "invalid", ("399413.SZ",),
+    )
+    assert gap is not None
+    assert gap["id"] == "index-bond-volume-null-2026-11-26"
+    assert gap["kind"] == "invalid"
+    assert gap["status"] == "accepted"
+    assert gap["review_by"] == "2026-12-31"
+    assert "399413.SZ" in gap["symbols"]
+
+    # 区间内逐日命中 (含端点 since)
+    for offset in range(5):
+        assert known_gaps.matching_gap(
+            "kline_index_daily", date(2026, 11, 20) + timedelta(days=offset),
+            "invalid", ("399413.SZ",),
+        ) is not None
+
+    # 其它指数不被这条登记掩盖
+    assert known_gaps.matching_gap(
+        "kline_index_daily", day, "invalid", ("000001.SH",),
+    ) is None

@@ -317,3 +317,23 @@ gaps:
       复核方法：同日比对 `kline_etf_minute` 品种集与 axdata `minute` 基金段
       代码集，差集应为 0。
 
+
+  - id: index-bond-volume-null-2026-11-26
+    table: kline_index_daily
+    kind: invalid
+    since: "2026-11-20"
+    review_by: "2026-12-31"
+    status: accepted
+    symbols:
+      - 399413.SZ
+    reason: >-
+      399413.SZ（国证债）是债券指数，AxData 该行的 `vol_unit` 为 null，
+      norm_vol 无从换算 → kline_index_daily 的 volume 恒为 null，成交量判据
+      必然报「成交量缺失」。AxData `index_basic_exchange.asset_type` 未把它标为
+      bond，因此 data_integrity 的 bond 豁免（asset_type=bond 且 volume 为 null）
+      覆盖不到它。其余 15 只 axdata 标为 bond 的债券指数已由 asset_type=bond 豁免，
+      无需登记。
+    mitigation: >-
+      分区 OHLC 可用，只有 volume 缺失，不影响指数日K与 regime 计算所需字段。
+      等 AxData 补 vol_unit 口径或把该码改判 bond 后复查并删除本项；
+      禁止用 0 或其他值伪造 volume。

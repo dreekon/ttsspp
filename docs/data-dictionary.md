@@ -394,7 +394,7 @@ LGDB 的 `close` 是不复权，但源侧 `pre_close` 是**按当日除权调整
 | `symbol` | String | TSP 标准代码（如 600519.SH） |
 | `name` | String | 证券名称 |
 | `code` | String | 6 位原始代码 |
-| `asset_type` | String | 资产类型（etf/reit/…） |
+| `asset_type` | String | 指数类别：`bond` / `equity`（源：axdata `index_basic_exchange.asset_type`；bond 指数 volume 可能为 null，`data_integrity` 对其豁免成交量判据） |
 | `status` | String | 状态（tradable/delisted/suspended/placeholder） |
 | `is_tradable` | Boolean | 是否可交易（分母口径） |
 | `source_coverage` | String | 源覆盖判定（covered/no_recent_data/provider_unsupported） |

@@ -166,3 +166,16 @@ def test_merge_live_enriched_asset_index_merges_cache(repo):
     assert str(dt) == "2026-07-25"
     assert set(cached["symbol"].to_list()) == {"000001.SH", "000300.SH"}
 
+
+def test_get_instruments_asset_index_keeps_bond_and_equity_rows(repo):
+    """asset_type 落 bond/equity 后, index 视图仍返回全量 (只排除旧版 etf 混入)。"""
+    _write_index_instruments(repo, {
+        "symbol": ["000012.SH", "000001.SH", "399413.SZ"],
+        "name": ["国债指数", "上证指数", "国证债"],
+        "code": ["000012", "000001", "399413"],
+        "asset_type": ["bond", "equity", "equity"],
+    })
+    out = repo.get_instruments_asset("index")
+    assert out.height == 3
+    assert set(out["symbol"].to_list()) == {"000012.SH", "000001.SH", "399413.SZ"}
+    assert set(out["asset_type"].to_list()) == {"bond", "equity"}
