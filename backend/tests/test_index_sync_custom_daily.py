@@ -217,6 +217,50 @@ def test_custom_etf_stock_only_falls_back_to_tickflow(harness):
     assert len(harness.tickflow_calls) >= 1
 
 
+# ---------------------------------------------------------------- ETF 落盘品种白名单
+def test_etf_persist_drops_non_etf_symbols(harness, caplog):
+    """源端帧里混进非维表品种时必须挡在 ETF 表外。
+
+    2026-11-19/20 事故：000002.SZ（万科A，股票）被原样写进 kline_etf_daily，
+    抬高前一交易日成分数，让 11-23 的品种回归多算一只。回补脚本一直有
+    load_universe 白名单，主同步路径没有 —— 这条钉住主路径的口子。
+    """
+    polluted = pl.DataFrame({
+        "symbol": ["510300.SH", "000002.SZ"],
+        "date": ["2026-11-20", "2026-11-20"],
+        "close": [4.236, 7.77],
+    })
+    _route(harness, _FakeProvider(frames=[polluted]))
+    repo = _FakeRepo(harness.tmp_path)
+
+    rows = index_sync.sync_and_persist_etf_daily(repo, _Caps(ok=False))
+
+    assert repo.etf_rows, "合法 ETF 仍应落盘"
+    persisted = set(repo.etf_rows[0]["symbol"].to_list())
+    assert persisted == {"510300.SH"}, "股票代码不得进入 kline_etf_daily"
+    assert rows == 1, "返回行数应为过滤后的行数"
+    assert "非 ETF 维表品种" in caplog.text
+
+
+def test_etf_persist_keeps_pure_etf_frame_untouched(harness):
+    """白名单不得误伤合法帧（含 LOF/REIT 等维表内品种）。"""
+    pure = pl.DataFrame({
+        "symbol": ["510300.SH", "166105.SZ"],
+        "date": ["2026-11-20", "2026-11-20"],
+        "close": [4.236, 1.011],
+    })
+    _route(harness, _FakeProvider(frames=[pure]))
+    repo = _FakeRepo(harness.tmp_path)
+    repo.get_etf_instruments = lambda: pl.DataFrame(
+        {"symbol": ["510300.SH", "166105.SZ"]}
+    )
+
+    rows = index_sync.sync_and_persist_etf_daily(repo, _Caps(ok=False))
+
+    assert rows == 2
+    assert set(repo.etf_rows[0]["symbol"].to_list()) == {"510300.SH", "166105.SZ"}
+
+
 # ---------------------------------------------------------------- 维表 asset_type 落值
 def _instr_frame(symbols, asset_type="index"):
     return pl.DataFrame({

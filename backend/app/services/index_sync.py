@@ -737,7 +737,23 @@ def _promote_live_only_rows(repo: KlineRepository) -> int:
             continue
         if live.is_empty() or current.is_empty() or "symbol" not in live.columns:
             continue
-        missing = sorted(set(live["symbol"].to_list()) - set(current["symbol"].to_list()))
+        # 品种白名单: live 分区同样可能混入非 ETF 品种（如股票），不校验就会
+        # 把 canonical 缺的「任何代码」都补进来。与 _persist_etf_frame 同一道口。
+        etf_pool = repo.get_etf_instruments()
+        allowed = (
+            set(etf_pool["symbol"].to_list())
+            if not etf_pool.is_empty() and "symbol" in etf_pool.columns else None
+        )
+        live_symbols = set(live["symbol"].to_list())
+        if allowed is not None:
+            stray = sorted(live_symbols - allowed)
+            if stray:
+                logger.warning(
+                    "ETF live 补齐发现 %d 个非 ETF 维表品种, 已丢弃: %s",
+                    len(stray), stray[:10],
+                )
+                live_symbols &= allowed
+        missing = sorted(live_symbols - set(current["symbol"].to_list()))
         if not missing:
             continue
         frame = live.filter(pl.col("symbol").is_in(missing))
@@ -793,6 +809,22 @@ def _sync_and_persist_etf_daily_impl(
     _begin_etf_coverage_audit(repo, [symbols])
 
     def _persist_etf_frame(raw: pl.DataFrame) -> int:
+        # 品种白名单: 只接受维表里的 ETF/LOF。上游 iter_daily 返回什么就写什么是
+        # 2026-11-19/20 事故的成因 —— 股票 000002.SZ (万科A) 被原样写进
+        # kline_etf_daily, 抬高前一交易日成分数, 让次日品种回归多算一只。
+        # 回补脚本 axdata_backfill_lof_etf.load_universe 一直是这么守的, 主同步
+        # 路径漏了这道校验。不在池内的行直接丢弃并告警, 不静默带过。
+        allowed = set(symbols)
+        if "symbol" in raw.columns:
+            stray = sorted(set(raw["symbol"].to_list()) - allowed)
+            if stray:
+                logger.warning(
+                    "ETF 日K同步收到 %d 个非 ETF 维表品种, 已丢弃: %s",
+                    len(stray), stray[:10],
+                )
+                raw = raw.filter(pl.col("symbol").is_in(list(allowed)))
+            if raw.is_empty():
+                return 0
         frame_symbols = raw["symbol"].unique().to_list()
         repo.append_etf_daily(raw, writer="etf_daily_pipeline")
         batch_factors = (
