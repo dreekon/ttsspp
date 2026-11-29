@@ -4577,3 +4577,89 @@ commit（基线 `docs/upgrade-manifest.yaml` 同步改为 v0.4.3）。
 
 回滚本次 merge 提交即可恢复 v0.3.37 基线；`docs/upgrade-manifest.yaml` 的 baseline 同步
 改回 f9cb383c。无 Parquet schema 或数据文件变更。
+
+## 62. 历史数据起点改为 2000-01-04（2026-11-29）
+
+### 62.1 起因
+
+v0.4.3 升级重启后，`assert_usable()` 阻断全部计算，报「指数日K在 2026-11-26 有未完成
+修补或重算」。排查确认这不是升级引入的：
+
+| 检查 | 结果 |
+| --- | --- |
+| axdata `index_daily` 11-26/11-27 | count = 0（11-24/11-25 正常） |
+| 本地 `kline_index_daily` 最新分区 | `date=2026-11-25`（股票/ETF 已到 11-27） |
+| 升级前是否已报错 | 是，11-26 09:25 起同形态告警持续 |
+| bond 分类嫁接是否失效 | 否，维表 16 只 bond / 583 只 equity，399299.SZ 正确为 bond |
+
+清掉 11-26/27 两条 `missing` 后，扫描窗口退到 **1992-02-13**：状态文件里 968 条
+index 条目中，大量是 1990s 的 OHLC 不自洽（上证早期报价规则与现行判据不兼容）。
+
+### 62.2 用户决策与执行
+
+用户 2026-11-29 决定：**2000 年之前的数据全部不要**。据此：
+
+| 表 | 删除分区 | 新的首分区 |
+| --- | --- | --- |
+| `kline_daily` | 1333 | `date=2000-01-04` |
+| `kline_daily_enriched` | 1333 | `date=2000-01-04` |
+| `kline_daily_ext` | 2308 | `date=2000-01-04` |
+| `kline_index_daily` | 1324 | `date=2000-01-04` |
+| `kline_index_enriched` | 1324 | `date=2000-01-04` |
+
+删除前全部 tar 归档并逐表核对「磁盘分区数 == 归档 parquet 数」：
+`.cao/rollback/pre1996-*.tar.gz`、`pre2000-kline_daily_ext-*.tar.gz`。
+释放约 107 MB。
+
+> 执行偏差（如实记录）：第一次删除时通配符写成 `date=19[0-9][0-9]-*`，
+> 连带删掉了 1996–1999 四年（本意只删 1995-12-31 及以前），且这四年未进备份。
+> 因用户随后把口径改为「2000 年之前不要」，最终结果与意图一致；axdata 源端
+> 仍保有 1996–1999 完整数据（抽查 1996 年 237 行 / 1999 年 668 行日K、指数
+> 14–15 行），需要时可按需回补。
+
+### 62.3 000025.SH 历史截断
+
+清理 2000 年前条目后，剩余 941 条全部指向同一只指数：
+
+- **000025.SH（180 基建）** 2005-01-04 ~ 2008-12-31 共 971 个交易日 OHLC
+  系统性不自洽（2006-01-04：`high 822.44 < low 832.11`；2005-01-04：
+  `close 859.06 < low 859.97`），且 axdata 源端现已无这些行 → 属发布早期
+  历史数据缺陷，不是写入错误。
+- 判断依据：该指数 2008-12-31 当天已恢复自洽，2009 年起完全正常，说明坏段
+  边界干净。
+
+用户拍定直接删除这 971 行。`kline_index_daily` 与 `kline_index_enriched`
+各删 971 行（每分区恰 1 行），其余 235 个品种原样保留，schema 逐列校验一致，
+备份 `.cao/rollback/idx000025-*.tar.gz`。
+
+另有 16 行分散缺陷（`000162.SH` 2019-06-25；`000170.SH`/`000869.SH` 2021 年
+共 13 个交易日，数值偏差仅 ~0.05%，如 2021-01-05 `close 6670.97 > high 6667.42`），
+同样按用户指令删除，备份 `.cao/rollback/idx-tail-*.tar.gz`。
+
+### 62.4 登记
+
+`docs/known-gaps.yaml` 新增两项（语义已验证）：
+
+- `history-start-2000-intentional`：`table: "*"`、`status: open`。
+  **刻意不参与机器匹配** —— `known_gaps.matching_gap` 要求 table 精确相等，
+  `*` 不会命中任何 table（实测 `kline_daily/1995 missing` 返回 None），
+  作用只是文档留存，防止后来者把「2000 年前无数据」误判为缺口去重拉。
+- `index-000025-truncated-2026-11-29`：`table: kline_index_daily`、
+  `kind: invalid`、`since 2005-01-04` / `until 2008-12-31`、
+  `symbols: [000025.SH]`、`status: accepted`。实测仅命中该标的该区间，
+  同日 `000001.SH` 的同类问题仍按普通问题处理（不被掩盖）。
+
+### 62.5 验证（2026-11-29 实测）
+
+- `daily_health.assert_usable(root, at)`：index / stock / etf **三类全部放行**。
+- 指数端点：`000001.SH`（equity）、`399299.SZ`（bond）、`000025.SH`（equity）
+  均返回 `source=index_enriched` 且 rows 正常，此前 `daily_integrity` 报错消失。
+- 8 个外挂接口全部 HTTP 200 且命中预期键（S10 / trades / task-registry /
+  abnormal×2 / market-recap reviews / data integrity / overview market）。
+- 服务 `/health`：`version 0.4.3`、`status ok`。
+
+### 62.6 回滚
+
+数据回滚 = 解包对应 `.cao/rollback/*.tar.gz` 到 `data/<table>/`；完整性状态
+回滚 = 还原 `data/user_data/daily_integrity_state.json.bak-pre2000`。
+代码与 schema 无变更，无需回滚 merge 提交。

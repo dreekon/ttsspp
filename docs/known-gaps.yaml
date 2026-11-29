@@ -417,3 +417,47 @@ gaps:
       分区 OHLC 可用，只有 volume 缺失，不影响指数日K与 regime 计算所需字段。
       等 AxData 补 vol_unit 口径或把该码改判 bond 后复查并删除本项；
       禁止用 0 或其他值伪造 volume。
+
+  # ── 历史数据起点与人为截断（2026-11-29 用户拍定） ──────────────────────
+  # 注意：下面这条是**说明性登记**，不是机器匹配项 —— known_gaps.matching_gap
+  # 要求 `table` 精确相等（不支持通配），所以 table 写 "*" 不会生效，也不会
+  # 误吞任何问题。它存在的意义是让后来者读到「2000 年前没有数据是故意的」。
+  # 真要按表登记截断，须每张表各写一条（当前没有必要：截断后自检不会报缺口）。
+
+  - id: history-start-2000-intentional
+    table: "*"
+    kind: coverage
+    since: "1990-12-19"
+    until: "1999-12-31"
+    status: open
+    reason: >-
+      2026-11-29 用户明确「2000年之前的数据不要了」，把 1990-12-19~1999-12-31
+      全部分区从 kline_daily / kline_daily_enriched / kline_daily_ext /
+      kline_index_daily / kline_index_enriched 删除（5 张表统一以 2000-01-04
+      为起点），删除前已 tar 归档到 .cao/rollback/。
+    mitigation: >-
+      **这是预期状态，不是缺口，禁止自动补数**。axdata 源端仍保留 1996-1999
+      的完整数据，任何人跑 reload_from_axdata 时不得把起点设到 2000-01-04 之前。
+      复核判据：`ls data/kline_daily | grep '^date=' | sort | head -1` 应为
+      `date=2000-01-04`。status 刻意写 open 而非 accepted：本项不参与降级，
+      只作为文档留存。
+
+  - id: index-000025-truncated-2026-11-29
+    table: kline_index_daily
+    kind: invalid
+    since: "2005-01-04"
+    until: "2008-12-31"
+    status: accepted
+    symbols:
+      - 000025.SH
+    reason: >-
+      000025.SH（180 基建）2005-01-04~2008-12-31 共 971 个交易日的 OHLC 系统性
+      不自洽（示例 2006-01-04：high 822.44 < low 832.11；2005-01-04：
+      close 859.06 < low 859.97），源端 axdata `index_daily` 现已无这些行，
+      属发布早期历史数据缺陷。2026-11-29 用户拍定直接删除这 971 行，该指数
+      2009-01-05 起数据自洽并保留（至今正常）。
+    mitigation: >-
+      kline_index_daily 与 kline_index_enriched 各删 971 行（每分区恰 1 行，
+      其余 235 个品种原样保留，schema 逐列校验一致），备份在
+      .cao/rollback/idx000025-*.tar.gz。**禁止从历史源回补这段**：源端没有，
+      fuyao/LGDB 时期的旧值正是坏值本身，回补只会把坏数据带回来。
