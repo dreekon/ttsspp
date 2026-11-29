@@ -379,9 +379,12 @@ def test_calendar_probe_reads_repo_data_dir():
     """路径必须指向仓库根的 data/, 而不是 backend/data/ 之类的错层。"""
     from pathlib import Path
 
-    assert trading_day._data_dir() == Path(__file__).resolve().parents[2] / "data"
+    root = Path(__file__).resolve().parents[2]
+    assert trading_day._data_dir() == root / "data"
     assert trading_day._data_dir().name == "data"
-    assert trading_day._data_dir().parent.name == "tsp"
+    # 仓库根目录名随 checkout/worktree 变化（tsp / v043-upgrade），不写死 "tsp"；
+    # 关键语义是 data/ 位于仓库根（与 backend/ 同级），而不是 backend/data/。
+    assert (root / "backend").is_dir()
 
 
 # ---- fuyao 日历的「未来日期不在列表」语义 ----

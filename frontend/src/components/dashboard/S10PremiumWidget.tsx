@@ -43,7 +43,7 @@ export function S10PremiumWidget({ activeSymbol, onStockClick }: {
         icon={ShieldCheck}
         title="S10 溢价 / 动量"
         hint={data ? `${data.warn_count} 超阈 · 净值 ${data.nav_date ?? '—'}` : undefined}
-        action={(
+        actionNode={(
           <Link
             to="/s10"
             className="inline-flex h-5 w-5 items-center justify-center rounded text-muted transition-colors hover:bg-accent/10 hover:text-accent"

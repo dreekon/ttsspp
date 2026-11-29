@@ -79,6 +79,9 @@ WHITELIST_PREFIXES = (
 WRITE_PATHS = {
     ("services/depth_service.py", "DepthService._persist"),
     ("services/kline_sync.py", "_write_minute_partition"),
+    # v0.4.3：定日重拉把读到的分片合并后**整分区重写**为 part.parquet（写契约本身）。
+    # 读侧已改走 partition_day_files，只有写目标仍拼字面量。
+    ("services/kline_sync.py", "reload_minute_day"),
 }
 
 # 可迁移读点的现状（2026-11-12 迁移完成后：0）。只许下调，不许升。

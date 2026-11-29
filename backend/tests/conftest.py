@@ -42,6 +42,11 @@ from pathlib import Path
 
 import pytest
 
+# 会话开始时捕获的「真实」preferences.json 路径。上游测试可能泄漏
+# `settings.data_dir` 补丁到后续用例；守卫必须盯住真正的生产配置文件，
+# 而不是被上一个用例改过的 settings.data_dir（否则会误报 tmp 文件被改写）。
+_REAL_PREFS_PATH: Path | None = None
+
 
 @pytest.fixture(autouse=True, scope="session")
 def _isolate_preferences_writes(tmp_path_factory):
@@ -49,8 +54,10 @@ def _isolate_preferences_writes(tmp_path_factory):
     from app.config import settings
     from app.services import preferences
 
+    global _REAL_PREFS_PATH
     sandbox = tmp_path_factory.mktemp("prefs-isolation")
     real_data_dir = Path(settings.data_dir).resolve()
+    _REAL_PREFS_PATH = real_data_dir / "user_data" / "preferences.json"
     real_path = preferences._path
 
     def _sandboxed_path() -> Path:
@@ -104,7 +111,7 @@ def _guard_real_preferences_untouched():
     """每个用例前后校验真实 preferences.json 的指纹，被改动就直接失败。"""
     from app.config import settings
 
-    real = Path(settings.data_dir) / "user_data" / "preferences.json"
+    real = _REAL_PREFS_PATH or (Path(settings.data_dir) / "user_data" / "preferences.json")
 
     def fingerprint() -> tuple[int, int] | None:
         try:

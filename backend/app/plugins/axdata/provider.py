@@ -53,7 +53,7 @@ import polars as pl
 
 from app.data_providers.base import ProviderRequestError
 from app.data_providers.normalizer import DAILY_COLS
-from app.indicators.pipeline import filter_halt_days
+from app.indicators.pipeline import _halt_mask
 from app.market_time import cn_now, cn_today
 from app.plugins.axdata import client as axdata_client
 from app.plugins.axdata import mapping
@@ -349,7 +349,7 @@ class AxDataProvider:
             df = mapping.daily_from_rows(rows, asset_type=asset_type, source=self.name)
             if df.is_empty():
                 continue
-            df = filter_halt_days(df, asset_type=asset_type)
+            df = df.filter(~_halt_mask(df, asset_type=asset_type))
             cols = [c for c in DAILY_COLS if c in df.columns]
             df = df.select(cols)
             logger.info(

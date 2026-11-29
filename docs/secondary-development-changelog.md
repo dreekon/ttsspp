@@ -4444,3 +4444,136 @@ parquet，本阶段收尾：删除只剩测试引用、没有任何运行时调�
 
 `git revert` 本次提交即可恢复三个模块与四个测试；`write_into` 是逐字搬运，
 回滚后调用方 import 需一并指回。无数据文件或 Parquet schema 变更。
+
+## 61. 上游 v0.4.3 升级嫁接（2026-11-29）
+
+把仓库从 v0.3.37(f9cb383c) 升级到 tag v0.4.3(740722a6)。上游五个 `tivelo-*` 包
+（data/market-cn/backtest/contracts/extensions）原样落地，本地外挂按逐点嫁接保留；
+一次 `git merge --no-ff --no-commit v0.4.3` 解决 33 个文本冲突，最终只生成一个 merge
+commit（基线 `docs/upgrade-manifest.yaml` 同步改为 v0.4.3）。
+
+### 61.1 冲突逐文件裁决
+
+- **纯采官方**：`frontend/src/components/Layout.tsx`（本地只剩权限位差异）、
+  `frontend/src/pages/Dashboard.tsx` 的官方类型、`backend/app/jobs/daily_pipeline.py`
+  的 `pl.read_parquet(path, glob=False, columns=…)` + 无参 `filter_halt_days`。
+- **官方骨架 + 本地嫁接（后端）**：
+  - `indicators/pipeline.py`：删除本地 `filter_halt_days` 函数体，改为
+    `from tivelo_data.legacy.frame import filter_halt_days, halted_day`；新增全仓唯一
+    `_halt_mask(df, *, asset_type)`（stock 走官方 `halted_day`，index/etf 只判
+    open/high 归零）；`compute_enriched` 保留 `asset_type: str = "stock"` 形参并改调
+    `_halt_mask`；`compute_enriched_single` 保持无参官方调用。
+  - `market_time.py`：官方 `sys.modules[__name__] = _implementation` shim + 本地
+    `in_continuous_session`（走本地交易日历）与 `in_intraday_write_window`（9:15-15:05），
+    替换模块前挂到 `_implementation` 上。
+  - `tickflow/repository.py`：采官方 `_parquet_view_sql`/`parquet_glob`/`defer_database`，
+    补回 `kline_*_live`/`depth5` 视图与 live/分钟 glob；保留 `partition_day_files`/
+    `partition_parquets`/`minute_partition_files` 多分片读、`_assert_writer`/
+    `assert_canonical_write_path`、`get_daily_closes`、`chart_history_version`；
+    `get_minute_by_dates(include_live=False)` 与 `_read_minute_dates(include_live=False)`
+    贯通。
+  - `services/kline_sync.py`：官方 month= staging 分区循环 + 本地
+    `assert_canonical_write_path`/`part-stream-{i}.parquet` 写守卫；`_write_minute_partition`
+    以官方函数体为骨、外包 `_minute_write_lock`；单股补齐保留
+    `in_intraday_write_window` 分流 today→live / hist→canonical。
+  - `data_integrity.py`：`DAILY_REQUIRED`/`_daily_validation`/`invalid_daily_rows` 改为
+    包装官方 `tivelo_data.legacy.daily_validation`，债券 `bond_symbols` 成交量豁免由本地
+    `_bond_volume_exempt` 施加；保留 `accepted_gap`/`pending_issues`/`_scan_calendar`/`known_gaps`。
+  - `daily_health.py`：`ASSET_LABELS`/`DailyIntegrityError`/`_path` re-export 官方包，
+    保留本地放宽 kind 的 `_read`/`snapshot`（symbol_regression 可读）与本地
+    `assert_usable`/`_prune_entries`/`prune_stale_state`/`_closed_day_keys`。
+  - `minute_adjust.py`：官方 `MinutePriceBasisError`/`legacy_minutes_at_trade_price` 与本地
+    v5 定性/修复（`classify_rows`/`classify_symbol_day`/`repair_symbol_day` 等）并存；
+    迁移读日K/分钟分区保留 `read_table`/`partition_parquets` 多分片。
+  - `ext_pull.py`：以官方 `fetch_and_ingest` 骨架为准，抽 `_fetch_via_collector` 包住
+    collector 分支，collector 与 legacy 两分支均 try/except → `mark_ext_stale` 后 re-raise
+    （D19 stale 语义不丢）；保留官方 `execute_and_record_pull`/`PullOutcome`。
+  - `ext_data.py`/`api/ext_data.py`：保留本地 manifest 全套（`_ext_manifest_path`/
+    `read_ext_manifest`/`mark_ext_stale`/`ext_snapshot_status`/`EXT_SNAPSHOT_VERSIONS` 归档）
+    与多分片读（`partition_parquets`/`minute_partition_files`），接收官方
+    `build_code_lookup`/`empty_ext_dataframe`/`if not df.is_empty()` 守卫/`dates` 字段。
+  - `factors/ext_factors.py`、`strategy/market_data.py`、`services/screener.py`、
+    `depth_service.py`、`sector_rotation.py`、`regime_builder.py`、`market_mainline.py`、
+    `minute_gaps.py`、`minute_refresh.py`、`daily_bootstrap.py`、`repair_daily.py`、
+    `index_sync.py`、`preferences.py`：均「官方 glob=False/parquet_glob 骨架 + 本地多分片
+    `partition_parquets`/`read_table`/`include_live`/写守卫/债券豁免/`get_etf_minute_sync_enabled`
+    + 官方 `get_stock_preview_daily_bars` 等新增」逐点合并。
+- **官方骨架 + 本地嫁接（前端）**：`router.tsx`（删 `pages/Regime` 懒加载与路由，保留
+  s10/trades）、`lib/navigation.ts`（删 `/regime`，保留 s10/trades）、
+  `dashboard/registry.tsx`（保留 `s10-premium` widget 与 `ShieldCheck`，收回官方图标集；
+  `DashboardPreviewSource` 补 `'s10'`）、`dashboard/shared.tsx`（`SectionTitle` 采官方
+  `{to,label}` action，本地 S10 ReactNode 改名为 `actionNode`）、
+  `pages/Dashboard.tsx`（删除已与官方等价的本地 `PreviewSource`）、
+  `lib/api.ts`（本地 s10/trades/wb 方法与官方 engineJob*/engineSchedule* 并存）、
+  `custom/abnormal/Page.tsx`（本地 `Radar`/`AuctionScanCard` 与官方
+  `ExtensionSlot abnormal.auction.extra` 并存）。
+
+### 61.2 删除/重命名项及官方对应物
+
+- 本地 `filter_halt_days(df, *, asset_type=…)` → 官方 `tivelo_data.legacy.frame.filter_halt_days`
+  + 本地调用点 `_halt_mask`。
+- 上游 `pages/Regime.tsx|css` R 重命名为 `custom/market-regime/*`；router/navigation 的旧
+  `/regime` 引用同批清除（改由扩展注册接管）。
+- 上游删除 `backend/tests/backtest/test_max_hold_exits.py`、`packaging/icon.icns|ico`；
+  `packaging/tsp.spec`/`tsp.iss` 只引用 `brand/icon.*`。无残留真实引用。
+
+### 61.3 保留项
+
+- S10 溢价/动量（卡 + 完整页 + 配置/历史 API）、交易流水（trades）、任务看板（wb-tasks）、
+  异动页竞价扫描与行业/概念增强、指数页 `prevClose` 的 `selectedIdx > 0` 语义、
+  K 线盘中 live 层与多分片写读、写路径 owner 守卫、`_minute_write_lock`。
+- 数据形态：所有分区读取仍兼容 `part-stream-{i}.parquet`，不落后为单 `part.parquet`。
+
+### 61.4 执行偏差
+
+1. `compute_enriched` 恢复官方签名之外的本地形参 `asset_type: str = "stock"`；停牌判据
+   下沉到本地 `_halt_mask`（唯一定义在 `pipeline.py`）。已登记 `core_patches`。
+2. `data_integrity.CLOSE_CUTOFF` **保留本地 15:00**（官方包默认 15:30）。实跑
+   `test_data_integrity` 证明 15:30 会把 15:00-15:30 的收盘定版误判为盘中快照，触发
+   全市场重拉；本地 15:00 与 `quote_service._FINAL_BOUNDARY["close_final"]` 对齐。
+3. `get_minute_by_dates` 保持本地「marker 存在时对外返回原始价」口径；官方新增用例
+   `test_backtest_legacy_anchor_and_raw_partitions_use_exchange_prices` 末条期望由
+   `[8.]*3`（官方默认投影）改为 `[10.]*3`（本地原始价）。
+4. `kline_sync` staging 合并改用 `scan_daily_parquet(files)`（官方 `glob=False` 单文件
+   读会因混入实时 `quote_ts` 列抛 SchemaError），语义等价于官方按存储 schema 合并。
+5. `_persist_daily_chunks` 发布统一走 `repo.append_daily(..., writer="daily_pipeline")`：
+   官方月级 staging（v0.4.1）不再按「整月文件」移动 —— 同月第二个交易日会移动已被
+   搬走的 staging 文件（`FileNotFoundError`）；逐日 append 同时满足 canonical 写路径
+   守卫（`assert_canonical_write_path`）与本地 owner 校验。读侧 `reload_minute_day`
+   与 `entry_inputs.inventory` 改走 `partition_day_files`/`partition_parquets`（认
+   `part-stream-*`），只保留写目标字面量并登记 `test_no_part_parquet_literals` 写路径。
+6. `_daily_partition_files` 入参改为未转义的目录 `Path`（原先把 `parquet_glob` 转义后的
+   `[[]` 字符串当路径解析，含 `[` `]` 的目录会静默回退全量 glob），显式文件列表
+   `scan_enriched_parquet(..., glob=False)`。官方 `test_market_data_paths` 由此转绿。
+7. 分钟 reload 校验 `required` 改用 `core_schema.MINUTE_PROVIDER_COLS`（8 列）：
+   `source` 由归一/落盘层补齐，不应要求上游帧提供（官方用例只给 8 列）。
+8. 官方测试按本地守卫补充：`append_daily`/`_merge_adj_factor_store`/`_write_daily_partition`
+   显式传 writer；发布路径用例改用真实 `KlineRepository`；`test_axdata_provider_daily`
+   期望分区名由 `part-*` 改为 `part.parquet`。
+9. `tickflow/repository.py` 保留官方重复的 `@property db`（第二处返回 `self.store.db`），
+   未删以维持官方原样。
+10. `market_mainline` 补回 `parquet_glob` 导入（合并时遗漏会导致 ST 风险名单恒空，
+    进而 mainline/regime 的 ST 剔除用例失败）。
+11. 测试按本地契约/环境适配：`test_external_source_routing` 的 `full_minute` 计数加 1
+    （本地 `get_intraday_batch` 先探一个标的）；`test_axdata_provider_realtime` 改断言
+    批次划分而非完成顺序（并发取数）；`test_trading_day` 不再写死仓库根名 `tsp`
+    （worktree 名为 `v043-upgrade`）；`conftest._guard_real_preferences_untouched`
+    改盯会话启动时捕获的真实路径，避免上游 `settings.data_dir` 泄漏造成误报。
+
+### 61.5 验证（2026-11-29 实测摘要）
+
+- 依赖：`uv sync --frozen` 后 `import tivelo_data, tivelo_market_cn, tivelo_backtest,
+  tivelo_contracts, tivelo_extensions` 成功；`import app.main` 成功。
+- 定向：`test_tivelo_data_bridge/test_data_integrity/test_minute_adjust/
+  test_openapi_contract/test_layering_no_service_to_api` 全通过。
+- `backend/.venv/bin/python scripts/ops/upgrade_surface.py --baseline v0.4.3` → 退出码 0，
+  「所有官方文件改动都已登记」。
+- `scripts/ops/probe_data_routing.py --check` → `daily=axdata;realtime=axdata;…` 退出码 0。
+- 前端：`npx tsc --noEmit` 通过；`pnpm build` 通过；`npx vitest run` 994/995 通过，
+  唯一失败 `StockPreviewDialogContent.test.tsx` 与本升级无关（主仓同一用例同样失败，
+  系 MoneyflowPanel fetch 错误态在未包裹 act 的异步更新，属既有环境抖动）。
+
+### 61.6 回滚
+
+回滚本次 merge 提交即可恢复 v0.3.37 基线；`docs/upgrade-manifest.yaml` 的 baseline 同步
+改回 f9cb383c。无 Parquet schema 或数据文件变更。

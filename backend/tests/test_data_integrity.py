@@ -265,7 +265,7 @@ def test_realtime_daily_builder_keeps_rows_without_timestamp():
 
 
 def test_halt_filter_drops_legacy_zero_volume_row_after_ohlc_fill():
-    from app.indicators.pipeline import filter_halt_days
+    from app.indicators.pipeline import filter_halt_days, _halt_mask
 
     result = filter_halt_days(pl.DataFrame({
         "symbol": ["600001.SH", "600002.SH"],
@@ -285,7 +285,7 @@ def test_halt_filter_keeps_zero_volume_index_bar_with_valid_point():
     open=high=low=close=253.089。按零成交判停牌会让当日分区少品种, 自检判
     symbol_regression 且重拉补不回来(重拉仍是零成交)。
     """
-    from app.indicators.pipeline import filter_halt_days
+    from app.indicators.pipeline import filter_halt_days, _halt_mask
 
     frame = pl.DataFrame({
         "symbol": ["399299.SZ"],
@@ -297,18 +297,18 @@ def test_halt_filter_keeps_zero_volume_index_bar_with_valid_point():
         "amount": [0.0],
     })
 
-    assert filter_halt_days(frame, asset_type="index")["symbol"].to_list() == ["399299.SZ"]
+    assert frame.filter(~_halt_mask(frame, asset_type="index"))["symbol"].to_list() == ["399299.SZ"]
     # 股票零成交仍按停牌处理, 不因该例外被放开
-    assert filter_halt_days(frame, asset_type="stock").is_empty()
+    assert frame.filter(~_halt_mask(frame, asset_type="stock")).is_empty()
     # ETF/LOF 与指数同理: 2026-11-18 160127.SZ 等 10 只 LOF 由 tdx 源给出
     # vol=0/amount=0 但 OHLC=上一交易日收盘价, 旧库完整保留; 丢掉会让当日分区
     # 比前一日少 27 只品种, 同步修补报「数据源未返回修补日K」且重拉仍是零成交。
-    assert filter_halt_days(frame, asset_type="etf")["symbol"].to_list() == ["399299.SZ"]
+    assert frame.filter(~_halt_mask(frame, asset_type="etf"))["symbol"].to_list() == ["399299.SZ"]
 
 
 def test_halt_filter_still_drops_etf_row_with_no_auction():
     """ETF 真停牌(open/high=0, 无集合竞价)仍必须被过滤, 零成交例外不放宽这条。"""
-    from app.indicators.pipeline import filter_halt_days
+    from app.indicators.pipeline import filter_halt_days, _halt_mask
 
     frame = pl.DataFrame({
         "symbol": ["510300.SH"],
@@ -320,12 +320,12 @@ def test_halt_filter_still_drops_etf_row_with_no_auction():
         "amount": [0.0],
     })
 
-    assert filter_halt_days(frame, asset_type="etf").is_empty()
+    assert frame.filter(~_halt_mask(frame, asset_type="etf")).is_empty()
 
 
 def test_halt_filter_still_drops_index_row_with_no_auction():
     """指数真停牌(open/high=0, 无集合竞价)仍必须被过滤。"""
-    from app.indicators.pipeline import filter_halt_days
+    from app.indicators.pipeline import filter_halt_days, _halt_mask
 
     frame = pl.DataFrame({
         "symbol": ["000001.SH", "399299.SZ"],
@@ -337,7 +337,7 @@ def test_halt_filter_still_drops_index_row_with_no_auction():
         "amount": [0.0, 0.0],
     })
 
-    assert filter_halt_days(frame, asset_type="index")["symbol"].to_list() == ["399299.SZ"]
+    assert frame.filter(~_halt_mask(frame, asset_type="index"))["symbol"].to_list() == ["399299.SZ"]
 
 
 def test_missing_tail_day_flagged(tmp_path):

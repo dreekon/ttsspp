@@ -80,3 +80,11 @@ backend/.venv/bin/python scripts/ops/probe_data_routing.py --check
 - 🔴 **不要在 NAS（10.10.10.10）改代码**。那里是**数据读服务 + 采集端**（stockdb 7899 / 桥 3021），代码真源只有本机 `/Users/admin/projects/tsp`；NAS 上**没有 `tsp.service`**（2026-11-05 实测：在跑的是 `stockdb.service`、`lgdb-tsp-bridge.service`；旧的 `/vol1/1000/appdata/tsp` 副本已清理）。**LGDB 已于 2026-11-22 在 TSP 侧全面下线**，NAS 上的服务本体不归本仓库管。
 - 🔴 **`app/services/**` 不得新增反向 `import app.api`**。守卫是「只禁新增」棘轮，不是清零（上游自有 **5 处**倒挂，见 `backend/tests/test_layering_no_service_to_api.py` 的 `ALLOWLIST`：v0.3.9 的 4 处 + v0.3.24 新增 `quote_service → api.regime`）。
 - 🔴 **全路径 vs 前缀、当日键、polars 按位置对齐** —— 这三个坑的具体机理见 `docs/data-structure.md` 与 `.workbuddy/memory/MEMORY.md`，改数据代码前先看。
+
+---
+
+## 按任务找现行契约
+
+- 对接已部署的 TSP、选择 MCP 或调用 Open API，先读 [AI 接入指南](docs/ai-integration.md)。
+- 编写可导入的配置、指标、资源或插件，先查 [文档导航](docs/README.md) 和 [统一导入](docs/extension-packages.md)，再读对应契约。
+- 运行策略回测或引擎研究，先核对 [回测证据](docs/backtest-evidence.md) 与 [引擎研究](docs/engine-platform/workbench-research-jobs.md)。配置、包版本和验收结果按目标部署实际返回值记录。

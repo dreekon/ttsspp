@@ -62,7 +62,7 @@ def test_partition_enumeration_matches_full_glob(tmp_path: Path) -> None:
         _write_partition(base, day)
 
     start, end = date(2026, 1, 1), date(2026, 2, 28)
-    glob = str(base / "**" / "*.parquet")
+    glob = base
 
     enumerated = repo._daily_partition_files(glob, start, end)
     assert enumerated is not None, "区间内存在分区却返回 None"
@@ -87,7 +87,7 @@ def test_returns_none_when_non_date_dir_present(tmp_path: Path) -> None:
     year_dir.mkdir(parents=True)
     _write_partition(base, "2026-01-06")  # 再放一个正常分区, 确保不是"空目录"导致的 None
 
-    glob = str(base / "**" / "*.parquet")
+    glob = base
     assert repo._daily_partition_files(glob, date(2026, 1, 1), date(2026, 12, 31)) is None
 
 
@@ -101,7 +101,7 @@ def test_returns_none_when_no_partition_in_range(tmp_path: Path) -> None:
     base = tmp_path / "kline_daily_enriched"
     _write_partition(base, "2026-01-05")
 
-    glob = str(base / "**" / "*.parquet")
+    glob = base
     # 区间落在已有分区之外
     assert repo._daily_partition_files(glob, date(2026, 6, 1), date(2026, 6, 30)) is None
 
@@ -111,7 +111,7 @@ def test_empty_range_returns_none(tmp_path: Path) -> None:
     base = tmp_path / "kline_daily_enriched"
     _write_partition(base, "2026-01-05")
 
-    glob = str(base / "**" / "*.parquet")
+    glob = base
     # start > end (空区间): 任何分区都不满足
     assert repo._daily_partition_files(glob, date(2026, 3, 1), date(2026, 1, 1)) is None
 
@@ -127,7 +127,7 @@ def test_cross_year_range_lists_both_years(tmp_path: Path) -> None:
     _write_partition(base, "2025-12-30")
     _write_partition(base, "2026-01-02")
 
-    glob = str(base / "**" / "*.parquet")
+    glob = base
     files = repo._daily_partition_files(glob, date(2025, 12, 25), date(2026, 1, 5))
     assert files is not None
     got = sorted(Path(f).parent.name for f in files)
@@ -194,10 +194,10 @@ def test_scan_daily_batch_matches_concatenated_singles(tmp_path: Path) -> None:
 # 不依赖结果等价, 也不依赖计时 (无 flaky)。
 #
 # 仓内扫描器清单 (已核实): **仅 stock 有 batch 扫描器**
-#   _scan_daily_symbol        -> _enriched_glob
-#   _scan_daily_batch         -> _enriched_glob   (唯一 batch)
-#   _scan_index_daily_symbol  -> _index_enriched_glob
-#   _scan_etf_daily_symbol    -> _etf_enriched_glob
+#   _scan_daily_symbol        -> kline_daily_enriched 目录
+#   _scan_daily_batch         -> kline_daily_enriched 目录   (唯一 batch)
+#   _scan_index_daily_symbol  -> kline_index_enriched 目录
+#   _scan_etf_daily_symbol    -> kline_etf_enriched 目录
 # index / etf **无** batch 扫描器, 故不覆盖 —— 非遗漏。
 
 
@@ -229,8 +229,8 @@ def test_scan_daily_batch_calls_partition_enumeration(tmp_path: Path, monkeypatc
     repo._scan_daily_batch(["600000.SH"], start, end, None)
 
     assert calls, "_scan_daily_batch 未调用 _daily_partition_files (回退全量 glob, 快路径失守)"
-    assert all(g == repo._enriched_glob for g, _, _ in calls), (
-        f"传入的 glob 不是 _enriched_glob: {[g for g, _, _ in calls]}"
+    assert all(g == repo.store.data_dir / "kline_daily_enriched" for g, _, _ in calls), (
+        f"传入的目录不是 kline_daily_enriched: {[g for g, _, _ in calls]}"
     )
     assert all((s, e) == (start, end) for _, s, e in calls), (
         f"传入的区间不正确: {[(s, e) for _, s, e in calls]}"
@@ -249,12 +249,12 @@ def test_scan_daily_symbol_calls_partition_enumeration(tmp_path: Path, monkeypat
     repo._scan_daily_symbol("600000.SH", start, end, None)
 
     assert calls, "_scan_daily_symbol 未调用 _daily_partition_files (快路径失守)"
-    assert all(g == repo._enriched_glob for g, _, _ in calls)
+    assert all(g == repo.store.data_dir / "kline_daily_enriched" for g, _, _ in calls)
     assert all((s, e) == (start, end) for _, s, e in calls)
 
 
 def test_scan_index_daily_symbol_calls_partition_enumeration(tmp_path: Path, monkeypatch) -> None:
-    """指数单标扫描器也须走分区枚举 (glob 必须是 ``_index_enriched_glob``)。"""
+    """指数单标扫描器也须走分区枚举 (目录必须是 kline_index_enriched)。"""
     repo = _repo(tmp_path)
     base = tmp_path / "kline_index_enriched"
     for day in ("2026-01-05", "2026-01-06"):
@@ -265,13 +265,13 @@ def test_scan_index_daily_symbol_calls_partition_enumeration(tmp_path: Path, mon
     repo._scan_index_daily_symbol("000001.SH", start, end, None)
 
     assert calls, "_scan_index_daily_symbol 未调用 _daily_partition_files"
-    assert all(g == repo._index_enriched_glob for g, _, _ in calls), (
-        f"传入的 glob 不是 _index_enriched_glob: {[g for g, _, _ in calls]}"
+    assert all(g == repo.store.data_dir / "kline_index_enriched" for g, _, _ in calls), (
+        f"传入的目录不是 kline_index_enriched: {[g for g, _, _ in calls]}"
     )
 
 
 def test_scan_etf_daily_symbol_calls_partition_enumeration(tmp_path: Path, monkeypatch) -> None:
-    """ETF 单标扫描器也须走分区枚举 (glob 必须是 ``_etf_enriched_glob``)。"""
+    """ETF 单标扫描器也须走分区枚举 (目录必须是 kline_etf_enriched)。"""
     repo = _repo(tmp_path)
     base = tmp_path / "kline_etf_enriched"
     for day in ("2026-01-05", "2026-01-06"):
@@ -282,8 +282,8 @@ def test_scan_etf_daily_symbol_calls_partition_enumeration(tmp_path: Path, monke
     repo._scan_etf_daily_symbol("510300.SH", start, end, None)
 
     assert calls, "_scan_etf_daily_symbol 未调用 _daily_partition_files"
-    assert all(g == repo._etf_enriched_glob for g, _, _ in calls), (
-        f"传入的 glob 不是 _etf_enriched_glob: {[g for g, _, _ in calls]}"
+    assert all(g == repo.store.data_dir / "kline_etf_enriched" for g, _, _ in calls), (
+        f"传入的目录不是 kline_etf_enriched: {[g for g, _, _ in calls]}"
     )
 
 

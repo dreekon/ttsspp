@@ -230,7 +230,7 @@ def _load_sector_flow(data_dir: Path, flow_field: str) -> pl.DataFrame | None:
     if path is None:
         return None
     try:
-        df = pl.read_parquet(path)
+        df = pl.read_parquet(path, glob=False)
     except Exception:
         return None
     if df.is_empty() or column not in df.columns:

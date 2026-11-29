@@ -15,7 +15,7 @@ from pathlib import Path
 
 import polars as pl
 
-from app.parquet import scan_enriched_parquet
+from app.parquet import parquet_glob, scan_enriched_parquet
 from app.services.table_reader import has_data, partition_parquets, read_table
 from app.tickflow.repository import KlineRepository
 
@@ -248,7 +248,7 @@ class ScreenerService:
 
         try:
             lf = (
-                scan_enriched_parquet(str(enriched_dir / "**" / "*.parquet"))
+                scan_enriched_parquet(parquet_glob(enriched_dir))
                 .filter(
                     (pl.col("date") >= start)
                     & (pl.col("date") <= target_date)
@@ -335,7 +335,7 @@ class ScreenerService:
 
         try:
             lf = (
-                scan_enriched_parquet(str(enriched_dir / "**" / "*.parquet"))
+                scan_enriched_parquet(parquet_glob(enriched_dir))
                 .filter((pl.col("date") >= start) & (pl.col("date") <= target_date))
                 .sort(["symbol", "date"])
             )

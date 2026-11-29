@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { BarChart3, Gauge, Receipt, Tags } from 'lucide-react'
 import {
   IconDashboard, IconWatchlist, IconStrategy, IconFactors, IconBacktest,
-  IconRegime, IconIndices, IconData, type BrandIconProps,
+  IconIndices, IconData, type BrandIconProps,
 } from '@/components/BrandIcons'
 import type { AnalysisMenu } from './api'
 import { getFrontendExtensionNavigation } from '@/extensions/registry'
@@ -19,7 +19,6 @@ export const CORE_NAVIGATION: NavigationEntry[] = [
   { id: '/screener', label: '策略', icon: IconStrategy },
   { id: '/factors', label: '因子', icon: IconFactors },
   { id: '/backtest', label: '回测', icon: IconBacktest },
-  { id: '/regime', label: '市场环境', icon: IconRegime },
   { id: '/s10', label: 'S10监控', icon: Gauge },
   { id: '/trades', label: '交易记录', icon: Receipt },
   { id: '/indices', label: '指数', icon: IconIndices },

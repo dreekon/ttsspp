@@ -11,11 +11,43 @@
 #   - 纯新增测试/文档不需要登记，避免清单变成流水账。
 version: 1
 baseline:
-  commit: f9cb383c5918c6a88a412f3ce43d59fe81b94ccc
-  describe: v0.3.37
-  version: v0.3.37
-  recorded_at: "2026-11-16"
+  commit: 740722a66991270b76e17456821ba296d1eda7aa
+  describe: v0.4.3
+  version: v0.4.3
+  recorded_at: "2026-11-29"
 core_patches:
+- path: backend/app/api/market_recap.py
+  level: L3
+  purpose: 二开新增 /reviews 复盘列表与详情端点、S10 溢价快照注入 AI 复盘流。
+  patch_points:
+  - /reviews
+  - /reviews/{report_id}
+  - build_premium_snapshot
+  tests: []
+  upgrade_action: 按 patch_points 逐点复核；上游实现同等端点时删除本地别名。
+- path: backend/app/services/market_recap.py
+  level: L3
+  purpose: AI 复盘流接受 S10 溢价快照上下文（s10=）并注入提示词。
+  patch_points:
+  - recap_market_stream
+  - s10
+  tests: []
+  upgrade_action: 按 patch_points 逐点复核。
+- path: backend/app/services/market_recap_reports.py
+  level: L3
+  purpose: 复盘报告列表支持 kind=day|week 过滤与 reviews 别名读取。
+  patch_points:
+  - kind
+  - list_reviews
+  tests: []
+  upgrade_action: 按 patch_points 逐点复核。
+- path: frontend/src/lib/reviewStore.ts
+  level: L3
+  purpose: 前端复盘历史读写走 /reviews 别名端点。
+  patch_points:
+  - /api/market-recap/reviews
+  tests: []
+  upgrade_action: 按 patch_points 逐点复核。
 - path: backend/app/api/abnormal.py
   level: L3
   purpose: 异动行附带同花顺行业/概念归属标签（ext_hy_ths/ext_gn_ths），仅展示不参与规则计算。
@@ -181,11 +213,17 @@ core_patches:
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
 - path: backend/app/indicators/pipeline.py
   level: L3
-  purpose: 日线重算写 enriched 时显式声明 canonical owner，入口加写路径守卫。
+  purpose: 日线重算写 enriched 时显式声明 canonical owner，入口加写路径守卫；
+    compute_enriched 保留 asset_type 形参（官方签名无此参数），停牌判据下沉到本地
+    `_halt_mask`（stock 走官方 halted_day，index/etf 只按 open/high 归零），
+    避免债券/LOF 零成交点位被丢弃。
   patch_points:
   - recompute_daily_symbols
   - _run_pipeline_impl
   - assert_canonical_write_path
+  - compute_enriched
+  - asset_type
+  - _halt_mask
   tests:
   - backend/tests/test_precise_daily_repair.py
   - backend/tests/test_daily_repair_history_discovery.py
@@ -736,15 +774,6 @@ core_patches:
   - backend/tests/test_repository_schema_contract.py
   - backend/tests/test_etf_daily_no_stock_pollution.py
   upgrade_action: 写路径守卫不能被上游的「整分区替换」新入口绕过；新增写入口必须复查。
-- path: frontend/src/components/Layout.tsx
-  level: L3
-  purpose: 侧栏新增 S10监控 / 交易记录入口（v0.3.37 升级后导航重构为 navigation.ts 的 CORE_NAVIGATION，本文件只剩权限位差异 644→755，导航改动已迁至 frontend/src/lib/navigation.ts 条目）。
-  patch_points:
-  - nav
-  - Gauge
-  - Receipt
-  tests: []
-  upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
 - path: frontend/src/components/StockDailyKChart.tsx
   level: L3
   purpose: 异动显示方式文案改为「文字标签 / 颜色柱体」，默认区间改用 klineDateRange。
@@ -880,14 +909,6 @@ core_patches:
   - wbTasks
   tests: []
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
-- path: frontend/src/pages/Dashboard.tsx
-  level: L3
-  purpose: 看板预览来源新增 s10。
-  patch_points:
-  - PreviewSource
-  tests:
-  - frontend/src/pages/Dashboard.test.tsx
-  upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
 - path: frontend/src/pages/Indices.tsx
   level: L3
   purpose: 指数页默认区间改用 klineDateRange；昨收只取所选日前一根，首日保持 undefined。
@@ -935,6 +956,19 @@ core_patches:
   - CORE_ROUTE_PATHS
   tests: []
   upgrade_action: 按 patch_points 逐点复核；上游已实现同等能力时删除本地补丁并跑对应测试。
+- path: backend/app/backtest/entry_inputs.py
+  level: L3
+  purpose: >-
+    回测入场输入的历史扩展表分区清单：分区首写落 `part-stream-{i}.parquet`，
+    只 glob `part.parquet` 会漏掉刚写第一天的数据（2026-11-09 事故根因）。
+    本地改为逐 `date=` 目录走 `partition_parquets`（含 stream 命名）。
+  patch_points:
+  - inventory
+  tests:
+  - backend/tests/test_no_part_parquet_literals.py
+  upgrade_action: >-
+    上游若把分区读取统一到 partition_parquets/read_table，删除本补丁并跑
+    test_no_part_parquet_literals。
 new_modules:
 - path: backend/app/core_rules/schema.py
   kind: runtime

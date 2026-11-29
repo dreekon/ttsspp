@@ -353,19 +353,19 @@ def test_persisted_partition_has_only_canonical_columns(tmp_path, monkeypatch) -
     走真实 `_persist_daily_chunks` 路径 (新分区时不经过 normalize_frame),
     因此这条用例直接证明 `get_daily` 的列裁剪是有效的。
     """
-    from types import SimpleNamespace
-
     from app.services import kline_sync
     from app.tickflow.capabilities import CapabilitySet
+    from app.tickflow.repository import DataStore, KlineRepository
 
     provider = AxDataProvider(client=FakeDailyClient(rows=_rows("query_daily.json")))
     _patch_routing(monkeypatch, provider)
-    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    # 官方 v0.4.1 起发布路径走 repo.append_daily(owner 守卫), 需真实仓库。
+    repo = KlineRepository(DataStore(tmp_path, defer_database=True))
 
     written = kline_sync.sync_and_persist_daily_batch(["000001.SZ"], repo, CapabilitySet())
     assert written == 5
 
-    partitions = sorted(tmp_path.glob("kline_daily/date=*/part-*.parquet"))
+    partitions = sorted(tmp_path.glob("kline_daily/date=*/part.parquet"))
     assert len(partitions) == 5, "每个交易日一个分区"
     for path in partitions:
         frame = pl.read_parquet(path)

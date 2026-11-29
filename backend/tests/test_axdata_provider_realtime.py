@@ -99,7 +99,8 @@ def test_get_realtime_batches_at_500_codes() -> None:
     provider = _provider(client, universe=universe)
     provider.get_realtime()
     assert RT_BATCH_SIZE == 500
-    assert [len(batch) for batch in client.batches] == [500, 500, 200]
+    # 分批并发打上游，完成顺序不保证；只断言批次划分（3 批: 500/500/200）。
+    assert sorted((len(batch) for batch in client.batches), reverse=True) == [500, 500, 200]
 
 
 # ---------------------------------------------------------------- 节流/缓存
@@ -257,7 +258,8 @@ def test_get_realtime_batch_order_is_stable_under_concurrency() -> None:
     client = SyntheticClient()
     provider = _provider(client, universe=universe)
     rows = provider.get_realtime()
-    assert [len(batch) for batch in client.batches] == [500, 500, 200]
+    # 分批并发打上游，完成顺序不保证；只断言批次划分（3 批: 500/500/200）。
+    assert sorted((len(batch) for batch in client.batches), reverse=True) == [500, 500, 200]
     assert [row["symbol"] for row in rows] == universe
 
 

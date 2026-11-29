@@ -290,7 +290,8 @@ def test_migration_reads_stream_named_minute_and_daily_partitions(tmp_path):
     assert not (minute_dir / "part-stream-0.parquet").exists()
 
 
-# ================================================================
+# =========================================================
+
 # v5 定性 / 修复 (plan §3–§5)
 # ================================================================
 
@@ -487,3 +488,27 @@ def test_factor_cross_check_rejects_mismatched_enriched():
     rec = minute_adjust.classify_symbol_day(rows, daily, p)
     assert rec["class"] is None
     assert rec["reason"] == "factor_cross_check_failed"
+
+def test_backtest_legacy_anchor_and_raw_partitions_use_exchange_prices(tmp_path):
+    import pytest
+
+    day = date(2026, 6, 30)
+    minute = _minute_frame(AA, day, 8.).with_columns(
+        pl.Series("datetime", [datetime(2026, 6, 30, 9, 31), datetime(2026, 6, 30, 14, 59),
+                               datetime(2026, 6, 30, 15, 0)]))
+    _write_minute_partition(tmp_path, day, minute)
+    _write_factor_table(tmp_path, [(AA, EX_DATE, EX_FACTOR)])
+    _write_daily_partition(tmp_path, day, {AA: 10.})
+    repo = KlineRepository(DataStore(tmp_path))
+    decoded = repo.get_minute_for_backtest([AA], [day])
+    assert decoded["close"].to_list() == [10.]*3
+    assert decoded["amount"].to_list() == minute["amount"].to_list()
+    _write_minute_partition(tmp_path, day, minute.head(1))
+    with pytest.raises(minute_adjust.MinutePriceBasisError, match="收盘锚点"):
+        repo.get_minute_for_backtest([AA], [day])
+    minute_adjust.mark_minute_basis_raw(tmp_path)
+    _write_minute_partition(tmp_path, day, decoded)
+    assert repo.get_minute_for_backtest([AA], [day])["close"].to_list() == [10.]*3
+    # 本地口径: 分时对外返回原始价 (marker 存在时读取不投影, 见 minute_adjust 模块文档),
+    # 故 get_minute_by_dates 读到的是落盘原始价 10 而非前复权 8 (官方默认投影为 8)。
+    assert repo.get_minute_by_dates([AA], [day])["close"].to_list() == [10.]*3

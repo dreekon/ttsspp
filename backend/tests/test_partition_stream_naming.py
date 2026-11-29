@@ -160,10 +160,12 @@ def test_persist_daily_chunks_first_write_leaves_readable_partition(tmp_path: Pa
     这一组合真的打通了 —— 不必等到第二天合并回 `part.parquet`。
     """
     from app.services import kline_sync
+    from app.tickflow.repository import DataStore, KlineRepository
 
     day = date(2026, 11, 9)
     (tmp_path / "kline_daily").mkdir()
-    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    # 官方 v0.4.1 起发布走 repo.append_daily(owner 守卫), 需真实仓库。
+    repo = KlineRepository(DataStore(tmp_path, defer_database=True))
 
     written = kline_sync._persist_daily_chunks([_daily_frame(day, ["000001.SZ"])], repo)
 
@@ -186,10 +188,12 @@ def test_persist_daily_chunks_second_write_merges_and_clears_stream(tmp_path: Pa
     放任 stream 文件堆积的借口。
     """
     from app.services import kline_sync
+    from app.tickflow.repository import DataStore, KlineRepository
 
     day = date(2026, 11, 9)
     (tmp_path / "kline_daily").mkdir()
-    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    # 官方 v0.4.1 起发布走 repo.append_daily(owner 守卫), 需真实仓库。
+    repo = KlineRepository(DataStore(tmp_path, defer_database=True))
     repo.append_daily = _append_daily.__get__(repo)
 
     kline_sync._persist_daily_chunks([_daily_frame(day, ["000001.SZ"])], repo)

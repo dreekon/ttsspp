@@ -539,7 +539,7 @@ def load_regime_history(data_dir: Path) -> pl.DataFrame:
     if _REGIME_HISTORY_CACHE is not None and sig == _REGIME_HISTORY_SIG:
         return _REGIME_HISTORY_CACHE
     try:
-        df = pl.read_parquet(p)
+        df = pl.read_parquet(p, glob=False)
         _REGIME_HISTORY_CACHE = df
         _REGIME_HISTORY_SIG = sig
         return df

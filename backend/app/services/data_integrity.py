@@ -35,23 +35,22 @@ from functools import lru_cache
 from pathlib import Path
 
 import polars as pl
+from tivelo_data.legacy.daily_validation import DAILY_REQUIRED
+
+# 本地保留 15:00 收盘定版线 (与 quote_service._FINAL_BOUNDARY["close_final"]
+# 对齐; 2026-10-20 实证 fuyao 15:00 后 close_final 已与官方 dump 一致)。
+# 官方包默认 15:30, 会把完整定版误判为盘中快照触发全市场重拉 —
+# 见 test_data_integrity 的 test_close_final_snapshot_is_flagged。
+CLOSE_CUTOFF = dt_time(15, 0)
+from tivelo_data.legacy.daily_validation import (
+    _daily_validation as _package_daily_validation,
+)
 
 from app.market_time import CN_TZ, cn_today
 from app.services.daily_partition_audit import diff_day, symbol_loss_tolerance
 from app.services import known_gaps
 
 logger = logging.getLogger(__name__)
-
-# 盘中快照判别线 = 收盘定版边界 (15:00), 与 quote_service._FINAL_BOUNDARY
-# ["close_final"] 对齐。15:00 收盘后 fuyao 实时源即写入与官方日线一致的完整
-# close/volume (close_final 定版), 不再视为"盘中快照"。真正的盘中停机快照
-# quote_ts 必然 < 15:00 (停机发生在连续竞价时段), 仍能精确拦截。
-#
-# 旧值 15:30 曾因"科创/创业板盘后固定价 15:30 才终止、量未定版"而设, 但实证
-# (2026-10-20) fuyao 15:00 后的 close_final 数据已与官方 dump 完全一致, 该
-# 顾虑对 fuyao 源不成立; 反而把大量"完整收盘定版"误判为坏分区, 触发全市场
-# 重拉 (fuyao 逐只拉历史日K → 429 限流 + 盘中挤占实时行情)。
-CLOSE_CUTOFF = dt_time(15, 0)
 
 # 扫描窗口: 最近 N 个自然日内、今天之前的交易日
 SCAN_WINDOW_DAYS = 7
@@ -121,7 +120,17 @@ def active_daily_tables() -> tuple[str, ...]:
     return tuple(table for table, on in zip(_DAILY_TABLES, enabled, strict=True) if on)
 
 
-DAILY_REQUIRED = ("symbol", "date", "open", "high", "low", "close", "volume")
+def _bond_volume_exempt(checks: dict[str, pl.Expr], bond_symbols: Iterable[str] | None) -> dict[str, pl.Expr]:
+    """对「名单内 symbol 且 volume 为 null」豁免成交量判据 (axdata 债券指数
+    vol_unit=null, 原始量无从换算); 其它检查不变。bond_symbols 为空时原样返回。"""
+    if not bond_symbols:
+        return checks
+    exempt = pl.col("symbol").is_in(sorted(set(bond_symbols))) & pl.col("volume").is_null()
+    checks = dict(checks)
+    checks["成交量缺失、非有限或为负"] = (
+        checks["成交量缺失、非有限或为负"] & ~exempt
+    )
+    return checks
 
 
 def _daily_validation(
@@ -130,51 +139,9 @@ def _daily_validation(
     *,
     bond_symbols: Iterable[str] | None = None,
 ) -> tuple[pl.DataFrame, dict[str, pl.Expr]]:
-    """数值判据同时用于拦截与错误说明, 停牌零价沿用现有规则。
-
-    `bond_symbols` 非空时, 只对「名单内 symbol 且 volume 为 null」豁免成交量
-    判据 (axdata 债券指数 vol_unit=null, 原始量无从换算); 其它检查不变。
-    为 None/空时与修改前逐字节一致。
-    """
-    if not set(DAILY_REQUIRED).issubset(frame.columns):
-        raise ValueError("日K字段不完整")
-    frame = frame.with_columns(
-        pl.col("symbol").cast(pl.String, strict=False),
-        pl.col("date").cast(pl.Date, strict=False),
-        *(pl.col(c).cast(pl.Float64, strict=False) for c in DAILY_REQUIRED[2:]),
-    )
-    prices = ("open", "high", "low", "close")
-    halted = ((pl.col("volume") == 0) & (pl.col("open") == 0)
-              & (pl.col("high") == 0) & (pl.col("low") == 0) & (pl.col("close") >= 0))
-    volume_bad = (
-        pl.col("volume").is_null() | ~pl.col("volume").is_finite() | (pl.col("volume") < 0)
-    )
-    if bond_symbols:
-        # 仅豁免「名单内且 volume 为 null」; 非有限/负数仍判坏, 非 bond 的 null 也仍判坏。
-        exempt = pl.col("symbol").is_in(sorted(set(bond_symbols))) & pl.col("volume").is_null()
-        volume_bad = volume_bad & ~exempt
-    checks = {
-        "股票代码缺失": pl.col("symbol").is_null() | (pl.col("symbol").str.strip_chars() == ""),
-        "日期缺失或非法": pl.col("date").is_null(),
-        "成交量缺失、非有限或为负": volume_bad,
-        **{f"{label}缺失或非有限": pl.col(column).is_null() | ~pl.col(column).is_finite()
-           for column, label in zip(prices, ("开盘价", "最高价", "最低价", "收盘价"), strict=True)},
-        "非停牌日开高低收存在零价或负价": (
-            ~halted.fill_null(False) & pl.any_horizontal(pl.col(c) <= 0 for c in prices)
-        ),
-        "最高价小于开盘价、收盘价或最低价": (
-            ~halted.fill_null(False) & (pl.col("high") < pl.max_horizontal("open", "close", "low"))
-        ),
-        "最低价大于开盘价、收盘价或最高价": (
-            ~halted.fill_null(False) & (pl.col("low") > pl.min_horizontal("open", "close", "high"))
-        ),
-    }
-    if day is not None:
-        checks["日期与文件分区不符"] = pl.col("date") != day
-    if "amount" in frame.columns:
-        amount = pl.col("amount").cast(pl.Float64, strict=False)
-        checks["成交额非有限或为负"] = ((amount < 0) | ~amount.is_finite()).fill_null(False)
-    return frame, checks
+    """官方判据 + 本地债券成交量豁免包装。"""
+    frame, checks = _package_daily_validation(frame, day)
+    return frame, _bond_volume_exempt(checks, bond_symbols)
 
 
 def invalid_daily_rows(
@@ -204,7 +171,7 @@ def inspect_invalid_history(root: Path, table: str, files: list[Path], invalid: 
     from app.parquet import scan_daily_parquet
 
     paths = (
-        scan_daily_parquet(files, include_file_paths="__integrity_file")
+        scan_daily_parquet(files, glob=False, include_file_paths="__integrity_file")
         .join(invalid.select("symbol", "date").unique().lazy(),
               on=["symbol", "date"], how="semi", nulls_equal=True)
         .select("__integrity_file").unique().collect(engine="streaming")["__integrity_file"]
@@ -295,7 +262,7 @@ def _quote_ts_max_ms(part_dir: Path) -> int | None:
             if file_max is None and meta.num_rows > 0:
                 # statistics 未写入 → 回退列扫描
                 file_max = (
-                    pl.scan_parquet(path)
+                    pl.scan_parquet(path, glob=False)
                     .select(pl.col("quote_ts").max())
                     .collect()
                     .item()
@@ -346,14 +313,14 @@ def _partition_snapshot_defects(
 
     for path in sorted(part_dir.glob("*.parquet")):
         try:
-            schema = pl.read_parquet_schema(path)
+            schema = pl.scan_parquet(path, glob=False).collect_schema()
             if "quote_ts" not in schema:
                 continue
             columns = [
                 name for name in ("symbol", "quote_ts", "volume", "amount")
                 if name in schema
             ]
-            frame = pl.read_parquet(path, columns=columns).with_columns(
+            frame = pl.read_parquet(path, glob=False, columns=columns).with_columns(
                 pl.col("quote_ts").cast(pl.Int64, strict=False),
             )
             has_symbol = "symbol" in frame.columns

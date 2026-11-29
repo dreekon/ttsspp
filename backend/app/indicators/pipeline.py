@@ -25,6 +25,7 @@ from datetime import timedelta as _timedelta
 from pathlib import Path
 
 import polars as pl
+from tivelo_data.legacy.frame import filter_halt_days, halted_day
 
 from app.config import settings
 from app.enriched_generation import (
@@ -32,7 +33,7 @@ from app.enriched_generation import (
     enriched_publication_incomplete,
 )
 from app.market_time import cn_today
-from app.parquet import scan_daily_parquet, scan_enriched_parquet, scan_parquet_compat
+from app.parquet import parquet_glob, scan_daily_parquet, scan_enriched_parquet, scan_parquet_compat
 from app.price_limits import (
     no_limit_window_days,
     no_limit_window_margin_days,
@@ -1040,36 +1041,18 @@ def compute_all(
     return df
 
 
-def filter_halt_days(df: pl.DataFrame, *, asset_type: str = "stock") -> pl.DataFrame:
-    """过滤停牌日。
+def _halt_mask(df: pl.DataFrame, *, asset_type: str = "stock") -> pl.Expr:
+    """停牌日判据 (全仓唯一实现)。
 
-    停牌日的 open/high 必然为 0 (无集合竞价)。注意 close 可能被数据源
-    填充为前收盘价而非 0, 因此不能用 "OHLC 全零" 判断, 否则会漏过这类
-    停牌记录 (如 *ST 撤销风险警示的停牌日), 污染 MA/ATR 等指标。旧版实时
-    落盘还会先把 open/high=0 填成 close, 对这类历史数据用零成交量和零成交额
-    作为兼容判据。
-
-    `asset_type="index"` 时**不启用零成交判据**: 债券/货币等低流动性指数的
-    合成点位按规则每日发布, 无成交日仍有有效 OHLC (2026-11-13 399299.SZ
-    深信中低就是 volume=0/amount=0 但 open=high=low=close=253.089)。把它们
-    当停牌丢弃会让当日分区少品种, 自检判 symbol_regression 且重拉也补不回来
-    (重拉仍是零成交, 又被过滤, 死循环)。指数真正的停牌/异常仍由
-    `data_integrity` 的零价与 OHLC 一致性判据拦截, 不依赖本条。
-
-    零成交判据**只对股票启用**(`asset_type == "stock"`)。ETF/LOF 同样有
-    "零成交但有有效价格" 的交易日 (2026-11-18 160127.SZ 等 10 只 LOF 由 tdx 源
-    给出 vol=0/amount=0 但 OHLC=上一交易日收盘价, 旧库完整保留这些行); 在 ETF
-    上丢弃会让当日分区比前一日少 27 只品种, 同步修补报 "数据源未返回修补日K"
-    且重拉仍是零成交 → 死循环。ETF 真实停牌由 `data_integrity` 判据拦截。
+    `asset_type="stock"` 复用官方 `tivelo_data.legacy.frame.halted_day` 口径:
+    open/high 归零, 且 volume/amount 双列存在时叠加双零。ETF/LOF 与指数
+    (`asset_type != "stock"`) 只按 open/high 归零判定, 保留零成交但有有效
+    点位的行 (2026-11-13 399299.SZ 深信中低、2026-11-18 160127.SZ 等 LOF)。
+    真实停牌/异常仍由 `data_integrity` 判据拦截。
     """
-    if df.is_empty() or "open" not in df.columns or "high" not in df.columns:
-        return df
-    halted = (pl.col("open") == 0) & (pl.col("high") == 0)
-    if asset_type == "stock" and "volume" in df.columns and "amount" in df.columns:
-        halted = halted | ((pl.col("volume") == 0) & (pl.col("amount") == 0))
-    return df.filter(~halted)
-
-
+    if asset_type == "stock":
+        return halted_day(df)
+    return (pl.col("open") == 0) & (pl.col("high") == 0)
 # ================================================================
 # Pipeline: 盘后全量计算 + 写入
 # ================================================================
@@ -1092,7 +1075,7 @@ def compute_enriched(
         return raw
 
     # 过滤停牌日 (会污染指标计算); 指数保留零成交日的有效点位
-    raw = filter_halt_days(raw, asset_type=asset_type)
+    raw = raw.filter(~_halt_mask(raw, asset_type=asset_type))
 
     if raw.is_empty():
         return raw
@@ -1183,7 +1166,7 @@ def load_benchmark_momentum(data_dir: Path) -> pl.DataFrame | None:
 
     frame: pl.DataFrame | None = None
     try:
-        index_glob = str(Path(data_dir) / "kline_index_daily" / "**" / "*.parquet")
+        index_glob = parquet_glob(Path(data_dir) / "kline_index_daily")
         wanted: list[str] = []
         bench_of: dict[str, str] = {}
         for bench_key, candidates in _BENCHMARK_PREFERENCE.items():
@@ -1557,7 +1540,7 @@ def recompute_daily_symbols(
     files = repo.daily_repair_files(asset_type)
     if not files:
         raise ValueError("没有可用于重算的原始日K")
-    raw_scan = scan_daily_parquet(files, cast_options=pl.ScanCastOptions(integer_cast="allow-float"))
+    raw_scan = scan_daily_parquet(files, glob=False, cast_options=pl.ScanCastOptions(integer_cast="allow-float"))
     selected = sorted(set(symbols)) if symbols is not None else raw_scan.select("symbol").unique().collect()["symbol"].to_list()
     if not selected:
         raise ValueError("没有可用于重算的股票")
@@ -1613,7 +1596,7 @@ def recompute_daily_symbols(
         publication.abandon()
         raise
     table = enriched_dirname(asset_type)
-    repo.refresh_view("kline_enriched" if asset_type == "stock" else table, str(root / table / "**/*.parquet"))
+    repo.refresh_view("kline_enriched" if asset_type == "stock" else table, parquet_glob(root / table))
     repo.invalidate_enriched_asset(asset_type)
     return written
 
@@ -1685,13 +1668,13 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     daily_dir = d / "kline_daily"
     enriched_base = d / "kline_daily_enriched"
     factor_path = d / "adj_factor" / "all.parquet"
-    inst_glob = str(d / "instruments" / "**" / "*.parquet")
+    inst_glob = parquet_glob(d / "instruments")
 
     if not daily_dir.exists() or not any(daily_dir.rglob("*.parquet")):
         logger.info("无日K数据, 跳过管道")
         return 0
 
-    daily_glob = (daily_dir / "**" / "*.parquet").as_posix()
+    daily_glob = parquet_glob(daily_dir)
     _cast = pl.ScanCastOptions(integer_cast="allow-float")
     written = 0
 
@@ -1726,9 +1709,9 @@ def _run_pipeline_impl(data_dir: Path | None = None,
         if new_date_dirs:
             # 计算阶段可能持续数分钟且不写分区, 先续一次心跳再开始。
             publication.heartbeat()
-            raw_new = scan_daily_parquet(new_date_dirs[0] / "*.parquet", cast_options=_cast)
+            raw_new = scan_daily_parquet(parquet_glob(new_date_dirs[0], "*.parquet"), cast_options=_cast)
             for nd in new_date_dirs[1:]:
-                raw_new = pl.concat([raw_new, scan_daily_parquet(nd / "*.parquet", cast_options=_cast)], how="diagonal_relaxed")
+                raw_new = pl.concat([raw_new, scan_daily_parquet(parquet_glob(nd, "*.parquet"), cast_options=_cast)], how="diagonal_relaxed")
             raw_new = raw_new.sort(["symbol", "date"]).collect(streaming=True)
 
             # 增量模式: 只算新日期, 但指标需要历史窗口
@@ -1802,7 +1785,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                     out.parent.mkdir(parents=True, exist_ok=True)
                     date_df_storage = _select_storage_cols(date_df)
                     if out.exists():
-                        existing = pl.read_parquet(out)
+                        existing = pl.read_parquet(out, glob=False)
                         existing = existing.filter(~pl.col("symbol").is_in(list(sym_set)))
                         date_df_storage = pl.concat([existing, date_df_storage], how="diagonal_relaxed")
                     date_df_storage = date_df_storage.sort(["symbol"])
@@ -1829,7 +1812,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     # ── 按 symbol 分批处理: 指标全部 over("symbol") 分组, 分批不改变结果 ──
     # 文件列表只收集一次, 批间复用 (避免每批重新展开 glob)
     daily_files = sorted(str(p) for p in daily_dir.rglob("*.parquet"))
-    lf_all = scan_daily_parquet(daily_files, cast_options=_cast)
+    lf_all = scan_daily_parquet(daily_files, glob=False, cast_options=_cast)
     if symbols:
         sym_set = set(symbols)
         lf_all = lf_all.filter(pl.col("symbol").is_in(list(sym_set)))
@@ -1876,7 +1859,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
             batch_syms = all_symbols[batch_start:batch_end]
 
             # 只读取本批 symbol 的数据
-            lf_batch = scan_daily_parquet(daily_files, cast_options=_cast)
+            lf_batch = scan_daily_parquet(daily_files, glob=False, cast_options=_cast)
             lf_batch = lf_batch.filter(pl.col("symbol").is_in(batch_syms))
             raw = lf_batch.sort(["symbol", "date"]).collect(streaming=True)
 
@@ -1915,7 +1898,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                         out.parent.mkdir(parents=True, exist_ok=True)
                         date_df_storage = _select_storage_cols(date_df)
                         if out.exists():
-                            existing = pl.read_parquet(out)
+                            existing = pl.read_parquet(out, glob=False)
                             existing = existing.filter(~pl.col("symbol").is_in(batch_syms))
                             date_df_storage = pl.concat([existing, date_df_storage], how="diagonal_relaxed")
                         date_df_storage = date_df_storage.sort(["symbol"])
@@ -1958,7 +1941,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                 if p.is_dir()
             }
             unique_dates = sorted(
-                scan_enriched_parquet(staging_files).select("date").unique()
+                scan_enriched_parquet(staging_files, glob=False).select("date").unique()
                 .collect()["date"].to_list()
             )
             rebuilt_dates = {
@@ -1989,7 +1972,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                 lo = unique_dates[ci]
                 hi = unique_dates[min(ci + chunk, len(unique_dates)) - 1]
                 block = (
-                    scan_enriched_parquet(staging_files)
+                    scan_enriched_parquet(staging_files, glob=False)
                     .filter((pl.col("date") >= lo) & (pl.col("date") <= hi))
                     .sort(["date", "symbol"])
                     .collect(streaming=True)
@@ -2020,7 +2003,7 @@ def _load_factors(factor_path: Path) -> pl.DataFrame:
     if not factor_path.exists():
         return pl.DataFrame()
     try:
-        return pl.read_parquet(factor_path)
+        return pl.read_parquet(factor_path, glob=False)
     except Exception as e:  # noqa: BLE001
         logger.warning("复权因子读取失败: %s", e)
         return pl.DataFrame()
@@ -2038,7 +2021,7 @@ def _load_recent_history(enriched_base: Path, symbols: list[str], days: int) -> 
     try:
         lf = (
             scan_enriched_parquet(
-                str(enriched_base / "**" / "*.parquet"),
+                parquet_glob(enriched_base),
                 cast_options=cast_options,
             )
             .filter(

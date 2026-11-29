@@ -51,6 +51,7 @@ import polars as pl
 
 from app.market_time import cn_now, cn_today, in_continuous_session
 from app.services import minute_adjust, preferences
+from app.tickflow.repository import partition_parquets
 
 logger = logging.getLogger(__name__)
 
@@ -265,10 +266,11 @@ class MinuteRefreshService:
         partition = f"date={cn_today().isoformat()}"
         for table in ("kline_minute_live", "kline_minute"):
             with contextlib.suppress(Exception):
-                part = self._repo.store.data_dir / table / partition / "part.parquet"
-                if not part.exists():
+                day_dir = self._repo.store.data_dir / table / partition
+                files = partition_parquets(day_dir)
+                if not files:
                     continue
-                mx = pl.read_parquet(part, columns=["datetime"])["datetime"].max()
+                mx = pl.read_parquet(files, columns=["datetime"])["datetime"].max()
                 if mx is None:
                     continue
                 # 分区 datetime 为北京墙钟 naive, cn_now 带时区 → 剥齐再比

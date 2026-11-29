@@ -37,7 +37,7 @@ from app.enriched_generation import (
     get_enriched_generation_snapshot,
 )
 from app.market_time import CN_TZ, cn_today
-from app.parquet import scan_enriched_parquet
+from app.parquet import parquet_glob, scan_enriched_parquet
 from app.polars_guard import guarded_collect
 from app.services.minute_adjust import apply_minute_adjustment, minute_basis_is_raw
 from app.services.schema_registry import (
@@ -54,6 +54,15 @@ logger = logging.getLogger(__name__)
 # 为空, K 线接口逐请求现算指标。仅 warmup 线程用, 同步/懒加载路径单次。
 _ENRICHED_WARMUP_MAX_ATTEMPTS = 3
 _ENRICHED_WARMUP_PUBLISH_WAIT_SECONDS = 5.0
+
+
+def _parquet_view_sql(name: str, glob: str) -> str:
+    # DuckDB cannot bind parameters in CREATE VIEW.
+    literal = glob.replace("'", "''")
+    return (
+        f"CREATE OR REPLACE VIEW {name} AS "
+        f"SELECT * FROM read_parquet('{literal}', union_by_name=true)"
+    )
 
 
 def replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, delay_s: float = 0.5) -> None:
@@ -285,7 +294,7 @@ def _last_available_rows(df: pl.DataFrame, cutoff: date) -> pl.DataFrame:
 class DataStore:
     """唯一的存储入口 — 进程启动时创建。"""
 
-    def __init__(self, data_dir: Path | None = None) -> None:
+    def __init__(self, data_dir: Path | None = None, *, defer_database: bool = False) -> None:
         self.data_dir = Path(data_dir or settings.data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -333,11 +342,33 @@ class DataStore:
         for sub in ("metrics", "income", "balance_sheet", "cash_flow", "shares"):
             (self.data_dir / "financials" / sub).mkdir(parents=True, exist_ok=True)
 
+        self._db_lock = threading.Lock()
+        self._db = None if defer_database else self._open_database()
+
+    def _open_database(self) -> duckdb.DuckDBPyConnection:
         # DuckDB 内存模式 — 不建 .db 文件(§7.1)
         with startup_phase(logger, "DuckDB connection"):
-            self.db = duckdb.connect(database=":memory:")
-        with startup_phase(logger, "DuckDB view registration"):
-            self._register_views()
+            db = duckdb.connect(database=":memory:")
+        try:
+            with startup_phase(logger, "DuckDB view registration"):
+                self._register_views(db)
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    @property
+    def db(self) -> duckdb.DuckDBPyConnection:
+        if self._db is None:
+            with self._db_lock:
+                if self._db is None:
+                    self._db = self._open_database()
+        return self._db
+
+    def close(self) -> None:
+        with self._db_lock:
+            if self._db is not None:
+                self._db.close()
 
     def _migrate_legacy_data_dir(self) -> None:
         """Compatibility entry for frozen workers and callers outside desktop.main."""
@@ -345,82 +376,38 @@ class DataStore:
 
         recover_desktop_data(self.data_dir)
 
-    def _register_views(self) -> None:
+    def _register_views(self, db: duckdb.DuckDBPyConnection) -> None:
         """把 Parquet 目录挂载为 DuckDB 视图(§7.3)。"""
-        d = self.data_dir.as_posix()
-        statements = [
-            f"""CREATE OR REPLACE VIEW kline_daily AS
-                SELECT * FROM read_parquet('{d}/kline_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_daily_enriched/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_index_daily AS
-                SELECT * FROM read_parquet('{d}/kline_index_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_index_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_index_enriched/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_daily AS
-                SELECT * FROM read_parquet('{d}/kline_etf_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_etf_enriched/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_minute AS
-                SELECT * FROM read_parquet('{d}/kline_etf_minute/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_minute AS
-                SELECT * FROM read_parquet('{d}/kline_minute/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_daily_live AS
-                SELECT * FROM read_parquet('{d}/kline_daily_live/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_daily_live AS
-                SELECT * FROM read_parquet('{d}/kline_etf_daily_live/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_index_daily_live AS
-                SELECT * FROM read_parquet('{d}/kline_index_daily_live/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_minute_live AS
-                SELECT * FROM read_parquet('{d}/kline_minute_live/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_minute_live AS
-                SELECT * FROM read_parquet('{d}/kline_etf_minute_live/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_daily_enriched_live AS
-                SELECT * FROM read_parquet('{d}/kline_daily_enriched_live/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_enriched_live AS
-                SELECT * FROM read_parquet('{d}/kline_etf_enriched_live/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_index_enriched_live AS
-                SELECT * FROM read_parquet('{d}/kline_index_enriched_live/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW adj_factor AS
-                SELECT * FROM read_parquet('{d}/adj_factor/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW adj_factor_etf AS
-                SELECT * FROM read_parquet('{d}/adj_factor_etf/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments AS
-                SELECT * FROM read_parquet('{d}/instruments/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_index AS
-                SELECT * FROM read_parquet('{d}/instruments_index/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_etf AS
-                SELECT * FROM read_parquet('{d}/instruments_etf/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_ext AS
-                SELECT * FROM read_parquet('{d}/instruments_ext/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_ext AS
-                SELECT * FROM read_parquet('{d}/kline_ext/**/*.parquet', union_by_name=true)""",
-            # 财务数据视图
-            f"""CREATE OR REPLACE VIEW financials_metrics AS
-                SELECT * FROM read_parquet('{d}/financials/metrics/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW financials_income AS
-                SELECT * FROM read_parquet('{d}/financials/income/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW financials_balance_sheet AS
-                SELECT * FROM read_parquet('{d}/financials/balance_sheet/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW financials_cash_flow AS
-                SELECT * FROM read_parquet('{d}/financials/cash_flow/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW financials_shares AS
-                SELECT * FROM read_parquet('{d}/financials/shares/*.parquet', union_by_name=true)""",
-            # 五档盘口 sealed 真假涨停(独立旁路存储,不进 enriched)
-            f"""CREATE OR REPLACE VIEW depth5 AS
-                SELECT * FROM read_parquet('{d}/depth5/**/*.parquet', union_by_name=true)""",
-        ]
-        for sql in statements:
+        views = {
+            name: parquet_glob(self.data_dir / name)
+            for name in (
+                "kline_daily", "kline_index_daily", "kline_index_enriched", "kline_etf_daily",
+                "kline_etf_enriched", "kline_etf_minute", "kline_minute", "adj_factor",
+                "adj_factor_etf", "instruments", "instruments_index", "instruments_etf",
+                "instruments_ext", "kline_ext", "depth5",
+                # live 层（本仓盘中落盘，官方 views 不含）
+                "kline_daily_live", "kline_etf_daily_live", "kline_index_daily_live",
+                "kline_minute_live", "kline_etf_minute_live",
+                "kline_daily_enriched_live", "kline_etf_enriched_live",
+                "kline_index_enriched_live",
+            )
+        }
+        views["kline_enriched"] = parquet_glob(self.data_dir / "kline_daily_enriched")
+        views.update({
+            f"financials_{table}": parquet_glob(self.data_dir / "financials" / table, "*.parquet")
+            for table in ("metrics", "income", "balance_sheet", "cash_flow", "shares")
+        })
+        for name, glob in views.items():
             try:
-                with startup_phase(logger, f"DuckDB view {sql.split()[4]}"):
-                    self.db.execute(sql)
-            except Exception as e:  # noqa: BLE001
+                with startup_phase(logger, f"DuckDB view {name}"):
+                    db.execute(_parquet_view_sql(name, glob))
+            except Exception:  # noqa: BLE001
                 # 空数据目录(首次启动)或权限问题时 DuckDB 会抛 IOException;
                 # 跨版本/平台也可能抛 CatalogException 等。空目录缺视图不影响启动
                 # (后续同步写入数据后会重新刷新视图),这里一律降级为 debug 日志。
-                logger.debug("view registration skipped (no parquet yet): %s", sql[:60])
+                logger.debug("view registration skipped: %s", name)
         with startup_phase(logger, "unified DuckDB views"):
-            self._register_unified_views()
+            self._register_unified_views(db)
 
     def _has_parquet(self, subdir: str) -> bool:
         return any((self.data_dir / subdir).rglob("*.parquet"))
@@ -527,7 +514,6 @@ class KlineRepository:
 
     def __init__(self, store: DataStore) -> None:
         self.store = store
-        self.db = store.db
         # DuckDB 读并发: cursor() 即同一内存库实例的独立连接 (MVCC 快照隔离,
         # 1.5.3 实测并发读+换视图零异常)。用信号量限制同时进行的扫描数, 取代
         # 原全局互斥 —— 同步期的长查询 (全视图扫描) 不再把交互读堵到超时。
@@ -599,19 +585,24 @@ class KlineRepository:
         self._on_refresh_done: Callable[[], None] | None = None
 
         # parquet glob 路径
-        self._enriched_glob = str(store.data_dir / "kline_daily_enriched" / "**" / "*.parquet")
-        self._index_enriched_glob = str(store.data_dir / "kline_index_enriched" / "**" / "*.parquet")
-        self._etf_enriched_glob = str(store.data_dir / "kline_etf_enriched" / "**" / "*.parquet")
-        self._live_enriched_glob = str(store.data_dir / "kline_daily_enriched_live" / "**" / "*.parquet")
-        self._live_index_enriched_glob = str(store.data_dir / "kline_index_enriched_live" / "**" / "*.parquet")
-        self._live_etf_enriched_glob = str(store.data_dir / "kline_etf_enriched_live" / "**" / "*.parquet")
-        self._minute_glob = str(store.data_dir / "kline_minute" / "**" / "*.parquet")
-        self._etf_minute_glob = str(store.data_dir / "kline_etf_minute" / "**" / "*.parquet")
-        self._live_minute_glob = str(store.data_dir / "kline_minute_live" / "**" / "*.parquet")
-        self._live_etf_minute_glob = str(store.data_dir / "kline_etf_minute_live" / "**" / "*.parquet")
-        self._inst_glob = str(store.data_dir / "instruments" / "**" / "*.parquet")
-        self._index_inst_glob = str(store.data_dir / "instruments_index" / "**" / "*.parquet")
-        self._etf_inst_glob = str(store.data_dir / "instruments_etf" / "**" / "*.parquet")
+        self._enriched_glob = parquet_glob(store.data_dir / "kline_daily_enriched")
+        self._index_enriched_glob = parquet_glob(store.data_dir / "kline_index_enriched")
+        self._etf_enriched_glob = parquet_glob(store.data_dir / "kline_etf_enriched")
+        self._inst_glob = parquet_glob(store.data_dir / "instruments")
+        self._index_inst_glob = parquet_glob(store.data_dir / "instruments_index")
+        self._etf_inst_glob = parquet_glob(store.data_dir / "instruments_etf")
+        # live/分钟层 glob（本仓盘中落盘，官方无）
+        self._live_enriched_glob = parquet_glob(store.data_dir / "kline_daily_enriched_live")
+        self._live_index_enriched_glob = parquet_glob(store.data_dir / "kline_index_enriched_live")
+        self._live_etf_enriched_glob = parquet_glob(store.data_dir / "kline_etf_enriched_live")
+        self._minute_glob = parquet_glob(store.data_dir / "kline_minute")
+        self._etf_minute_glob = parquet_glob(store.data_dir / "kline_etf_minute")
+        self._live_minute_glob = parquet_glob(store.data_dir / "kline_minute_live")
+        self._live_etf_minute_glob = parquet_glob(store.data_dir / "kline_etf_minute_live")
+
+    @property
+    def db(self) -> duckdb.DuckDBPyConnection:
+        return self.store.db
 
     def _new_cursor(self):
         """从根连接复制一个独立连接 (共享同一库实例, 创建开销极低)。"""
@@ -654,10 +645,7 @@ class KlineRepository:
         with self._ddl_lock:
             cursor = self._new_cursor()
             try:
-                cursor.execute(
-                    f"CREATE OR REPLACE VIEW {name} AS "
-                    f"SELECT * FROM read_parquet('{glob}', union_by_name=true)"
-                )
+                cursor.execute(_parquet_view_sql(name, glob))
                 return True
             except Exception as e:  # noqa: BLE001 — 空目录/权限问题降级为警告, 与既有刷新行为一致
                 logger.warning("refresh view %s failed: %s", name, e)
@@ -1575,7 +1563,7 @@ class KlineRepository:
                 return
             # 先合并各文件的字段，旧文件缺少 as_of 时也能使用新文件的日期。
             df = guarded_collect(
-                pl.concat([pl.scan_parquet(path) for path in files], how="diagonal_relaxed"),
+                pl.concat([pl.scan_parquet(path, glob=False) for path in files], how="diagonal_relaxed"),
                 priority="background",
             )
             if not df.is_empty():
@@ -2335,6 +2323,37 @@ class KlineRepository:
         # 回退 scan_parquet
         return self._scan_daily_batch(symbols, start, end, columns)
 
+    def get_backtest_raw_daily(self, symbols, start: date, end: date) -> pl.DataFrame:
+        """Read original OHLC from the date partitions, never from enriched prices."""
+        from tivelo_contracts.errors import TiveloError
+        from tivelo_data.legacy.repository_files import date_partition_files
+
+        table = self.store.data_dir / daily_dirname("stock")
+        try:
+            files = date_partition_files(table, start, end)
+            if not files:
+                raise ValueError("回测区间没有本地原始日 K，请先同步行情")
+            query = pl.scan_parquet(
+                sorted(files), glob=False, hive_partitioning=True, extra_columns="ignore",
+                schema={"symbol": pl.String, "date": pl.Date,
+                        **dict.fromkeys(("open", "high", "low", "close"), pl.Float64)},
+                cast_options=pl.ScanCastOptions(float_cast="upcast", integer_cast="allow-float"),
+            )
+            if symbols:
+                query = query.filter(pl.col("symbol").is_in(symbols))
+            prices = guarded_collect(query.select(
+                "symbol", pl.col("date").cast(pl.Date),
+                *(pl.col(name).cast(pl.Float64).alias(f"raw_{name}")
+                  for name in ("open", "high", "low", "close")),
+            ))
+            if files != date_partition_files(table, start, end):
+                raise ValueError("回测期间原始日 K 已更新，请重新运行")
+        except (TiveloError, OSError, pl.exceptions.PolarsError) as exc:
+            raise ValueError("无法读取完整的原始日 K，请检查行情同步状态") from exc
+        if prices.is_empty():
+            raise ValueError("所选标的没有本地原始日 K，请先同步行情")
+        return prices
+
     def get_index_daily(
         self,
         symbol: str,
@@ -2458,10 +2477,52 @@ class KlineRepository:
         if len(keep) < 2:
             return pl.DataFrame()
         return df.select(keep).sort("date")
+    def chart_history_version(
+        self, timeframe: str, asset_type: str, symbol: str, start: date, end: date,
+    ) -> tuple | None:
+        """Version a bounded chart warmup without scanning historical quotes.
+
+        Daily warmup follows the enriched generation. Minute warmup depends on
+        minute partitions, factors and the raw-basis marker. Legacy symbol
+        partitions remain readable through the uncached path.
+        """
+        from datetime import timedelta
+
+        root = self.store.data_dir
+        if timeframe == "daily":
+            return str(root.resolve()), self.get_matrix_data_generation(asset_type)
+
+        def stamp(path: Path):
+            try:
+                stat = path.stat()
+                return str(path), stat.st_mtime_ns, stat.st_size
+            except FileNotFoundError:
+                return str(path), None
+
+        try:
+            base = self._minute_dir_for(asset_type)
+            if (base / f"symbol={symbol}").exists():
+                return None
+            parts = tuple(
+                stamp(base / f"date={(start + timedelta(days=i)).isoformat()}" / "part.parquet")
+                for i in range((end - start).days + 1)
+            )
+            factors = root / ("adj_factor_etf" if asset_type == "etf" else "adj_factor")
+            return (
+                str(root.resolve()),
+                minute_basis_is_raw(root),
+                parts,
+                tuple(stamp(path) for path in sorted(factors.glob("*.parquet"))),
+            )
+        except OSError as exc:
+            logger.warning("分时指标预热版本不可用，跳过历史缓存: %s", exc.strerror or type(exc).__name__)
+            return None
+
+    def _minute_dir_for(self, asset_type: str) -> Path:
+        return self.store.data_dir / ("kline_etf_minute" if asset_type == "etf" else "kline_minute")
 
     def _minute_glob_for(self, asset_type: str) -> str:
-        """按资产类型选择分钟K parquet glob。ETF 分钟数据独立存储于 kline_etf_minute。"""
-        return self._etf_minute_glob if asset_type == "etf" else self._minute_glob
+        return parquet_glob(self._minute_dir_for(asset_type))
 
     def _live_minute_glob_for(self, asset_type: str) -> str:
         return self._live_etf_minute_glob if asset_type == "etf" else self._live_minute_glob
@@ -2515,7 +2576,7 @@ class KlineRepository:
             part = self._minute_partition_path(asset_type, trade_date, include_live=include_live)
             source = part if part is not None else self._minute_glob_for(asset_type)
             df = guarded_collect(
-                pl.scan_parquet(source).filter(
+                pl.scan_parquet(source, glob=part is None).filter(
                     (pl.col("symbol") == symbol)
                     & (pl.col("datetime").dt.date() == trade_date)
                 ).sort("datetime")
@@ -2543,7 +2604,7 @@ class KlineRepository:
             part = self._minute_partition_path(asset_type, trade_date, include_live=include_live)
             source = part if part is not None else self._minute_glob_for(asset_type)
             df = guarded_collect(
-                pl.scan_parquet(source).filter(
+                pl.scan_parquet(source, glob=part is None).filter(
                     pl.col("symbol").is_in(symbols)
                     & (pl.col("datetime").dt.date() == trade_date)
                 ).sort(["symbol", "datetime"])
@@ -2618,9 +2679,25 @@ class KlineRepository:
         缺失的日期分区直接跳过 (该日无分钟K数据)。
         返回列: symbol, datetime, open, high, low, close, volume, amount。
         """
+        return self._maybe_adjust_minute(self._read_minute_dates(symbols, dates, asset_type, include_live=include_live), asset_type)
+
+    def get_minute_for_backtest(self, symbols, dates, asset_type="stock") -> pl.DataFrame:
+        """Return trade-date exchange prices for replay and fills."""
+        from app.services.minute_adjust import legacy_minutes_at_trade_price
+
+        raw_basis = minute_basis_is_raw(self.store.data_dir)
+        frame = self._read_minute_dates(symbols, dates, asset_type)
+        if not raw_basis and minute_basis_is_raw(self.store.data_dir):
+            # Migration atomically replaced the partitions during our read.
+            return self._read_minute_dates(symbols, dates, asset_type)
+        if raw_basis:
+            return frame
+        return legacy_minutes_at_trade_price(frame, self.store.data_dir, asset_type)
+
+    def _read_minute_dates(self, symbols, dates, asset_type, include_live: bool = False) -> pl.DataFrame:
         if not symbols or not dates:
             return pl.DataFrame()
-        base = self._etf_minute_glob.rsplit("/", 2)[0] if asset_type == "etf" else self._minute_glob.rsplit("/", 2)[0]
+        base = self._minute_dir_for(asset_type)
         # 收集存在的分区文件路径, 避免对不存在的文件 scan 报错
         parts: list[str] = []
         for d in dates:
@@ -2633,7 +2710,7 @@ class KlineRepository:
         if not parts:
             return pl.DataFrame()
         try:
-            lf = pl.scan_parquet(parts)
+            lf = pl.scan_parquet(parts, glob=False)
             available = set(lf.collect_schema().names())
             select_cols = [c for c in ["symbol", "datetime", "open", "high", "low", "close", "volume", "amount"] if c in available]
             df = guarded_collect(
@@ -2642,7 +2719,7 @@ class KlineRepository:
                 .sort(["symbol", "datetime"]),
                 streaming=True,
             )
-            return self._maybe_adjust_minute(df, asset_type)
+            return df
         except Exception as e:  # noqa: BLE001
             logger.warning("分钟K按日期查询失败: %s", e)
             return pl.DataFrame()
@@ -2704,7 +2781,7 @@ class KlineRepository:
             df = df.select(existing)
         return df.sort(["symbol", "date"])
 
-    def _daily_partition_files(self, glob: str, start: date, end: date) -> list[str] | None:
+    def _daily_partition_files(self, directory: Path, start: date, end: date) -> list[str] | None:
         """列出 [start, end] 区间内实际存在的日线分区文件, 供 scan 精确读取。
 
         日线 parquet 按 `date=YYYY-MM-DD/` 分区。把区间内的文件列表直接交给 polars,
@@ -2713,8 +2790,13 @@ class KlineRepository:
 
         返回 None 表示布局无法按 `date=` 分区识别 (或区间内无分区), 调用方回退到
         全量 glob, 保证存储布局变化时不会静默漏数据。
+
+        入参是**未转义的目录 Path**（不是 parquet_glob 生成的 glob 字符串）：
+        parquet_glob 会把目录里的 `[` `]` 等元字符转义成 `[[]`，拿它做 Path
+        会解析到不存在的路径，从而误走全量 glob（上游 test_market_data_paths
+        的 `Cache [AB]` / `O'Brien [AB]` 用例即此）。
         """
-        root = Path(glob.split("/**/", 1)[0])
+        root = directory
         try:
             with os.scandir(root) as entries:
                 files: list[str] = []
@@ -2738,9 +2820,11 @@ class KlineRepository:
 
     def _scan_daily_symbol(self, symbol: str, start: date, end: date, columns: list[str] | None) -> pl.DataFrame:
         try:
-            files = self._daily_partition_files(self._enriched_glob, start, end)
+            files = self._daily_partition_files(self.store.data_dir / "kline_daily_enriched", start, end)
             source = files if files is not None else self._enriched_glob
-            lf = scan_enriched_parquet(source,
+            # files 是显式文件列表, 必须 glob=False: 目录名可能含 `[AB]` 等
+            # glob 元字符, 按 glob 解析会展开为空 (上游 test_market_data_paths)。
+            lf = scan_enriched_parquet(source, glob=files is None,
                                  cast_options=pl.ScanCastOptions(integer_cast="allow-float")).filter(
                 (pl.col("symbol") == symbol)
                 & (pl.col("date") >= start)
@@ -2759,9 +2843,11 @@ class KlineRepository:
         try:
             # 与 _scan_daily_symbol 同构: 优先按 date= 分区精确读取区间文件,
             # 布局无法识别 (files is None) 时回退全量 glob, 保证不静默漏数据。
-            files = self._daily_partition_files(self._enriched_glob, start, end)
+            files = self._daily_partition_files(self.store.data_dir / "kline_daily_enriched", start, end)
             source = files if files is not None else self._enriched_glob
-            lf = scan_enriched_parquet(source,
+            # files 是显式文件列表, 必须 glob=False: 目录名可能含 `[AB]` 等
+            # glob 元字符, 按 glob 解析会展开为空 (上游 test_market_data_paths)。
+            lf = scan_enriched_parquet(source, glob=files is None,
                                  cast_options=pl.ScanCastOptions(integer_cast="allow-float")).filter(
                 (pl.col("symbol").is_in(symbols))
                 & (pl.col("date") >= start)
@@ -2778,9 +2864,9 @@ class KlineRepository:
 
     def _scan_index_daily_symbol(self, symbol: str, start: date, end: date, columns: list[str] | None) -> pl.DataFrame:
         try:
-            files = self._daily_partition_files(self._index_enriched_glob, start, end)
+            files = self._daily_partition_files(self.store.data_dir / "kline_index_enriched", start, end)
             source = files if files is not None else self._index_enriched_glob
-            lf = scan_enriched_parquet(source,
+            lf = scan_enriched_parquet(source, glob=files is None,
                                  cast_options=pl.ScanCastOptions(integer_cast="allow-float")).filter(
                 (pl.col("symbol") == symbol)
                 & (pl.col("date") >= start)
@@ -2797,9 +2883,9 @@ class KlineRepository:
 
     def _scan_etf_daily_symbol(self, symbol: str, start: date, end: date, columns: list[str] | None) -> pl.DataFrame:
         try:
-            files = self._daily_partition_files(self._etf_enriched_glob, start, end)
+            files = self._daily_partition_files(self.store.data_dir / "kline_etf_enriched", start, end)
             source = files if files is not None else self._etf_enriched_glob
-            lf = scan_enriched_parquet(source,
+            lf = scan_enriched_parquet(source, glob=files is None,
                                  cast_options=pl.ScanCastOptions(integer_cast="allow-float")).filter(
                 (pl.col("symbol") == symbol)
                 & (pl.col("date") >= start)
@@ -3175,7 +3261,7 @@ class KlineRepository:
             raise ValueError("无法确认待清理记录为非交易记录, 原数据保持不变")
         base = pl.DataFrame()
         if symbols is not None and paths:
-            base = pl.concat([pl.read_parquet(p) for p in paths], how="diagonal_relaxed")
+            base = pl.concat([pl.read_parquet(p, glob=False) for p in paths], how="diagonal_relaxed")
             base = base.filter(~pl.col("symbol").is_in(symbols))
         merged = pl.concat([base, incoming], how="diagonal_relaxed").unique(
             subset=["symbol", "date"], keep="last",
@@ -3215,7 +3301,7 @@ class KlineRepository:
         frames = []
         for path in sorted(part.glob("*.parquet")):
             self._validate_repair_path(path)
-            scan = pl.scan_parquet(path)
+            scan = pl.scan_parquet(path, glob=False)
             columns = set(scan.collect_schema().names())
             if "symbol" not in columns:
                 return set()
@@ -3265,7 +3351,7 @@ class KlineRepository:
             for path in paths:
                 self._validate_repair_path(path)
                 try:
-                    symbols.update(pl.read_parquet(path, columns=["symbol"])["symbol"].drop_nulls().to_list())
+                    symbols.update(pl.read_parquet(path, glob=False, columns=["symbol"])["symbol"].drop_nulls().to_list())
                 except (OSError, pl.exceptions.PolarsError):
                     complete = False
             return symbols, complete
@@ -3327,7 +3413,7 @@ class KlineRepository:
             for path in paths:
                 self._validate_repair_path(path)
             fingerprints = {p: self._partition_fingerprint(p) for p in paths}
-            existing = (pl.concat([pl.read_parquet(p) for p in paths], how="diagonal_relaxed")
+            existing = (pl.concat([pl.read_parquet(p, glob=False) for p in paths], how="diagonal_relaxed")
                         if paths else pl.DataFrame())
             keep = existing.filter(~pl.col("symbol").is_in(symbols)) if not existing.is_empty() else existing
             incoming = frame.filter(pl.col("date") == day) if not frame.is_empty() else frame
@@ -3391,14 +3477,14 @@ class KlineRepository:
 
     def refresh_index_views(self) -> None:
         """刷新指数相关 DuckDB 视图。"""
-        d = self.store.data_dir.as_posix()
+        d = self.store.data_dir
         for name, path in {
-            "kline_index_daily": f"{d}/kline_index_daily/**/*.parquet",
-            "kline_index_enriched": f"{d}/kline_index_enriched/**/*.parquet",
-            "kline_etf_daily": f"{d}/kline_etf_daily/**/*.parquet",
-            "kline_etf_enriched": f"{d}/kline_etf_enriched/**/*.parquet",
-            "instruments_index": f"{d}/instruments_index/**/*.parquet",
-            "instruments_etf": f"{d}/instruments_etf/**/*.parquet",
+            "kline_index_daily": parquet_glob(d / "kline_index_daily"),
+            "kline_index_enriched": parquet_glob(d / "kline_index_enriched"),
+            "kline_etf_daily": parquet_glob(d / "kline_etf_daily"),
+            "kline_etf_enriched": parquet_glob(d / "kline_etf_enriched"),
+            "instruments_index": parquet_glob(d / "instruments_index"),
+            "instruments_etf": parquet_glob(d / "instruments_etf"),
         }.items():
             self.refresh_view(name, path)
         with self._ddl_lock:
@@ -3415,21 +3501,21 @@ class KlineRepository:
         内联了同一份视图重建 SQL, 清库那份还漏了几张视图导致漂移。此处收敛为单一入口:
         覆盖全部 13 张视图 (二者的超集), 空目录 (清库后) 也能安全重挂。
         """
-        d = self.store.data_dir.as_posix()
+        d = self.store.data_dir
         views = {
-            "kline_daily": f"{d}/kline_daily/**/*.parquet",
-            "kline_enriched": f"{d}/kline_daily_enriched/**/*.parquet",
-            "kline_index_daily": f"{d}/kline_index_daily/**/*.parquet",
-            "kline_index_enriched": f"{d}/kline_index_enriched/**/*.parquet",
-            "kline_etf_daily": f"{d}/kline_etf_daily/**/*.parquet",
-            "kline_etf_enriched": f"{d}/kline_etf_enriched/**/*.parquet",
-            "kline_etf_minute": f"{d}/kline_etf_minute/**/*.parquet",
-            "kline_minute": f"{d}/kline_minute/**/*.parquet",
-            "adj_factor": f"{d}/adj_factor/**/*.parquet",
-            "adj_factor_etf": f"{d}/adj_factor_etf/**/*.parquet",
-            "instruments": f"{d}/instruments/**/*.parquet",
-            "instruments_index": f"{d}/instruments_index/**/*.parquet",
-            "instruments_etf": f"{d}/instruments_etf/**/*.parquet",
+            "kline_daily": parquet_glob(d / "kline_daily"),
+            "kline_enriched": parquet_glob(d / "kline_daily_enriched"),
+            "kline_index_daily": parquet_glob(d / "kline_index_daily"),
+            "kline_index_enriched": parquet_glob(d / "kline_index_enriched"),
+            "kline_etf_daily": parquet_glob(d / "kline_etf_daily"),
+            "kline_etf_enriched": parquet_glob(d / "kline_etf_enriched"),
+            "kline_etf_minute": parquet_glob(d / "kline_etf_minute"),
+            "kline_minute": parquet_glob(d / "kline_minute"),
+            "adj_factor": parquet_glob(d / "adj_factor"),
+            "adj_factor_etf": parquet_glob(d / "adj_factor_etf"),
+            "instruments": parquet_glob(d / "instruments"),
+            "instruments_index": parquet_glob(d / "instruments_index"),
+            "instruments_etf": parquet_glob(d / "instruments_etf"),
         }
         for name, path in views.items():
             self.refresh_view(name, path)
@@ -3569,7 +3655,7 @@ class KlineRepository:
             return merged.sort(["symbol", "date"])
 
         for _ in range(retries):
-            existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
+            existing = pl.read_parquet(out, glob=False) if out.exists() else pl.DataFrame()
             base_fp = self._partition_fingerprint(out)
             merged = _merge(existing)
             with self._write_lock:
@@ -3579,7 +3665,7 @@ class KlineRepository:
             return
         # 乐观重试耗尽 (罕见: 高频并发写同一分区): 退回锁内全量模式保证正确性
         with self._write_lock:
-            existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
+            existing = pl.read_parquet(out, glob=False) if out.exists() else pl.DataFrame()
             self._write_partition_locked(out, _merge(existing), existing, publication)
 
     def _write_partition_locked(
@@ -3772,7 +3858,7 @@ class KlineRepository:
         publication = None
         # 覆写语义: 读旧内容只为跳过无变化的写, 读在锁外 (误判最多造成一次
         # 冗余覆写, 不影响正确性); 锁内只做替换 + commit。
-        existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
+        existing = pl.read_parquet(out, glob=False) if out.exists() else pl.DataFrame()
         with self._write_lock:
             self._write_partition_locked(out, df_storage, existing, publication)
 

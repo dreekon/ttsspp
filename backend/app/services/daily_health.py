@@ -13,21 +13,17 @@ from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
-from app.enriched_generation import EnrichedGenerationUnavailableError
+from tivelo_data.legacy.repository_state import (
+    ASSET_LABELS,
+    DailyIntegrityError,
+    _path,
+)
+
 from app.market_time import cn_today
 from app.services import known_gaps
 from app.services.fs_utils import atomic_write_text
 
-ASSET_LABELS = {"stock": "股票", "etf": "ETF", "index": "指数"}
 _LOCK = threading.RLock()
-
-
-class DailyIntegrityError(EnrichedGenerationUnavailableError):
-    """已知原始日K异常或其依赖重算未完成, 与暂时正在发布区分。"""
-
-
-def _path(root: Path) -> Path:
-    return Path(root) / "user_data" / "daily_integrity_state.json"
 
 
 @lru_cache(maxsize=32)
