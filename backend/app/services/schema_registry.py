@@ -255,6 +255,33 @@ TABLES: dict[str, TableSchema] = {
         point_in_time="final_only",
         coverage_denominator="instruments_index.tradable",
     ),
+    # 独立备查表：TickFlow 日K全量镜像（股票/指数/ETF 三合一，2000-01-04 起）。
+    # 与 kline_daily / kline_index_daily / kline_etf_daily 并存但**互不影响**：
+    # 故意不登记进 data_catalog，读侧不会自动路由到这里（read_table 会按
+    # canonical_only 读取并打 WARN），现有 pipeline / enriched / regime 一律不受影响。
+    # 用途：数据源对比、axdata 出问题时的第一手证据、历史回补核对。
+    # 比权威日K多两列 TickFlow 独有字段：trade_time（秒级时间）、name（标的名）。
+    "kline_daily_tickflow": _schema(
+        [
+            ("symbol", _STR),
+            ("date", _DATE),
+            ("open", _F64),
+            ("high", _F64),
+            ("low", _F64),
+            ("close", _F64),
+            ("volume", _F64),
+            ("amount", _F64),
+            ("quote_ts", _I64),
+            ("trade_time", _STR),
+            ("name", _STR),
+        ],
+        partitioning="date",
+        primary_key=("symbol", "date"),
+        write_semantics="merge",
+        coverage_family=None,
+        owner="tickflow_backfill",
+        point_in_time="final_only",
+    ),
     "kline_index_enriched": _schema(
         [
             ("symbol", _STR),
