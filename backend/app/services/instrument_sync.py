@@ -22,6 +22,35 @@ logger = logging.getLogger(__name__)
 
 _EXCHANGES = ["SH", "SZ", "BJ"]
 
+#: 源端标为 stock 但**从未上市交易**的代码，同步时一律丢弃。
+#:
+#: TickFlow 的 `exchanges.get_instruments` 会把 IPO 撤销/未上市的新股也列成
+#: `type=cn_equity`，TSP 维表照收后标成 `listed` + `is_tradable=True`，于是
+#: 它们进入了全量拉取的标的池、覆盖率分母和品种回归的「前一交易日成分」。
+#: axdata 侧这些代码完全不存在，TickFlow 日K返回 0 行。
+#:
+#: 判据是**从未有过任何日K**（本地全部日K表 0 行 + 源端 0 行），不是「最近没
+#: 数据」——正常停牌股不在这个清单里。新增条目必须有同样的证据，且注明来由。
+#: 只影响 `sync_instruments` 写盘，不改历史分区。
+_NEVER_LISTED_SYMBOLS: dict[str, str] = {
+    "002525.SZ": "胜景山河, 2012 年 IPO 被撤销, 从未上市",
+    "300060.SZ": "苏州恒久, 2010 年 IPO 被撤销, 从未上市",
+    "301661.SZ": "猎奇智能, 新股未上市(listing_date 为 1970-01-01 占位符)",
+}
+
+
+def _drop_never_listed(rows: list[dict]) -> list[dict]:
+    """丢弃 `_NEVER_LISTED_SYMBOLS` 中的标并记一次 warning。"""
+    if not rows:
+        return rows
+    kept = [r for r in rows if r.get("symbol") not in _NEVER_LISTED_SYMBOLS]
+    dropped = len(rows) - len(kept)
+    if dropped:
+        names = sorted({str(r.get("symbol")) for r in rows
+                        if r.get("symbol") in _NEVER_LISTED_SYMBOLS})
+        logger.warning("维表同步丢弃 %d 只从未上市标的: %s", dropped, names)
+    return kept
+
 
 def _flatten_instruments(items: list[dict], *, current_limits: bool = True) -> list[dict]:
     """把 SDK 返回的 Instrument 列表 flatten 成扁平行。"""
@@ -107,9 +136,15 @@ def sync_instruments(data_dir: Path) -> int:
     if not all_rows:
         return 0
 
+    all_rows = _drop_never_listed(all_rows)
+    if not all_rows:
+        return 0
+
     df = pl.DataFrame(all_rows)
     if failed_exchanges:
         df = _merge_failed_exchanges(df, data_dir, failed_exchanges)
+        # 补回的是旧维表行，可能带着已从源端剔除的代码，这里再滤一次
+        df = df.filter(~pl.col("symbol").is_in(list(_NEVER_LISTED_SYMBOLS)))
     df = _preserve_instrument_fields(df, data_dir)
     df = _preserve_limit_prices(df, data_dir)
     df = apply_instrument_status(data_dir, "stock", df)
