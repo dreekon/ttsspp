@@ -1297,6 +1297,33 @@ export interface Lot {
   created_at?: string
 }
 
+// ===== Verdicts (判据账本) =====
+export type VerdictType = 'decision_point' | 'falsifier'
+export type VerdictStatus = 'pending' | 'met' | 'broken' | 'dropped'
+export type VerdictDirection = 'up' | 'down' | 'flat'
+
+export interface Verdict {
+  id: string
+  written_at: string
+  after_market_lock: boolean
+  symbol: string | null
+  name: string | null
+  type: VerdictType
+  statement: string
+  direction: VerdictDirection
+  threshold: number | null
+  due: string
+  status: VerdictStatus
+  reminded?: boolean
+  effective_due?: string
+  facts: { date: string; title: string }[]
+  facts_source: string | null
+  thesis: string | null
+  updated_at: string
+  is_due?: boolean
+  overdue_days?: number | null
+}
+
 // ===== Paper (虚拟账户/模拟盘) =====
 /** 多账户: 追加 ?account= 查询参数 (缺省账户由后端 default 兜底)。 */
 function accUrl(base: string, account?: string): string {
@@ -5484,6 +5511,39 @@ export const api = {
 
   lotDelete: (id: string) =>
     request<{ ok: boolean }>(`/api/lots/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // ===== Verdicts (判据账本: 用户写下判据 → 到期手动判 met/broken/dropped → 校准表) =====
+  verdictsList: () =>
+    request<{ verdicts: Verdict[] }>('/api/custom/verdicts'),
+
+  verdictCreate: (body: {
+    symbol?: string | null
+    name?: string | null
+    type?: VerdictType
+    statement: string
+    direction?: VerdictDirection
+    threshold?: number | null
+    due: string
+    thesis?: string | null
+  }) =>
+    request<{ verdict: Verdict }>('/api/custom/verdicts', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  verdictResolve: (id: string, status: VerdictStatus) =>
+    request<{ verdict: Verdict }>(`/api/custom/verdicts/${encodeURIComponent(id)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    }),
+
+  verdictRemind: (id: string) =>
+    request<{ verdict: Verdict }>(`/api/custom/verdicts/${encodeURIComponent(id)}/remind`, {
+      method: 'POST',
+    }),
+
+  verdictDelete: (id: string) =>
+    request<{ ok: boolean }>(`/api/custom/verdicts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   // ===== Paper (虚拟账户/模拟盘: 虚拟资金 + 真实行情价格模拟撮合, 多账户) =====
   paperAccounts: () =>
